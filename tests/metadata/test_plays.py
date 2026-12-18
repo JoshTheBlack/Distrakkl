@@ -216,8 +216,10 @@ class AWritersStatementsDoNotGrowTests(PlaysTestCase):
     async def test_an_upsert_of_ten_and_of_a_thousand(self):
         few = await self.counted(lambda: plays.upsert(
             self.user_id, "trakt", _history(10), news=True))
+        # A day on, so none of them is one of the ten under a new id.
         many = await self.counted(lambda: plays.upsert(
-            self.user_id, "trakt", _history(1000, titles=40, start=100), news=True))
+            self.user_id, "trakt", [p._replace(watched_at=p.watched_at + DAY)
+                                    for p in _history(1000, titles=40, start=100)], news=True))
         self.assertEqual(len(few), 1)
         self.assertEqual(few, many)
 
@@ -304,6 +306,56 @@ class FreshIsSetOnlyByAChangeTests(PlaysTestCase):
         await plays.upsert(self.user_id, "trakt", [_history(1)[0]._replace(watched_at=T + DAY)],
                            news=False)
         self.assertEqual(await self.fresh(), {"1": 1})
+
+
+class APlayUnderANewIdIsTheSamePlayTests(PlaysTestCase):
+    """Trakt reissues the ids of old history entries: the same episode at the
+    same instant, under another id. That is no viewing, and raises nothing."""
+
+    async def ids(self) -> dict[str, int]:
+        return {row["play_id"]: row["fresh"] for row in await self.stored()}
+
+    async def test_a_title_read_again_under_new_ids_is_rewritten_not_news(self):
+        await plays.upsert(self.user_id, "trakt",
+                           [trakt_play(n, 7, 1, n, at=T + n) for n in (1, 2, 3)], news=False)
+        # 1 and 2 reissued, 3 gone, and one episode really watched.
+        written = await plays.replace_titles(self.user_id, "trakt", {("show", "7"): [
+            trakt_play(901, 7, 1, 1, at=T + 1), trakt_play(902, 7, 1, 2, at=T + 2),
+            trakt_play(904, 7, 1, 4, at=T + DAY)]}, news=True)
+        self.assertEqual((written.inserted, written.updated, written.removed, written.fresh),
+                         (1, 2, 1, 1))
+        self.assertEqual(written.inserted_ids, ("904",))
+        self.assertEqual(await self.ids(), {"901": 0, "902": 0, "904": 1})
+
+    async def test_a_reissued_play_still_waiting_stays_waiting(self):
+        await plays.upsert(self.user_id, "trakt", [trakt_play(1, 7, 1, 1)], news=True)
+        await plays.replace_titles(self.user_id, "trakt",
+                                   {("show", "7"): [trakt_play(901, 7, 1, 1)]}, news=True)
+        self.assertEqual(await self.ids(), {"901": 1})
+
+    async def test_the_log_naming_one_by_its_new_id_stores_it_once(self):
+        await plays.upsert(self.user_id, "trakt", [trakt_play(1, 7, 1, 1)], news=False)
+        written = await plays.upsert(self.user_id, "trakt", [trakt_play(901, 7, 1, 1)], news=True)
+        self.assertEqual((written.inserted, written.updated, written.fresh), (0, 1, 0))
+        self.assertEqual(await self.ids(), {"901": 0})
+
+    async def test_a_viewing_logged_twice_at_one_instant_stays_two(self):
+        """The stored id is still named, so the second is a second entry — whether
+        the two are read together or stored one before the other."""
+        both = [trakt_play(1, 7, 1, 1), trakt_play(2, 7, 1, 1)]
+        await plays.upsert(self.user_id, "trakt", both[:1], news=False)
+        await plays.upsert(self.user_id, "trakt", both, news=True)
+        self.assertEqual(set(await self.ids()), {"1", "2"})
+        await plays.replace_titles(self.user_id, "trakt", {("show", "7"): [
+            trakt_play(901, 7, 1, 1), trakt_play(902, 7, 1, 1)]}, news=True)
+        self.assertEqual(set(await self.ids()), {"901", "902"})
+
+    async def test_another_instant_episode_or_title_is_another_play(self):
+        await plays.upsert(self.user_id, "trakt", [trakt_play(1, 7, 1, 1)], news=False)
+        written = await plays.upsert(self.user_id, "trakt", [
+            trakt_play(2, 7, 1, 1, at=T + 1), trakt_play(3, 7, 1, 2), trakt_play(4, 8, 1, 1)],
+            news=True)
+        self.assertEqual((written.inserted, written.fresh), (3, 3))
 
 
 # ---------------------------------------------------------------------------
