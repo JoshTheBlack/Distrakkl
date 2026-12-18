@@ -28,7 +28,7 @@ from app.config import Settings
 from app.distrakt import discord_fmt, lifecycle, live, store, watch_history
 from app.providers.base import ItemKey
 
-from tests.support import migrated_db
+from tests.support import migrated_db, put_title
 
 
 def _key(tid: int) -> ItemKey:
@@ -644,13 +644,18 @@ class CountingLookup:
         return dict(self.detail)
 
 
-def _play(tid: int, season: int = 1, number: int = 1, title: str = "") -> watch_history.EpisodePlay:
+def _days_ago(days: float) -> str:
+    return datetime.fromtimestamp(db.now() - int(days * 86_400), timezone.utc).isoformat()
+
+
+def _play(tid: int, season: int = 1, number: int = 1, title: str = "",
+          watched_at: str = "") -> watch_history.EpisodePlay:
     """One episode play in the shape the history pull hands over — the identity,
     the episode, the title as the event spelled it, and the ids it carried.
     Nothing looked up."""
     return watch_history.EpisodePlay(_key(tid), season, number,
                                      title or f"Show {tid}",
-                                     {"trakt": tid, "tmdb": tid})
+                                     {"trakt": tid, "tmdb": tid}, watched_at)
 
 
 class ASeasonThatTurnedOutNotToBeFinishedTests(LifecycleTestCase):
@@ -1001,7 +1006,10 @@ class AnEpisodeNothingKnowsAboutTests(LifecycleTestCase):
 
     async def _reconcile(self, plays, lookup):
         """The plays nothing could place. A season the tracker holds a verdict on
-        is a different question and is asserted on in its own class."""
+        is a different question and is asserted on in its own class. Watched just
+        now where a test does not say: an older viewing is not asked about."""
+        plays = [play if play.watched_at else play._replace(watched_at=_days_ago(0))
+                 for play in plays]
         return (await lifecycle.reconcile_history(
             self.user_id, plays, month=self.this_month, look_up=lookup,
             tz=ZoneInfo("UTC"))).unknown
@@ -1035,6 +1043,50 @@ class AnEpisodeNothingKnowsAboutTests(LifecycleTestCase):
         exist — it does not outlive the request that reported it."""
         unknown = await self._reconcile([_play(9, 2, 5)], CountingLookup())
         self.assertEqual(unknown[0].ids, {"trakt": 9, "tmdb": 9})
+
+    async def test_an_old_viewing_reported_late_asks_nothing(self):
+        """A service importing years of history reports every play of it as new."""
+        old = [_play(9, 2, 5, watched_at=_days_ago(31)),
+               _play(10, 1, 1, watched_at="2014-03-02T12:00:00Z")]
+        self.assertEqual(await self._reconcile(old, CountingLookup()), [])
+        undated = await lifecycle.reconcile_history(
+            self.user_id, [_play(11)], month=self.this_month, look_up=CountingLookup(),
+            tz=ZoneInfo("UTC"))
+        self.assertEqual(undated.unknown, [])
+        self.assertEqual(await store.open_prompts(self.user_id), [])
+
+    async def test_a_recent_viewing_among_old_ones_is_the_one_asked_about(self):
+        unknown = await self._reconcile(
+            [_play(9, 2, 1, watched_at=_days_ago(4000)),
+             _play(9, 2, 2, watched_at=_days_ago(29))], CountingLookup())
+        self.assertEqual([(p.season, p.number) for p in unknown], [(2, 2)])
+
+    async def test_a_question_an_old_viewing_had_raised_is_closed(self):
+        await store.open_prompt(self.user_id, _key(9), 2, 5, "", {"tmdb": 9},
+                                "2014-03-02T12:00:00Z")
+        questions = await lifecycle.standing_questions(
+            self.user_id, month=self.this_month, tz=ZoneInfo("UTC"))
+        self.assertEqual((questions.unknown, await store.open_prompts(self.user_id)), ([], []))
+
+    async def test_an_unanswered_question_does_not_lapse_by_waiting(self):
+        """Recent is measured from when it was raised, not from today."""
+        await store.open_prompt(self.user_id, _key(9), 2, 5, "", {"tmdb": 9}, _days_ago(80))
+        await db.execute("UPDATE distrakt_open_prompts SET created_at = ?",
+                         (db.now() - 79 * 86_400,))
+        questions = await lifecycle.standing_questions(
+            self.user_id, month=self.this_month, tz=ZoneInfo("UTC"))
+        self.assertEqual(len(questions.unknown), 1)
+
+    async def test_a_question_is_called_what_its_show_is_called_now(self):
+        """Raised before anything had named the show, it is named once something
+        has — and the stored words are kept only while nothing has."""
+        await store.open_prompt(self.user_id, _key(9), 2, 5, "", {"tmdb": 9}, _days_ago(1))
+        await store.open_prompt(self.user_id, _key(10), 1, 1, "As Told", {"tmdb": 10},
+                                _days_ago(1))
+        await db.run(lambda conn: put_title(conn, "tmdb", "show", 9, str(_key(9)),
+                                            title="Named Since"))
+        self.assertEqual([row["title"] for row in await lifecycle.open_questions(self.user_id)],
+                         ["Named Since", "As Told"])
 
     async def test_a_season_already_declined_is_not_raised_again(self):
         """The row is re-derived from viewing every time viewing is read, so a

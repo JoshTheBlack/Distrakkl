@@ -35,14 +35,15 @@ is news (`news`): an incremental pass, a title's re-read or a mark is; a first
 fill or a re-read of the whole history is history. Even then only an INSERTED
 play or a date moved LATER (a service's "watched again") is fresh — a play that
 arrives as it is stored, or whose date moved earlier, raises nothing, or every
-pass would re-ask yesterday's questions. A flag already set is never cleared
+pass would re-ask yesterday's questions. A play the service lists under a NEW ID
+is the same play and raises nothing either (`_plan`). A flag already set is never cleared
 here: clearing is the tracker's, in the transaction that writes the questions
 it raised.
 """
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Set
 from typing import Any, NamedTuple
 
 import anyio.to_thread
@@ -266,11 +267,30 @@ class _Planned(NamedTuple):
         return not (self.inserts or self.updates or self.removes) and self.registration.empty
 
 
+def _viewing(media: str, own_id: str | None, season: int | None, number: int | None,
+             watched_at: int | None) -> tuple:
+    """What a play is a viewing OF and when — everything but the id it goes by."""
+    return (media, own_id, season, number, watched_at)
+
+
 def _plan(conn: db.Connection, user_id: int, source: str, plays: list[Play], *,
-          news: bool, scope: list[tuple[str, str]] | None, now: int) -> _Planned:
+          news: bool, scope: list[tuple[str, str]] | None, named: Set[str],
+          now: int) -> _Planned:
     """One turn's decisions: every play's title and season, and what writing them
     would change. `scope`, for a replace, is the (media, own id) titles whose
-    stored plays not among `plays` are removed."""
+    stored plays not among `plays` are removed; `named` is every play id the
+    whole read names, of which this turn may hold a part.
+
+    A PLAY UNDER A NEW ID IS THE PLAY IT WAS. Trakt reissues the ids of old
+    history entries: MEASURED on one viewer's history, 6,616 of 26,416 plays
+    came back within a month as the same episode at the same instant under
+    another id. Read as one play gone and another arrived, each was news, and
+    the tracker asked about 239 seasons watched years before. So an arriving
+    play no stored id names takes over the stored row saying the same viewing
+    whose own id the service no longer names — one row for one play, so a
+    viewing the service really logs twice stays two — and `fresh` stays as it
+    was: an id is not a viewing. A history write with no scope (a first fill)
+    does not look: it reads a page at a time, and cannot say an id is gone."""
     order, registering = _registering(source, plays)
     registration = metadata.plan_registering(conn, registering, now=now)
     key_of = {title: found.key for title, found in zip(order, registration.identities)
@@ -286,19 +306,33 @@ def _plan(conn: db.Connection, user_id: int, source: str, plays: list[Play], *,
 
     stored = {row.play_id: row for row in _stored(conn, _BY_PLAY_SQL, user_id, source,
                                                   (play.play_id for play in plays))}
-    removes: list[int] = []
-    if scope:
-        owned = set(scope)
-        arriving = {play.play_id for play in plays}
-        for row in _stored(conn, _BY_TITLE_SQL, user_id, source, (own for _m, own in scope)):
-            if (row.media, row.own_id) in owned and row.play_id not in arriving:
-                removes.append(row.rowid)
+    owned = set(scope or ())
+    if not scope and news:
+        owned = {(play.media, play.own_id) for play in plays
+                 if play.play_id not in stored and play.own_id is not None}
+    # The stored plays of these titles whose ids the read no longer names.
+    unnamed = [row for row in (_stored(conn, _BY_TITLE_SQL, user_id, source,
+                                       (own for _m, own in owned)) if owned else ())
+               if (row.media, row.own_id) in owned and row.play_id not in named]
+    reissued: dict[tuple, list[_Stored]] = {}
+    for row in unnamed:
+        reissued.setdefault(_viewing(row.media, row.own_id, row.season, row.number,
+                                     row.watched_at), []).append(row)
+    taken: set[int] = set()
     inserts: list[list] = []
     updates: list[list] = []
     fresh = 0
     for play, key, (season, number) in zip(plays, keys, coordinates):
         values = [play.media, key, play.own_id, season, number, play.watched_at]
         row = stored.get(play.play_id)
+        if row is None and play.own_id is not None:
+            same = reissued.get(_viewing(play.media, play.own_id, season, number,
+                                         play.watched_at))
+            if same:
+                was = same.pop(0)
+                taken.add(was.rowid)
+                updates.append([was.rowid, *values, 0, play.play_id])
+                continue
         if row is None:
             inserts.append([play.play_id, *values, int(news)])
             fresh += int(news)
@@ -306,8 +340,10 @@ def _plan(conn: db.Connection, user_id: int, source: str, plays: list[Play], *,
         if values == [getattr(row, column) for column in _COLUMNS]:
             continue
         marks = news and _later(play.watched_at, row.watched_at)
-        updates.append([row.rowid, *values, int(marks)])
+        updates.append([row.rowid, *values, int(marks), row.play_id])
         fresh += int(marks)
+    # Only a replace says the plays it does not name are gone.
+    removes = [row.rowid for row in unnamed if row.rowid not in taken] if scope else []
     return _Planned(inserts, updates, removes, registration, fresh)
 
 
@@ -326,7 +362,8 @@ _UPDATE_SQL = (
     "UPDATE watch_plays SET "
     + ", ".join(f"{column} = json_extract(r.value, '$[{at + 1}]')"
                 for at, column in enumerate(_COLUMNS))
-    + ", fresh = CASE WHEN json_extract(r.value, '$[7]') THEN 1 ELSE watch_plays.fresh END "
+    + ", fresh = CASE WHEN json_extract(r.value, '$[7]') THEN 1 ELSE watch_plays.fresh END, "
+    "play_id = json_extract(r.value, '$[8]') "
     "FROM json_each(:rows) r WHERE watch_plays.rowid = json_extract(r.value, '$[0]')")
 _REMOVE_SQL = "DELETE FROM watch_plays WHERE rowid IN (SELECT value FROM json_each(:rows))"
 
@@ -348,7 +385,7 @@ def _apply(conn: db.Connection, planned: _Planned, *, user_id: int, source: str)
 
 
 async def _write_turn(user_id: int, source: str, plays: list[Play], *, news: bool,
-                      scope: list[tuple[str, str]] | None) -> Written:
+                      scope: list[tuple[str, str]] | None, named: Set[str]) -> Written:
     """One bounded turn: decided outside the writer queue (db.decide) and used in
     the turn while what it read reads the same — and A TURN THAT WOULD CHANGE
     NOTHING TAKES NO TURN AT ALL. That much is safe to decide outside the queue
@@ -359,7 +396,8 @@ async def _write_turn(user_id: int, source: str, plays: list[Play], *, news: boo
     now = db.now()
 
     def prepare(conn: db.Connection) -> _Planned:
-        return _plan(conn, user_id, source, plays, news=news, scope=scope, now=now)
+        return _plan(conn, user_id, source, plays, news=news, scope=scope, named=named,
+                     now=now)
 
     decided = await db.decide(prepare)
     if decided.value.empty:
@@ -384,9 +422,10 @@ async def upsert(user_id: int, source: str, plays: Iterable[Play], *, news: bool
     checked = await anyio.to_thread.run_sync(
         lambda: _deduped([_checked(declared, play) for play in plays]))
     out = Written()
+    named = {play.play_id for play in checked}
     for at in range(0, len(checked), TURN_PLAYS):
         out += await _write_turn(user_id, source, checked[at:at + TURN_PLAYS], news=news,
-                                 scope=None)
+                                 scope=None, named=named)
     return out
 
 
@@ -410,7 +449,8 @@ async def replace_titles(user_id: int, source: str,
     batches = await anyio.to_thread.run_sync(lambda: _batched(declared, titles))
     out = Written()
     for scope, plays in batches:
-        out += await _write_turn(user_id, source, plays, news=news, scope=scope)
+        out += await _write_turn(user_id, source, plays, news=news, scope=scope,
+                                 named={play.play_id for play in plays})
     return out
 
 

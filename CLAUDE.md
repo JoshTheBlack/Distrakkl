@@ -867,7 +867,12 @@ naming another title taught to neither) and its entry is filed in `service_ids`
 write a fixed number of statements a turn, and WRITE ONLY WHAT WOULD CHANGE: an
 unchanged import takes no turn at all. `fresh` (news the tracker has not acted
 on) is set only when the caller says the write is news AND a play was inserted
-or its date moved later, and never cleared there. A play is a holder: a re-key
+or its date moved later, and never cleared there. A PLAY UNDER A NEW ID IS THE PLAY
+IT WAS (`plays._plan`): Trakt reissues the ids of old history entries (MEASURED,
+6,616 of one viewer's 26,416 within a month), so an arriving play no stored id names
+takes over the row saying the same viewing — title, episode, instant — whose id the
+read no longer names, and is neither inserted nor news; read as new plays, they
+raised 239 questions about seasons watched years before. A play is a holder: a re-key
 moves it (title_key is not in its unique key, so nothing collides) and
 `merge.entry` moves a service's plays with its entry, by own id. AN ENTRY THAT
 IS ONE SEASON OF ITS TITLE (Simkl's anime) is filed in the TITLE's numbering —
@@ -1047,7 +1052,16 @@ keyed as the tracker files their titles, and `lifecycle.reconcile_history`
 writes the questions they raise and clears them IN ONE TRANSACTION
 (`settle=`; `store.open_prompts_in`), so a failure before it commits raises them
 again — and raising one again changes nothing (an open question keeps its play, a
-refusal covers what it answered, an answered one is placed). EVERY MARK OF THE
+refusal covers what it answered, an answered one is placed). ONLY A RECENT VIEWING
+ASKS ABOUT A SEASON NOTHING KNOWS (`lifecycle.ASK_WITHIN_SECONDS`, thirty days,
+measured from when the question is raised, so an unanswered one does not lapse; an
+undated play is not recent): a service importing old history reports every play of
+it as new. A question is CALLED WHAT THE STORE CALLS ITS SHOW NOW
+(`lifecycle.open_questions`; the stored words only where nothing does), drawing one
+queues the show's description, and the month asks whether it has been named as it
+does for an untitled film. A ✗ is a verdict's for-ever refusal only where the month
+on screen records the season as finished: a second press on an answered question
+writes nothing. EVERY MARK OF THE
 APP'S OWN HISTORY TAKES ONE PATH, `app/distrakt/marks.py`'s `mark` — an episode,
 a catch-up, a film, the tracker's "add a film" (a film is its film case): the
 play is named by the thing and its instant (`play_id`; a film's spelling is the

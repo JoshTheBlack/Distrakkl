@@ -1398,6 +1398,17 @@ async def _live_month_payload(user_id: int, doc: dict, month_key: str, settings,
             + [metadata_refresh.Wanted(str(Media.MOVIE), film.get("ids") or {})
                for film in movies or []],
             budget=metadata_refresh.ROWS_BUDGET)
+    # A QUESTION DRAWN IS A TITLE VIEWED TOO, and the one likeliest to have no
+    # name: it is about a show the tracker has never held, which nothing else
+    # may have asked any service to describe.
+    asked_about = [*questions.unknown, *questions.given_up,
+                   *(offer.play for offer in questions.rewatched)]
+    if asked_about:
+        metadata_refresh.viewed(
+            settings,
+            [metadata_refresh.Wanted(str(play.key.media), dict(play.ids or {}))
+             for play in asked_about],
+            budget=metadata_refresh.ROWS_BUDGET)
 
     with span("payload.render"):
         # The first notice takes the PREMIERE records alone. It announces what
@@ -1652,6 +1663,13 @@ _ASK_ORDER = (("unknown", "unknown_episodes"), ("given_up", "given_up_episodes")
               ("unbacked", "unbacked_verdicts"))
 
 
+def _play_questions(payload: dict) -> list[dict]:
+    """The payload's questions that a play raised: every kind but the unbacked
+    verdict, which is about a record and has no open question behind it."""
+    return [ask for kind, field in _ASK_ORDER if kind != "unbacked"
+            for ask in payload.get(field) or []]
+
+
 def _ask_rows(payload: dict) -> list[dict]:
     """Every outstanding question in the payload, as the row template reads them:
     what the history event said, plus this kind's own sentence and verb."""
@@ -1833,7 +1851,8 @@ def _month_context(request: Request, payload: dict, year: int, month: int,
         "month_query": f"?year={year}&month={month}",
         # A film drawn untitled is being described behind the page; the month asks
         # until it is named, and fetches itself again then (`_naming_url`).
-        "naming_url": _naming_url(year, month, payload.get("movies")),
+        "naming_url": _naming_url(year, month, [*(payload.get("movies") or []),
+                                                *_play_questions(payload)]),
         "naming_every": NAMING_EVERY_SECONDS,
         # A month held for a first read draws the read's progress beside it, and
         # fetches itself again once the read has ended (distrakt_history_reading).
@@ -1851,8 +1870,8 @@ def _month_context(request: Request, payload: dict, year: int, month: int,
     }
 
 
-# HOW OFTEN AND HOW LONG A MONTH WITH AN UNTITLED FILM ASKS WHETHER IT HAS BEEN
-# NAMED. A film drawn with no title is queued for description as the month is
+# HOW OFTEN AND HOW LONG A MONTH WITH AN UNTITLED FILM — or a question about a show
+# nothing has named — ASKS WHETHER IT HAS BEEN NAMED. A film drawn with no title is queued for description as the month is
 # drawn (refresh.viewed), and the pass behind the page names it within seconds —
 # MEASURED, a backfilled August's three films five seconds after the first draw.
 # Twenty asks three seconds apart is a minute: a film no service can describe
@@ -1861,28 +1880,30 @@ NAMING_EVERY_SECONDS = 3
 NAMING_TRIES = 20
 
 
-def _naming_url(year: int, month: int, movies, tries: int = 0) -> str:
-    """Where a month drawing untitled films asks whether one has been named —
+def _naming_url(year: int, month: int, drawn, tries: int = 0) -> str:
+    """Where a month drawing untitled films or questions (`drawn`) asks whether one has been named —
     carrying how many it drew untitled, which is what "named since" is measured
-    against — or "" when every film has a title, or after `NAMING_TRIES` asks."""
-    untitled = sum(1 for film in movies or () if not film.get("title"))
+    against — or "" when every one has a title, or after `NAMING_TRIES` asks."""
+    untitled = sum(1 for row in drawn or () if not row.get("title"))
     if not untitled or tries >= NAMING_TRIES:
         return ""
     return (f"/distrakt/fragments/naming?year={year}&month={month}"
             f"&untitled={untitled}&tries={tries + 1}")
 
 
-async def _untitled_films(user_id: int, month_key: str, settings) -> list[dict]:
+async def _untitled(user_id: int, month_key: str, settings) -> list[dict]:
     """The films the month on screen draws with no title: a closed month's
     snapshot (named from the store first, `film_snapshots.name_month`), else the
-    films its plays draw — each in the store's words as they are now."""
+    films its plays draw — and, for the month under way, the open questions about
+    a show with none — each in the store's words as they are now."""
     doc = await distrakt_store.load_month(user_id, month_key)
     if doc is not None and doc.get("closed"):
         films = await film_snapshots.name_month(user_id, month_key, list(doc.get("movies") or []))
     else:
         films = await watch_history.films_in_month(user_id, month_key,
                                                    watch_history.viewer_tz(settings))
-    return [film for film in films if not film.get("title")]
+    asked = await lifecycle.open_questions(user_id) if month_key == _this_month() else []
+    return [row for row in (*films, *asked) if not row.get("title")]
 
 
 async def _poster_order(user_id: int) -> tuple[str, ...]:
@@ -2171,7 +2192,7 @@ async def distrakt_month_fragment(request: Request):
 
 @guard.get("/distrakt/fragments/naming", AuthLevel.DISTRAKT_APPROVED)
 async def distrakt_naming(request: Request):
-    """Whether a film the month drew untitled has been named since — what the
+    """Whether a film or question the month drew untitled has been named since — what the
     month's naming element asks every few seconds (_distrakt_month.html).
 
     NAMED, AND THE MONTH FETCHES ITSELF AGAIN (`_and_the_month`): the answer
@@ -2186,7 +2207,7 @@ async def distrakt_naming(request: Request):
     drawn = _count_param(params.get("untitled"))
     tries = _count_param(params.get("tries"))
     settings = await viewer.settings_for_user(user_id)
-    untitled = await _untitled_films(user_id, distrakt_store.month_key(year, month), settings)
+    untitled = await _untitled(user_id, distrakt_store.month_key(year, month), settings)
     if len(untitled) < drawn:
         return _and_the_month(HTMLResponse('<div id="distraktNaming" hidden></div>'))
     return templates.TemplateResponse(request, "_distrakt_naming.html", {
@@ -4211,6 +4232,14 @@ async def _season_options(user_id: int, pick, year: int, month: int) -> list:
     return options
 
 
+async def _settled_as_finished(user_id: int, key: ItemKey, season: int, month_key: str) -> bool:
+    """Whether `month_key` itself records the season as finished — the only thing
+    an unbacked-verdict question is asked about (lifecycle.unbacked_verdicts)."""
+    return any(record["key"] == str(key) and int(record["season"]) == int(season)
+               for record in await distrakt_store.month_records(
+                   user_id, month_key, {distrakt_store.RecordKind.COMPLETED}))
+
+
 async def _outstanding_play(user_id: int, key: ItemKey, season: int) -> dict | None:
     """The play that raised a still-open question about `(key, season)`, or None.
 
@@ -5115,9 +5144,10 @@ async def api_distrakt_unknown_dismiss(request: Request):
     # raised by a play and always has an outstanding row (lifecycle.
     # reconcile_history writes one before the question is ever rendered), while an
     # unbacked verdict is derived from the records on every load and never has
-    # one. Asking the store therefore answers it outright — and it keeps a client
-    # from being able to choose how long its own refusal lasts, which is the part
-    # that should not be up for negotiation.
+    # one, and is only ever about a season the month on screen records as finished.
+    # Asking the store therefore answers it outright — and it keeps a client from
+    # being able to choose how long its own refusal lasts, which is the part that
+    # should not be up for negotiation.
     asked = await _outstanding_play(user_id, key, season)
     if asked is not None:
         # NOT FOR WHAT HAS BEEN WATCHED SO FAR, and nothing more: the refusal
@@ -5125,9 +5155,15 @@ async def api_distrakt_unknown_dismiss(request: Request):
         await distrakt_store.dismiss_prompt(
             user_id, key, season, distrakt_store.DISMISSAL_HISTORY,
             covered=await lifecycle.plays_answered(user_id, key, season, asked))
-    else:
+    elif await _settled_as_finished(user_id, key, season,
+                                    distrakt_store.month_key(*_viewed_month(request))):
         await distrakt_store.dismiss_prompt(user_id, key, season,
                                             distrakt_store.DISMISSAL_VERDICT)
+    # NEITHER OF THOSE IS A QUESTION ALREADY ANSWERED, and nothing more is written:
+    # it is a second press on a row the first has not taken away yet, whose "not
+    # for what I have watched so far" stands. Taken for a verdict's refusal, it
+    # silenced the season for ever.
+    #
     # TWO WRITES BECAUSE THEY SAY DIFFERENT THINGS. The dismissal is the refusal
     # itself — permanent for a verdict, a watermark for a history question.
     # Closing the open prompt retires THIS outstanding question. A decline needs

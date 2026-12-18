@@ -1958,7 +1958,7 @@ async def open_prompts(user_id: int) -> list[dict]:
     """
     rows = await db.fetch_all(
         "SELECT media, match_source, match_id, season, number, title, ids_json, "
-        "       watched_at "
+        "       watched_at, created_at "
         "FROM distrakt_open_prompts WHERE user_id = ? ORDER BY created_at, rowid",
         (user_id,),
     )
@@ -1979,5 +1979,6 @@ async def open_prompts(user_id: int) -> list[dict]:
             "title": str(row["title"] or ""),
             "ids": ids if isinstance(ids, dict) else {},
             "watched_at": str(row["watched_at"] or ""),
+            "created_at": int(row["created_at"]),
         })
     return out
