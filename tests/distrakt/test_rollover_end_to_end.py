@@ -377,12 +377,20 @@ class RolloverOverHttpTestCase(AppTestCase):
             return self.import_month(OPENING, premieres)
 
 
+# One instant for every play here, so a play reported twice is the same viewing:
+# stamped as each was built, two of them a second apart were a later one.
+WATCHED_AT = datetime.now(timezone.utc).isoformat()
+
+
 def _play(trakt_id: int, season: int = 1, number: int = 7,
           title: str = "") -> watch_history.EpisodePlay:
-    """One episode play as a history pull hands it over."""
+    """One episode play as a history pull hands it over — watched just now, by the
+    REAL clock, which is the one a question is stamped with (fake_today moves the
+    calendar alone)."""
     return watch_history.EpisodePlay(
         ItemKey(Media.SHOW, "tmdb", str(trakt_id)), season, number,
-        title or f"Show {trakt_id}", {"trakt": trakt_id, "tmdb": trakt_id})
+        title or f"Show {trakt_id}", {"trakt": trakt_id, "tmdb": trakt_id},
+        WATCHED_AT)
 
 
 class ASeasonThatTurnedOutNotToBeFinishedTests(RolloverOverHttpTestCase):
@@ -516,6 +524,20 @@ class AnsweringTheUntrackedEpisodeTests(RolloverOverHttpTestCase):
                                 json={"key": "show:tmdb:999", "season": 3})
         self.assertEqual(resp.status_code, 200, resp.text)
         self.assertEqual(self.ask()["unknown_episodes"], [])
+
+    def test_saying_no_twice_is_still_not_for_ever(self):
+        """The second press of a double click finds the question answered. It was
+        written as a verdict's refusal, and the season was never asked about again."""
+        self.ask()
+        for _press in range(2):
+            resp = self.client.post("/api/distrakt/unknown-dismiss",
+                                    json={"key": "show:tmdb:999", "season": 3})
+            self.assertEqual(resp.status_code, 200, resp.text)
+        refused = asyncio.run(distrakt_store.dismissed_prompts(self.user_id))
+        self.assertEqual([found[0] for found in refused.values()], ["history"])
+        with fake_today(ON_THE_FIRST):
+            later = self.get_month(OPENING, plays=[_play(999, 3, 5)])
+        self.assertEqual([u["number"] for u in later["unknown_episodes"]], [5])
 
     def test_saying_no_writes_no_record_anywhere(self):
         """Declining is not a verdict. Nothing is added to the month, and nothing

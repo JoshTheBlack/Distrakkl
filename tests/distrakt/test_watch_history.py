@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import inspect
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -312,10 +313,12 @@ class FreshPlaysRaiseTheirQuestionsOnceTests(WatchStateTestCase):
     commits raises them again, and raising one again changes nothing."""
 
     MONTH = "2026-09"
-    PLAYED = "2026-09-03T21:00:00Z"
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
+        # Yesterday: only a recent viewing of a season nothing knows is asked about.
+        self.PLAYED = datetime.fromtimestamp(db.now() - 86_400, timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
         # A season nothing on the tracker holds, watched: a question to ask.
         await store_watches(self.user_id, SHOW(4242), {2: {1: self.PLAYED}}, ids={"trakt": 42},
                             news=True)

@@ -86,6 +86,7 @@ from typing import NamedTuple
 from . import counts, discord_fmt, history_passes, live, store, watch_history
 from .store import RecordKind
 from .. import clock, db
+from ..metadata import labels
 from ..providers.base import ItemKey, parse_item_key
 from ..sources import prefs as source_prefs
 
@@ -786,6 +787,22 @@ async def find_shown_season(user_id: int, key: ItemKey, season: int, *,
 _DISMISSAL_GRACE_SECONDS = 60
 
 
+# HOW LONG AFTER A VIEWING THE TRACKER STILL ASKS ABOUT IT. A play arrives as news
+# whenever the service first reports it, which can be years after it was watched:
+# an import of somebody's old history is thousands of them, and each untracked
+# season would be a question about something long over. A month is long enough
+# for somebody who opens the tracker now and then.
+ASK_WITHIN_SECONDS = 30 * 86_400
+
+
+def _recent_viewing(watched_at: str, asked_at: int) -> bool:
+    """Whether a play was recent when its question was (or is being) raised —
+    measured from then and not from today, so a question nobody has answered yet
+    does not lapse by waiting. A play with no day cannot show that it is."""
+    when = watch_history.watched_at_epoch(watched_at)
+    return when is not None and when >= asked_at - ASK_WITHIN_SECONDS
+
+
 def _still_declined(play: watch_history.EpisodePlay,
                     declined: dict[tuple[str, int], store.Refusal],
                     address: tuple[str, int], tz) -> bool:
@@ -1002,6 +1019,10 @@ async def reconcile_history(user_id: int,
             batch = [play for play in batch if _watched_after(play, placed.month, tz)]
         elif placed is not None and placed.record["kind"] != RecordKind.ABANDONED:
             continue  # this month's premiere; the ordinary transitions have it
+        elif placed is None:
+            # Nothing knows the season, and only a recent viewing says the viewer
+            # might want it known (ASK_WITHIN_SECONDS).
+            batch = [play for play in batch if _recent_viewing(play.watched_at, db.now())]
         if declined is None:
             declined = await store.dismissed_prompts(user_id)
         # A VERDICT REFUSAL SAYS NOTHING ABOUT A RE-WATCH. It was "stop asking
@@ -1037,6 +1058,20 @@ async def reconcile_history(user_id: int,
     return await standing_questions(user_id, month=month, tz=tz)
 
 
+async def open_questions(user_id: int) -> list[dict]:
+    """The viewer's open questions (store.open_prompts), each called what the
+    title store calls its title NOW. The words stored with a question are those
+    of the moment it was raised, and a show nobody has tracked usually had none
+    yet: its description is fetched because the question was drawn. They are
+    kept only where the store still has nothing."""
+    rows = await store.open_prompts(user_id)
+    if not rows:
+        return []
+    words = await db.run(lambda conn: labels.title_words(conn, {str(row["key"]) for row in rows}))
+    return [{**row, "title": words.get(str(row["key"]), ("", None))[0] or row["title"]}
+            for row in rows]
+
+
 async def standing_questions(user_id: int, *, month: str, tz) -> HistoryQuestions:
     """Every question this viewer still has outstanding, split the way the page
     asks them.
@@ -1059,7 +1094,7 @@ async def standing_questions(user_id: int, *, month: str, tz) -> HistoryQuestion
     viewer gave up on it and has watched it again (`given_up`), or an earlier
     month finished it and they have watched it again (`rewatched`).
     """
-    stored = await store.open_prompts(user_id)
+    stored = await open_questions(user_id)
     if not stored:
         return HistoryQuestions([], [], [])
     # THE SAME NARROWING reconcile_history makes, for the same reason: an
@@ -1120,6 +1155,11 @@ async def standing_questions(user_id: int, *, month: str, tz) -> HistoryQuestion
         if (address in finished_here
                 or (placed is not None and placed.month is None)
                 or (placed is not None and kind != RecordKind.ABANDONED)):
+            await store.close_prompt(user_id, key, season)
+            continue
+        # A question about a season nothing knows, raised by an old viewing before
+        # reconcile_history stopped raising them: spent for the same reason.
+        if placed is None and not _recent_viewing(play.watched_at, row["created_at"]):
             await store.close_prompt(user_id, key, season)
             continue
         (unknown if placed is None else given_up).append(play)

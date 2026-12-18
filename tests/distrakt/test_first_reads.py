@@ -20,14 +20,17 @@ the subject it is set in process.
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import date
+from html import unescape
 from unittest.mock import AsyncMock, patch
 
 from app import db, distrakt as distrakt_store
 from app.distrakt import history_passes, lifecycle, rollover, tracker_settings
+from app.metadata import refresh as metadata_refresh
 from app.providers.base import ItemKey, Media, PassMode
 from tests.distrakt.test_month_fragment import KEY, MonthFragmentTestCase
-from tests.support import DatabaseTestCase, TrackerMonth, store_watches
+from tests.support import DatabaseTestCase, TrackerMonth, put_title, store_watches
 
 READING = history_passes.FirstReads(reading=("trakt",))
 FAILED_ALONE = history_passes.FirstReads(failed=("trakt",))
@@ -156,6 +159,28 @@ class AMonthHeldForAFirstReadTests(MonthFragmentTestCase):
         self.assertNotIn("monthReading", drawn.html)
         self.assertEqual(len(self.completed()), 1)
         self.assertEqual(self.questions(), 1)
+
+    def test_a_question_about_a_show_nothing_has_named_asks_for_its_name(self):
+        """Drawn with no name, it queues the show's description and the month asks
+        whether it has come; once it has, the month draws it."""
+        self.an_unknown_play()
+        read = history_passes.FirstReads(read=("trakt",))
+        with patch.object(metadata_refresh, "viewed") as viewed:
+            drawn = self.month_with(read)
+        queued = [title.ids.get("tmdb") for call in viewed.call_args_list for title in call.args[1]]
+        self.assertIn(777, [int(tmdb) for tmdb in queued if tmdb])
+        self.assertIn("Something S01E01", drawn.html)
+        asker = re.search(r'hx-get="(/distrakt/fragments/naming[^"]*)"', drawn.html)
+        self.assertIsNotNone(asker, "nothing asks whether the show has been named")
+        url = unescape(asker.group(1))
+        self.assertIn("/distrakt/fragments/naming", self.client.get(url).text)
+        asyncio.run(db.run(lambda conn: put_title(conn, "tmdb", "show", 777, "show:tmdb:777",
+                                                  title="Named Since")))
+        self.assertNotIn("/distrakt/fragments/naming", self.client.get(url).text)
+        with patch.object(metadata_refresh, "viewed"):
+            drawn = self.month_with(read)
+        self.assertIn("Named Since S01E01", drawn.html)
+        self.assertNotIn("/distrakt/fragments/naming", drawn.html)
 
     def test_a_failed_first_read_with_nothing_read_holds_and_says_it_could_not_finish(self):
         self.whole_season_watched()
