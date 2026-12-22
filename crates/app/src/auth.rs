@@ -7,7 +7,7 @@
 
 use crate::{
     App, crypto,
-    crypto::{hash, same, token},
+    crypto::{disguise, hash, same, token, undisguise},
     error::{ApiFail, Fail, Res},
     ids::{self, now},
     passkey,
@@ -49,6 +49,8 @@ pub struct User {
     pub prefs: Prefs,
     /// Empty for API keys, which browsers never send on their own and so need no such token.
     pub csrf: String,
+    /// The same, as it is written into this one page.
+    pub form_token: String,
     /// The administrator looking through this person's eyes, on a rehearsal copy.
     pub seen_by: Option<String>,
 }
@@ -76,6 +78,7 @@ fn user(r: &Row, at: usize) -> User {
         picture: r.opt_text(at + 4).map(String::from),
         prefs: serde_json::from_str(r.text(at + 5)).unwrap_or_default(),
         csrf: String::new(),
+        form_token: String::new(),
         seen_by: None,
     }
 }
@@ -345,14 +348,14 @@ impl App {
             }
         }
         let mut u = user(&row, 5);
-        let mut csrf = row.text(0).to_string();
+        let csrf = row.text(0).to_string();
         if let (true, true, Some(other)) = (self.cfg.rehearsal, u.admin, row.opt_int(4)) {
             let sql = format!("SELECT {PERSON} FROM person p WHERE p.id = ?");
             if let Some(r) = self.db.row(&sql, &vals![other]).await? {
                 u = User { seen_by: Some(u.name), ..user(&r, 0) };
             }
         }
-        std::mem::swap(&mut u.csrf, &mut csrf);
+        (u.form_token, u.csrf) = (disguise(&csrf), csrf);
         Ok(Some(u))
     }
 
@@ -614,7 +617,7 @@ pub fn from_here(app: &App, headers: &HeaderMap) -> bool {
 }
 
 pub fn check_csrf(app: &App, headers: &HeaderMap, user: &User, sent: &str) -> Res<()> {
-    if !from_here(app, headers) || user.csrf.is_empty() || !same(&user.csrf, sent) {
+    if !from_here(app, headers) || user.csrf.is_empty() || !undisguise(sent).is_some_and(|s| same(&user.csrf, &s)) {
         return Err(Fail::new(403, "This page has expired. Go back, reload it and try again."));
     }
     Ok(())

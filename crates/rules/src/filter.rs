@@ -58,9 +58,10 @@ pub struct Filter {
     pub language: Rule,
     pub country: Rule,
     pub network: Rule,
-    pub status: Rule,
     /// Leave out titles nobody has a poster for.
     pub poster: bool,
+    /// Leave out films hardly anyone has heard of.
+    pub known: bool,
 }
 
 /// What a filter looks at. Text is lower case.
@@ -71,8 +72,9 @@ pub struct Facts<'a> {
     pub language: &'a str,
     pub country: &'a str,
     pub network: &'a str,
-    pub status: &'a str,
     pub poster: bool,
+    /// A film hardly anyone has heard of.
+    pub obscure: bool,
 }
 
 /// Why a title was left out, for telling people what a filter hides.
@@ -83,14 +85,14 @@ pub enum Why {
     Language,
     Country,
     Network,
-    Status,
     Poster,
+    Popularity,
 }
 
 impl Filter {
     /// What a new person starts with, until they say which languages they watch.
     pub fn starting() -> Self {
-        let mut f = Self { poster: true, ..Self::default() };
+        let mut f = Self { poster: true, known: true, ..Self::default() };
         f.genre.add("-news,-talk-show,-reality,-soap,-game-show,-sport,-award-show");
         f
     }
@@ -104,8 +106,8 @@ impl Filter {
                 "language" => f.language.add(value),
                 "country" => f.country.add(value),
                 "network" => f.network.add(value),
-                "status" => f.status.add(value),
                 "poster" => f.poster = value == "yes",
+                "known" => f.known = value == "yes",
                 _ => {}
             }
         }
@@ -114,16 +116,13 @@ impl Filter {
 
     /// The same filter as name and value pairs, always in the same order.
     pub fn pairs(&self) -> Vec<(&'static str, String)> {
-        let rules = [
-            ("genre", &self.genre),
-            ("language", &self.language),
-            ("country", &self.country),
-            ("network", &self.network),
-            ("status", &self.status),
-        ];
+        let rules = [("genre", &self.genre), ("language", &self.language), ("country", &self.country), ("network", &self.network)];
         let mut out: Vec<_> = rules.into_iter().filter(|(_, r)| !r.is_empty()).map(|(n, r)| (n, r.write())).collect();
         if self.poster {
             out.push(("poster", "yes".into()));
+        }
+        if self.known {
+            out.push(("known", "yes".into()));
         }
         out
     }
@@ -143,10 +142,10 @@ impl Filter {
             Some(Why::Country)
         } else if !self.network.allows(one(f.network)) {
             Some(Why::Network)
-        } else if !self.status.allows(one(f.status)) {
-            Some(Why::Status)
         } else if self.poster && !f.poster {
             Some(Why::Poster)
+        } else if self.known && f.obscure {
+            Some(Why::Popularity)
         } else {
             None
         }
@@ -157,8 +156,7 @@ impl Filter {
 mod tests {
     use super::*;
 
-    const DRAMA: Facts =
-        Facts { genres: "|crime|drama|", language: "en", country: "us", network: "hbo", status: "returning", poster: true };
+    const DRAMA: Facts = Facts { genres: "|crime|drama|", language: "en", country: "us", network: "hbo", poster: true, obscure: false };
 
     fn f(s: &str) -> Filter {
         Filter::parse(s.split('&').filter_map(|p| p.split_once('=')))
@@ -183,6 +181,14 @@ mod tests {
         assert_eq!(f("language=-unknown").hides(&bare), Some(Why::Language));
         assert_eq!(f("genre=-unknown").hides(&bare), Some(Why::Genre));
         assert_eq!(f("poster=yes").hides(&bare), Some(Why::Poster));
+    }
+
+    #[test]
+    fn little_known_films_can_stay_out() {
+        let small = Facts { obscure: true, ..DRAMA };
+        assert_eq!(f("known=yes").hides(&small), Some(Why::Popularity));
+        assert_eq!(f("known=yes").hides(&DRAMA), None);
+        assert_eq!(f("").hides(&small), None);
     }
 
     #[test]

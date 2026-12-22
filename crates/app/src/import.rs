@@ -249,8 +249,10 @@ fn titles(c: &Connection, b: &mut Batch) -> Res<(Names, HashMap<i64, String>)> {
                 poster,
                 best(|p| n(r, &format!("{p}_runtime"))),
                 rating,
+                None::<i64>,
                 who,
-                described,
+                // How well known a film is wasn't kept, so those are described again.
+                if movie { described.min(1) } else { described },
             ],
         );
         countries.insert(id, country);

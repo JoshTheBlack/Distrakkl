@@ -146,6 +146,8 @@ pub const TABLES: &[Table] = &[
             ("poster", Text),
             ("runtime", OptInt),
             ("rating", OptInt),
+            // What TMDB calls popularity, times 100.
+            ("popularity", OptInt),
             // Which service described it (see the rank of a source), and when.
             ("source", Int),
             ("described", Int),

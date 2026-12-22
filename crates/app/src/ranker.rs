@@ -72,7 +72,7 @@ impl Rules {
                     language: &i.language,
                     country: &i.country,
                     network: &network,
-                    status: "",
+                    obscure: false,
                     poster: true,
                 })
                 .is_none()

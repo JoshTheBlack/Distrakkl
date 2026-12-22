@@ -42,6 +42,7 @@ fn facts(d: &Value, movie: bool) -> Facts {
         poster: poster(&d["poster_path"]),
         runtime: n(&d["runtime"]).or_else(|| n(&d["episode_run_time"][0])),
         rating: d["vote_average"].as_f64().filter(|_| n(&d["vote_count"]).unwrap_or(0) > 4).map(|r| (r * 10.0).round() as i64),
+        popularity: d["popularity"].as_f64().map(|p| (p * 100.0).round() as i64),
     }
 }
 

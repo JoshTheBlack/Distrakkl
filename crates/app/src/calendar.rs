@@ -113,6 +113,8 @@ pub struct Card {
     pub episodes: i64,
     pub episode_name: String,
     pub runtime: Option<i64>,
+    #[serde(skip)]
+    pub popularity: Option<i64>,
     /// 1 mid-season finale, 2 season finale, 3 the end of the show.
     pub finale: i64,
     /// For a film: how it is released.
@@ -156,6 +158,9 @@ pub struct Found {
     /// How many titles you hid yourself.
     pub hidden: usize,
 }
+
+/// Films TMDB gives less attention than this, times 100, count as hardly heard of.
+const KNOWN: i64 = 200;
 
 const RELEASES: [&str; 7] = ["Release", "Premiere", "Limited release", "In cinemas", "Digital", "On disc", "On TV"];
 
@@ -236,8 +241,8 @@ impl App {
                 language: &c.language,
                 country: &c.country,
                 network: &c.network,
-                status: "",
                 poster: !c.poster.is_empty(),
+                obscure: c.movie && c.popularity.is_some_and(|p| p < KNOWN),
             };
             c.left_out = q.filter.hides(&facts);
             if let Some(why) = c.left_out {
@@ -320,6 +325,7 @@ impl App {
                 episode_name: r.take(6),
                 runtime: r.opt_int(7).or(r.opt_int(15)),
                 finale: r.int(5),
+                popularity: None,
                 release: "",
                 mark: Mark::None,
                 left_out: None,
@@ -331,7 +337,7 @@ impl App {
     async fn films(&self, q: &Ask, mine: &[i64]) -> Res<Vec<Card>> {
         let region = self.region();
         // A date from the person's own country replaces the one that doesn't say where it applies.
-        let sql = "SELECT r.title, r.kind, r.day, t.name, t.year, t.country, t.language, t.genres, t.poster, t.runtime FROM movie_release r JOIN title t ON t.id = r.title
+        let sql = "SELECT r.title, r.kind, r.day, t.name, t.year, t.country, t.language, t.genres, t.poster, t.runtime, t.popularity FROM movie_release r JOIN title t ON t.id = r.title
             WHERE r.day BETWEEN ? AND ? AND (r.region = ? OR (r.region = '' AND NOT EXISTS (SELECT 1 FROM movie_release x WHERE x.title = r.title AND x.region = ?)))";
         let rows = self.db.rows(sql, &vals![q.from, q.to, &region, &region]).await?;
         let mine: HashSet<&i64> = mine.iter().collect();
@@ -358,6 +364,7 @@ impl App {
                 episode_name: String::new(),
                 runtime: r.opt_int(9),
                 finale: 0,
+                popularity: r.opt_int(10),
                 release: RELEASES.get(r.int(1) as usize).copied().unwrap_or("Release"),
                 mark: Mark::None,
                 left_out: None,

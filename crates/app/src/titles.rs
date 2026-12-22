@@ -53,6 +53,8 @@ pub struct Facts {
     pub runtime: Option<i64>,
     /// Out of 100.
     pub rating: Option<i64>,
+    /// How much attention it gets at TMDB, times 100. Most titles stay under 100.
+    pub popularity: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -166,11 +168,13 @@ pub struct Title {
     pub runtime: Option<i64>,
     /// Out of 100.
     pub rating: Option<i64>,
+    /// How much attention it gets at TMDB, times 100. Most titles stay under 100.
+    pub popularity: Option<i64>,
     #[serde(skip)]
     pub described: i64,
 }
 
-pub const TITLE: &str = "t.id, t.movie, t.name, t.year, t.language, t.country, t.network, t.status, t.genres, t.overview, t.poster, t.runtime, t.rating, t.described";
+pub const TITLE: &str = "t.id, t.movie, t.name, t.year, t.language, t.country, t.network, t.status, t.genres, t.overview, t.poster, t.runtime, t.rating, t.described, t.popularity";
 
 pub fn title(r: &distrakkl_store::Row) -> Title {
     Title {
@@ -188,6 +192,7 @@ pub fn title(r: &distrakkl_store::Row) -> Title {
         runtime: r.opt_int(11),
         rating: r.opt_int(12),
         described: r.int(13),
+        popularity: r.opt_int(14),
     }
 }
 
@@ -196,7 +201,7 @@ pub fn marks(n: usize) -> String {
     vec!["?"; n].join(", ")
 }
 
-const FACTS: usize = 16;
+const FACTS: usize = 17;
 
 impl App {
     /// What the administrator has switched off for everybody.
@@ -290,7 +295,7 @@ impl App {
         ids.dedup();
         let sql = format!("SELECT {TITLE}, t.source FROM title t WHERE t.id IN ({{}})");
         let mut now_known: HashMap<i64, (Title, i64)> =
-            self.about(&sql, &ids).await?.iter().map(|r| (r.int(0), (title(r), r.int(14)))).collect();
+            self.about(&sql, &ids).await?.iter().map(|r| (r.int(0), (title(r), r.int(15)))).collect();
 
         // What is known about them.
         let mut rows: HashMap<i64, Vec<Val>> = HashMap::new();
@@ -314,6 +319,7 @@ impl App {
                 poster: String::new(),
                 runtime: None,
                 rating: None,
+                popularity: None,
                 described: 0,
             };
             let (o, by) = old.map_or((blank, 0), |(t, by)| (t.clone(), *by));
@@ -332,6 +338,7 @@ impl App {
                 poster: pick(&x.poster, &o.poster),
                 runtime: pick_n(x.runtime.filter(|r| *r > 0), o.runtime),
                 rating: pick_n(x.rating.filter(|r| *r > 0), o.rating),
+                popularity: x.popularity.or(o.popularity),
                 // Only TMDB describes a title fully; the others leave it waiting for that.
                 described: if f.source == source::TMDB { now() } else { o.described },
             };
@@ -353,6 +360,7 @@ impl App {
                 &t.poster,
                 t.runtime,
                 t.rating,
+                t.popularity,
                 by,
                 t.described
             ];
@@ -376,6 +384,7 @@ impl App {
             "poster",
             "runtime",
             "rating",
+            "popularity",
             "source",
             "described",
         ];
@@ -515,8 +524,8 @@ fn seen(x: &Facts) -> Seen<'_> {
         language: &x.language,
         country: &x.country,
         network: &x.network,
-        status: &x.status,
         poster: !x.poster.is_empty(),
+        obscure: false,
     }
 }
 

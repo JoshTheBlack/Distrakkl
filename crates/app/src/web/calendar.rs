@@ -282,6 +282,7 @@ fn filters(u: &User, q: &Q, networks: &[String]) -> Html {
                         (group("Networks", "network", &f.network, &networks))
                     }
                     (shell::check("poster", "yes", f.poster, shell::text("Leave out titles without a poster")))
+                    (shell::check("known", "yes", f.known, shell::text("Leave out films hardly anyone has heard of")))
                     p.faint { "Titles you are watching, or have watched before, are always shown." }
                     div.row {
                         button.main { "Apply" }
@@ -494,6 +495,7 @@ async fn start(State(app): State<Arc<App>>, u: User) -> Res<Html> {
                 h2 { "What can stay out?" }
                 (chips("genre", "-", &f.genre.never, &[noise(&NOISE), noise(&MORE_NOISE)].concat()))
                 (shell::check("poster", "yes", f.poster, shell::text("Titles without a poster, which are mostly tiny")))
+                (shell::check("known", "yes", f.known, shell::text("Films hardly anyone has heard of")))
             }
             p id="effect" role="status" {}
             div.row { button.main { "Show me the calendar" } button name="skip" value="yes" { "Skip" } }
@@ -530,7 +532,7 @@ async fn started(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
         let answers = Filter::parse(p.form.0.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         // What someone chose before and isn't asked about here stays.
         let mut f = prefs.filter();
-        (f.genre.never, f.language.only, f.poster) = (answers.genre.never, answers.language.only, answers.poster);
+        (f.genre.never, f.language.only, f.poster, f.known) = (answers.genre.never, answers.language.only, answers.poster, answers.known);
         prefs = prefs.with_filter(&f);
     }
     prefs.seen.insert("calendar".into());

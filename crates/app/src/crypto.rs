@@ -72,9 +72,33 @@ pub fn same(a: &str, b: &str) -> bool {
     aws_lc_rs::constant_time::verify_slices_are_equal(a.as_bytes(), b.as_bytes()).is_ok()
 }
 
+/// Writes a secret differently every time. Pages are compressed, and someone who could slip their
+/// own text into one and see how large it gets could otherwise guess a secret piece by piece.
+pub fn disguise(secret: &str) -> String {
+    let mut pad = random::<64>()[..secret.len().min(64)].to_vec();
+    let mixed: Vec<u8> = pad.iter().zip(secret.bytes()).map(|(a, b)| a ^ b).collect();
+    pad.extend(mixed);
+    B64.encode(pad)
+}
+
+pub fn undisguise(text: &str) -> Option<String> {
+    let all = B64.decode(text).ok()?;
+    let (pad, mixed) = all.split_at(all.len() / 2);
+    String::from_utf8(pad.iter().zip(mixed).map(|(a, b)| a ^ b).collect()).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disguised_secret_looks_different_every_time() {
+        let t = token();
+        let (a, b) = (disguise(&t), disguise(&t));
+        assert_ne!(a, b);
+        assert_eq!((undisguise(&a), undisguise(&b)), (Some(t.clone()), Some(t)));
+        assert_eq!((undisguise("?"), undisguise("")), (None, Some(String::new())));
+    }
 
     #[test]
     fn sealed_values_round_trip_and_reject_tampering() {

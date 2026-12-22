@@ -21,6 +21,7 @@ use axum::{
     routing::{get, post},
 };
 use std::sync::Arc;
+use tower_http::compression::CompressionLayer;
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
@@ -50,5 +51,6 @@ pub fn router(app: Arc<App>) -> Router {
         .fallback(|| async { Fail::new(404, "There's nothing at this address.") })
         .layer(DefaultBodyLimit::max(6 << 20))
         .layer(middleware::from_fn_with_state(app.clone(), crate::headers))
+        .layer(CompressionLayer::new())
         .with_state(app)
 }

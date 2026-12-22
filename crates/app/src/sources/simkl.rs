@@ -41,6 +41,7 @@ fn facts(m: &Value) -> Facts {
         poster: poster(&m["poster"]),
         runtime: s(&m["runtime"]).trim_end_matches('m').parse().ok(),
         rating: ["simkl", "imdb", "mal"].iter().find_map(|k| m["ratings"][k]["rating"].as_f64()).map(|r| (r * 10.0) as i64),
+        popularity: None,
     }
 }
 

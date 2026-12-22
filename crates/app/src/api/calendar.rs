@@ -60,9 +60,10 @@ struct CalendarQuery {
     /// Such as `us,gb`.
     country: Option<String>,
     network: Option<String>,
-    status: Option<String>,
     /// `yes` leaves out titles without a poster.
     poster: Option<String>,
+    /// `yes` leaves out films hardly anyone has heard of.
+    known: Option<String>,
     /// `yes` uses your usual filter instead of the values above.
     usual: Option<String>,
     /// `yes` also gives what the filter leaves out or you hid, saying which it is.

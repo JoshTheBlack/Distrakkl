@@ -57,6 +57,13 @@ impl App {
                     continue;
                 }
                 let started = now();
+                // Anything that sets it back to 0 from here on is asking for another run after this
+                // one. Should the app stop half-way, it is tried again within the hour.
+                let sql = "UPDATE job SET due = ? WHERE name = ?";
+                if let Err(e) = self.db.run(Stmt::new(sql, vals![started + (*every).min(HOUR), *name])).await {
+                    tracing::error!("a job couldn't be started: {e}");
+                    continue;
+                }
                 let done = self.clone().job(name).await;
                 let (failed, note, wait) = match done {
                     Ok(note) => (0, note, *every),
@@ -69,7 +76,7 @@ impl App {
                 if note != "Nothing to do" {
                     tracing::info!(job = name, seconds = now() - started, "{note}");
                 }
-                let sql = "UPDATE job SET due = ?, ran = ?, failed = CASE WHEN ? = 1 THEN failed + 1 ELSE 0 END, note = ? WHERE name = ?";
+                let sql = "UPDATE job SET due = CASE WHEN due = 0 THEN 0 ELSE ? END, ran = ?, failed = CASE WHEN ? = 1 THEN failed + 1 ELSE 0 END, note = ? WHERE name = ?";
                 if let Err(e) = self.db.run(Stmt::new(sql, vals![now() + wait, now(), failed, note, *name])).await {
                     tracing::error!("a job's result couldn't be saved: {e}");
                     tokio::time::sleep(Duration::from_secs(30)).await;
@@ -194,23 +201,33 @@ impl App {
         Ok(format!("{n} titles have news"))
     }
 
-    /// Finds titles that no other calendar told us about.
+    /// Finds titles that no other calendar told us about, and how well known the films are.
     async fn tmdb_calendar(&self) -> Res<String> {
         if self.setting("tmdb_api_key").is_none() {
             return Ok("Nothing to do".into());
         }
         let region = self.setting("region").unwrap_or("US".into()).to_uppercase();
         let mut new = 0;
-        for on in today() - 1..today() + 60 {
+        for on in day::month_start(day::month_of(today())).min(today() - 1)..today() + 60 {
             for movie in [false, true] {
                 let found: Vec<Found> =
                     self.tmdb_on(movie, on, &region).await?.iter().map(|r| crate::sources::tmdb::brief(r, movie)).collect();
                 let refs: HashSet<_> = found.iter().flat_map(|f| f.refs.clone()).map(|(s, r)| (s, movie, r)).collect();
                 let known = self.known(&refs).await?;
-                let fresh: Vec<Found> = found
-                    .into_iter()
-                    .filter(|f| !f.refs.iter().any(|(s, r)| known.contains_key(&(s.to_string(), movie, r.clone()))))
-                    .collect();
+                let (mut fresh, mut noted) = (vec![], vec![]);
+                for f in found {
+                    let id = f.refs.iter().find_map(|(s, r)| known.get(&(s.to_string(), movie, r.clone())));
+                    match (id, f.facts.as_ref().and_then(|x| x.popularity)) {
+                        (None, _) => fresh.push(f),
+                        (Some(id), Some(p)) if movie => {
+                            noted.push(Stmt::new("UPDATE title SET popularity = ? WHERE id = ?", vals![p, *id]))
+                        }
+                        _ => {}
+                    }
+                }
+                for part in noted.chunks(200) {
+                    self.db.batch(part).await?;
+                }
                 new += self.store(&fresh, false).await?.iter().flatten().count();
             }
         }
@@ -227,10 +244,10 @@ impl App {
         // First what has no name yet and what people follow, then what is on soon, then the rest that was never described.
         let sql = "SELECT t.id, t.movie, MIN(r.ref) FROM title t JOIN title_ref r ON r.title = t.id AND r.source = 'tmdb' AND r.movie = t.movie
             WHERE t.described <= 1 OR (t.described < ? AND t.status <> 'ended' AND (t.id IN (SELECT title FROM tracked) OR t.id IN (SELECT title FROM airing WHERE day BETWEEN ? AND ?)))
-            GROUP BY t.id, t.movie, t.name, t.described
-            ORDER BY CASE WHEN t.name = '' OR t.id IN (SELECT title FROM tracked) THEN 0 WHEN t.id IN (SELECT title FROM airing WHERE number = 1 AND day BETWEEN ? AND ?) THEN 1 WHEN t.id IN (SELECT title FROM airing WHERE day BETWEEN ? AND ?) THEN 2 ELSE 3 END, t.described
+            GROUP BY t.id, t.movie, t.name, t.described, t.popularity
+            ORDER BY CASE WHEN t.name = '' OR t.id IN (SELECT title FROM tracked) THEN 0 WHEN t.id IN (SELECT title FROM airing WHERE number = 1 AND day BETWEEN ? AND ?) THEN 1 WHEN t.id IN (SELECT title FROM airing WHERE day BETWEEN ? AND ?) THEN 2 WHEN t.popularity IS NULL AND t.id IN (SELECT title FROM movie_release WHERE day BETWEEN ? AND ?) THEN 2 ELSE 3 END, t.described
             LIMIT ?";
-        let args = vals![week, d - 2, d + 30, d - 14, d + 45, d - 14, d + 45, most];
+        let args = vals![week, d - 2, d + 30, d - 14, d + 45, d - 14, d + 45, d - 31, d + 45, most];
         let due: Vec<(i64, bool, String)> =
             self.db.rows(sql, &args).await?.into_iter().map(|mut r| (r.int(0), r.flag(1), r.take(2))).collect();
         if due.is_empty() {

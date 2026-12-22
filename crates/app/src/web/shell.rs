@@ -42,7 +42,7 @@ pub fn page(app: &App, u: &User, title: &str, at: At, width: &str, body: Html) -
     let here = |a: At| (a == at).then_some("page");
     document(
         title,
-        &u.csrf,
+        &u.form_token,
         html! {
             header.top {
                 a.brand href="/" { img src=(assets::url("wordmark.svg")) alt="Distrakkl" height="34"; }
@@ -120,7 +120,7 @@ pub fn message(title: &str, text: &str) -> Html {
 }
 
 pub fn csrf(u: &User) -> Html {
-    html! { input type="hidden" name="csrf" value=(u.csrf); }
+    html! { input type="hidden" name="csrf" value=(u.form_token); }
 }
 
 pub fn avatar(picture: Option<&str>, name: &str) -> Html {

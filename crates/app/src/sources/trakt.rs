@@ -31,6 +31,7 @@ pub fn facts(t: &Value) -> Facts {
         poster: if image.is_empty() || image.starts_with("http") { image } else { format!("https://{image}") },
         runtime: n(&t["runtime"]),
         rating: t["rating"].as_f64().filter(|_| n(&t["votes"]).unwrap_or(0) > 4).map(|r| (r * 10.0).round() as i64),
+        popularity: None,
     }
 }
 

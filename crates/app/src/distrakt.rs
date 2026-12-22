@@ -736,7 +736,7 @@ impl App {
 
     /// Networks someone's shows are on, for choosing an emoji for each.
     pub async fn own_networks(&self, person: i64) -> Res<Vec<String>> {
-        let sql = "SELECT DISTINCT t.network FROM title t WHERE t.network <> '' AND t.id IN (SELECT title FROM tracked WHERE person = ? UNION SELECT title FROM month_line WHERE person = ?) ORDER BY t.network";
+        let sql = "SELECT DISTINCT t.network FROM (SELECT title FROM tracked WHERE person = ? UNION SELECT title FROM month_line WHERE person = ?) m JOIN title t ON t.id = m.title WHERE t.network <> '' ORDER BY t.network";
         Ok(self.db.rows(sql, &vals![person, person]).await?.into_iter().map(|mut r| r.take(0)).collect())
     }
 
