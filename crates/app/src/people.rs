@@ -126,6 +126,25 @@ pub fn email(s: &str) -> Res<Option<String>> {
     }
 }
 
+/// Every table that says whose a row is. They go when the person does.
+const THEIRS: &[&str] = &[
+    "identity",
+    "passkey",
+    "session",
+    "api_key",
+    "ticket",
+    "feed",
+    "link",
+    "hidden",
+    "view",
+    "share",
+    "play",
+    "tracked",
+    "to_watch",
+    "month_line",
+    "board",
+];
+
 impl App {
     /// The log is a convenience, so failing to write it never fails what was being logged.
     pub async fn record(&self, who: &str, what: &str) {
@@ -221,23 +240,6 @@ impl App {
             Stmt::new(format!("DELETE FROM tier WHERE list IN (SELECT id FROM board_list WHERE board IN ({boards}))"), vals![id]),
             Stmt::new(format!("DELETE FROM board_list WHERE board IN ({boards})"), vals![id]),
             Stmt::new(format!("DELETE FROM board_item WHERE board IN ({boards})"), vals![id]),
-        ];
-        const THEIRS: &[&str] = &[
-            "identity",
-            "passkey",
-            "session",
-            "api_key",
-            "ticket",
-            "feed",
-            "link",
-            "hidden",
-            "view",
-            "share",
-            "play",
-            "tracked",
-            "to_watch",
-            "month_line",
-            "board",
         ];
         steps.extend(THEIRS.iter().map(|t| Stmt::new(format!("DELETE FROM {t} WHERE person = ?"), vals![id])));
         steps.push(Stmt::new("DELETE FROM person WHERE id = ?", vals![id]));
@@ -391,6 +393,7 @@ impl App {
     // ---- Pictures ----
 
     pub async fn set_picture(&self, u: &User, body: Vec<u8>) -> Res<()> {
+        let _turn = self.drawing.lock().await;
         let small = tokio::task::spawn_blocking(move || crate::pictures::avatar(&body))
             .await
             .map_err(|e| Fail::new(500, "The picture couldn't be read.").detail(e))??;
@@ -416,6 +419,16 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_someone_leaves_nothing_of_theirs() {
+        let mut owned: Vec<_> =
+            distrakkl_store::schema::TABLES.iter().filter(|t| t.columns.iter().any(|c| c.0 == "person")).map(|t| t.name).collect();
+        let mut gone = THEIRS.to_vec();
+        owned.sort();
+        gone.sort();
+        assert_eq!(owned, gone);
+    }
 
     #[test]
     fn addresses_that_could_do_harm_are_refused() {

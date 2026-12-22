@@ -25,7 +25,7 @@ use distrakkl_store::{Row, Stmt, vals};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk::JwkSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering::Relaxed};
 
 /// How often a signed-in session is confirmed with the provider.
 const RECHECK: i64 = 5 * 60;
@@ -33,10 +33,17 @@ const RECHECK: i64 = 5 * 60;
 const OUTAGE_GRACE: i64 = 20 * 60;
 /// Sessions are kept alive by use, up to this long without any.
 const SESSION_LIFE: i64 = 30 * 86_400;
+/// How long the provider gets to answer.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 const LOGIN_LIFE: i64 = 10 * 60;
-/// API keys don't pass through the provider, so they stop working once their owner has gone this
-/// long without a confirmed sign-in.
-const KEY_OWNER_LIMIT: i64 = 60 * 86_400;
+/// How long the provider is left alone after it didn't answer. Everyone waiting for the same
+/// silence would make the app unusable meanwhile.
+const AWAY: i64 = 30;
+/// API keys stop working once the provider hasn't vouched for their owner for this long. Using a
+/// key has the owner's session confirmed too, so this is only reached after signing out everywhere.
+const KEY_OWNER_LIMIT: i64 = 14 * 86_400;
+/// How old the provider's word about a key's owner may be before it is asked again.
+const KEY_RECHECK: i64 = 15 * 60;
 
 #[derive(Clone)]
 pub struct User {
@@ -223,7 +230,7 @@ impl App {
     }
 
     async fn get_provider_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Res<T> {
-        let r = self.net.trusted().get(url).send().await.and_then(|r| r.error_for_status()).map_err(provider_down)?;
+        let r = self.net.trusted().get(url).timeout(PATIENCE).send().await.and_then(|r| r.error_for_status()).map_err(provider_down)?;
         r.json().await.map_err(provider_down)
     }
 
@@ -262,7 +269,7 @@ impl App {
     async fn ask_for_tokens(&self, meta: &Discovery, form: &[(&str, &str)]) -> Res<Option<TokenReply>> {
         let o = self.oidc()?;
         let mut form = form.to_vec();
-        let mut req = self.net.trusted().post(&meta.token_endpoint);
+        let mut req = self.net.trusted().post(&meta.token_endpoint).timeout(PATIENCE);
         let methods = &meta.token_endpoint_auth_methods_supported;
         match &o.client_secret {
             // Basic is the standard's default when the provider doesn't list its methods.
@@ -309,7 +316,7 @@ impl App {
                 Err(_) => Check::Ended,
             };
         };
-        match self.net.trusted().get(url).bearer_auth(&access).send().await {
+        match self.net.trusted().get(url).timeout(PATIENCE).bearer_auth(&access).send().await {
             Ok(r) if r.status().is_success() => {
                 let Ok(v) = r.json::<Value>().await else { return Check::Unreachable(renewed) };
                 let known = subjects.iter().any(|s| same(s, v["sub"].as_str().unwrap_or_default()));
@@ -366,7 +373,7 @@ impl App {
         Ok(Some(u))
     }
 
-    /// False when the session has ended.
+    /// False when the session has ended, or can't be vouched for now.
     async fn recheck_session(&self, id: &str, row: &Row) -> Res<bool> {
         let person = row.int(5);
         let mut changes = vec![Stmt::new("UPDATE person SET seen = ? WHERE id = ?", vals![now(), person])];
@@ -379,21 +386,33 @@ impl App {
                 let sealed = self.vault.seal("session", &serde_json::to_string(t).unwrap_or_default());
                 Stmt::new("UPDATE session SET tokens = ? WHERE hash = ?", vals![sealed, id])
             };
-            match self.confirm(&subjects, &tokens).await {
+            let answer =
+                if now() < self.provider_away.load(Relaxed) { Check::Unreachable(None) } else { self.confirm(&subjects, &tokens).await };
+            if matches!(answer, Check::Unreachable(_)) {
+                self.provider_away.fetch_max(now() + AWAY, Relaxed);
+            }
+            match answer {
                 Check::Valid(renewed, claims) => {
                     changes.extend(renewed.as_ref().map(keep));
                     if let Some(admin) = self.admin_by_group(&claims) {
                         changes.push(Stmt::new("UPDATE person SET admin = ? WHERE id = ?", vals![admin, person]));
                     }
                 }
-                Check::Unreachable(renewed) if now() - row.int(2) < OUTAGE_GRACE => {
+                Check::Unreachable(renewed) => {
                     if let Some(t) = &renewed {
                         self.db.run(keep(t)).await?;
                     }
-                    return Ok(true);
+                    // Past that the session waits, and goes on once the provider answers again.
+                    return Ok(now() - row.int(2) < OUTAGE_GRACE);
                 }
-                _ => {
-                    self.db.run(Stmt::new("DELETE FROM session WHERE hash = ?", vals![id])).await?;
+                Check::Ended => {
+                    self.db
+                        .batch(&[
+                            Stmt::new("DELETE FROM session WHERE hash = ?", vals![id]),
+                            // Their API keys stop as well, until they sign in again.
+                            Stmt::new("UPDATE person SET seen = 0 WHERE id = ?", vals![person]),
+                        ])
+                        .await?;
                     return Ok(false);
                 }
             }
@@ -403,13 +422,39 @@ impl App {
         Ok(true)
     }
 
+    /// Has the provider confirm someone who is using an API key, by way of their latest session.
+    /// Afterwards the person has to be read again. False when nobody vouches for them.
+    async fn recheck_owner(&self, person: i64) -> Res<bool> {
+        let sql = format!(
+            "SELECT s.csrf, s.tokens, s.checked, s.expires, s.viewing_as, {PERSON}, s.hash FROM session s JOIN person p ON p.id = s.person WHERE s.person = ? AND s.expires > ? ORDER BY s.checked DESC LIMIT 1"
+        );
+        let find = || async { self.db.row(&sql, &vals![person, now()]).await };
+        let due = |r: &Row| now() - r.int(2) > KEY_RECHECK;
+        if !find().await?.is_some_and(|r| due(&r)) {
+            return Ok(true);
+        }
+        let _one_at_a_time = self.recheck.lock().await;
+        let Some(row) = find().await?.filter(due) else { return Ok(true) };
+        self.recheck_session(row.text(12), &row).await
+    }
+
     async fn key_user(&self, headers: &HeaderMap) -> Res<Option<(User, bool)>> {
         let key = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
         let Some(key) = key else { return Ok(None) };
         let sql = format!(
             "SELECT k.id, k.writes, k.used, {PERSON} FROM api_key k JOIN person p ON p.id = k.person WHERE k.hash = ? AND (k.expires = 0 OR k.expires > ?) AND p.disabled = 0 AND p.seen > ?"
         );
-        let Some(row) = self.db.row(&sql, &vals![hash(key), now(), now() - KEY_OWNER_LIMIT]).await? else { return Ok(None) };
+        let limit = if self.cfg.oidc.is_some() { now() - KEY_OWNER_LIMIT } else { -1 };
+        let find = || async { self.db.row(&sql, &vals![hash(key), now(), limit]).await };
+        let Some(mut row) = find().await? else { return Ok(None) };
+        if self.cfg.oidc.is_some() {
+            if !self.recheck_owner(row.int(3)).await? {
+                return Ok(None);
+            }
+            // They may just have lost their rights, or their place here.
+            let Some(fresh) = find().await? else { return Ok(None) };
+            row = fresh;
+        }
         // Noted at most once a minute: it is there to spot forgotten keys, not to count requests.
         if now() - row.int(2) > 60 {
             self.db.run(Stmt::new("UPDATE api_key SET used = ? WHERE id = ?", vals![now(), row.int(0)])).await?;
@@ -917,10 +962,14 @@ impl App {
     pub fn allow_guess(&self, who: &str) -> Res<()> {
         let mut map = self.guesses.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, (since, _)| now() - *since < 900);
-        let total: u32 = map.values().map(|v| v.1).sum();
+        // Checked before anything is added, so that made-up names can't fill the memory.
+        let refused = || Err(Fail::new(429, "Too many attempts. Wait 15 minutes and try again."));
+        if map.values().map(|v| v.1).sum::<u32>() >= 200 {
+            return refused();
+        }
         let n = &mut map.entry(who.chars().take(100).collect()).or_insert((now(), 0)).1;
         *n += 1;
-        if *n > 6 || total > 200 { Err(Fail::new(429, "Too many attempts. Wait 15 minutes and try again.")) } else { Ok(()) }
+        if *n > 6 { refused() } else { Ok(()) }
     }
 
     /// Keeps a runaway script or a stolen session from slowing the app down for everyone.

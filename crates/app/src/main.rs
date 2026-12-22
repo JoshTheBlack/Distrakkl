@@ -43,7 +43,7 @@ use distrakkl_store::Db;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, Mutex as SyncMutex, RwLock},
+    sync::{Arc, Mutex as SyncMutex, RwLock, atomic::AtomicI64},
     time::Duration,
 };
 use tokio::sync::Mutex;
@@ -70,12 +70,14 @@ pub struct App {
     pub renewing: Mutex<()>,
     /// Simkl wants one request at a time.
     pub simkl_turn: Mutex<()>,
-    /// One ranking is drawn at a time.
+    /// One picture is drawn or read at a time, because each can take a lot of memory.
     pub drawing: Mutex<()>,
     /// Whose history is being read right now, and from where.
     pub busy: SyncMutex<HashSet<(i64, links::Service)>>,
     provider: Mutex<Option<auth::Provider>>,
     recheck: Mutex<()>,
+    /// Until when the sign-in provider is taken to be out of reach.
+    provider_away: AtomicI64,
     guessing: Mutex<()>,
     guesses: SyncMutex<HashMap<String, (i64, u32)>>,
     usage: SyncMutex<HashMap<i64, (i64, u32)>>,
@@ -212,6 +214,7 @@ async fn run() -> Result<(), String> {
         busy: Default::default(),
         provider: Default::default(),
         recheck: Default::default(),
+        provider_away: Default::default(),
         guessing: Default::default(),
         guesses: Default::default(),
         usage: Default::default(),
