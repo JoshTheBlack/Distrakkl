@@ -247,9 +247,9 @@ impl App {
             }
         }
         let secret = self.vault.seal(&purpose(u.id, kind), &serde_json::to_string(&r.server).unwrap_or_default());
-        let columns = ["person", "service", "remote", "name", "secret", "expires", "progress", "synced"];
+        let columns = ["person", "service", "remote", "name", "secret", "expires", "progress", "synced", "lists"];
         let sql = self.db.dialect().upsert("link", &columns[..2], &columns, 1);
-        self.db.run(Stmt::new(sql, vals![u.id, kind.name(), "", &r.server.url, secret, 0, "", now()])).await?;
+        self.db.run(Stmt::new(sql, vals![u.id, kind.name(), "", &r.server.url, secret, 0, "", now(), 0])).await?;
         Ok(choices)
     }
 

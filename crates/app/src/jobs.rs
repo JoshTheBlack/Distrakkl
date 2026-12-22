@@ -26,6 +26,7 @@ pub const JOBS: &[(&str, i64)] = &[
     ("TMDB calendar", 24 * HOUR),
     ("TMDB details", 10 * 60),
     ("Email", 60),
+    ("Watchlists", 5 * 60),
     ("Tidying up", 24 * HOUR),
 ];
 
@@ -37,9 +38,9 @@ fn today() -> i64 {
 }
 
 impl App {
-    /// Fetching can take minutes, and mail shouldn't wait for it, so the two go on side by side.
+    /// Fetching can take minutes, and what people are waiting for shouldn't have to, so the two go on side by side.
     pub async fn run_jobs(self: Arc<Self>) {
-        let (mail, rest): (Vec<_>, Vec<_>) = JOBS.iter().partition(|j| j.0 == "Email");
+        let (mail, rest): (Vec<_>, Vec<_>) = JOBS.iter().partition(|j| ["Email", "Watchlists"].contains(&j.0));
         tokio::join!(self.clone().run_lane(mail), self.run_lane(rest));
     }
 
@@ -105,6 +106,7 @@ impl App {
             "TMDB calendar" => self.tmdb_calendar().await,
             "TMDB details" => self.describe_some(600).await,
             "Email" => self.send_queued().await,
+            "Watchlists" => self.send_watchlists().await,
             _ => self.tidy().await,
         }
     }

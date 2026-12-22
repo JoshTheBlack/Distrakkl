@@ -208,7 +208,7 @@ async fn links(State(app): State<Arc<App>>, u: User) -> Res<Html> {
     let busy = |s: Service| app.busy.lock().unwrap_or_else(|e| e.into_inner()).contains(&(u.id, s));
     let body = html! {
         h1 { "Linked accounts" }
-        p { "What you've watched is read from here, at most once an hour while you're using Distrakkl. Nothing is ever changed there." }
+        p { "What you've watched is read from here, at most once an hour while you're using Distrakkl. Nothing is changed there, unless you ask below for your watchlist to be kept up to date." }
         @if app.cfg.rehearsal { p.panel { "This is a rehearsal copy, so linked accounts aren't used here." } }
         @if all.is_empty() { div.panel { p { "An administrator hasn't set up Trakt or Simkl here yet." } } }
         @for l in &all {
@@ -218,15 +218,29 @@ async fn links(State(app): State<Arc<App>>, u: User) -> Res<Html> {
                     p {
                         "Linked to " b { (l.name) } ". "
                         @if busy(l.service) { "Reading your history now: " (super::calendar::number(l.plays as usize)) " plays so far." }
+                        @else if l.service == Service::Tmdb { "It is used for your watchlist only." }
                         @else if l.read > 0 { (super::calendar::number(l.plays as usize)) " plays, last read " (when(&u, l.read)) "." }
                         @else { "Your history is read when you open Distrakt." }
                     }
-                    @if l.broken { p.bad { (l.service.label()) " no longer accepts this login. Link it again to carry on." } a.btn.main href={ "/account/links/start?service=" (l.service.name()) } { "Link again" } }
+                    @if l.broken { p.bad { (l.service.label()) " no longer accepts this login. Link it again to carry on." } a.btn.main href={ "/account/links/start?service=" (l.service.name()) (if l.watchlist { "&lists=yes" } else { "" }) } { "Link again" } }
+                    @if l.watchlist {
+                        p {
+                            "What you mark as watching is added to your " (l.service.label()) " watchlist, usually within five minutes."
+                            @if l.service == Service::Simkl { " Only titles that aren't on any of your lists there yet, and nothing is ever removed." }
+                            @else { " It comes off when it leaves Distrakt, unless you had put it there yourself." }
+                            @if l.waiting > 0 { " " (super::calendar::number(l.waiting as usize)) " waiting." }
+                        }
+                    }
                     div.row {
-                        (act(&u, "/account/links/do", &[("do", "read"), ("service", l.service.name())], "small", "Read everything again"))
+                        @if l.watchlist { (act(&u, "/account/links/do", &[("do", "lists-off"), ("service", l.service.name())], "small", "Leave my watchlist alone")) }
+                        // Simkl gives permission to change things apart from permission to read.
+                        @else if l.service == Service::Simkl { a.btn.small href="/account/links/start?service=simkl&lists=yes" { "Add what I'm watching to my watchlist there" } }
+                        @else { (act(&u, "/account/links/do", &[("do", "lists-on"), ("service", l.service.name())], "small", "Add what I'm watching to my watchlist there")) }
+                        @if l.service != Service::Tmdb { (act(&u, "/account/links/do", &[("do", "read"), ("service", l.service.name())], "small", "Read everything again")) }
                         (ask(&u, "/account/links/do", &[("do", "unlink"), ("service", l.service.name())], "Unlink", "What was read stays here. You can delete it afterwards.", "Unlink"))
                     }
                 } @else {
+                    @if l.service == Service::Tmdb { p { "Distrakkl can add what you're watching to your TMDB watchlist." } }
                     @if l.offered { p { a.btn.main href={ "/account/links/start?service=" (l.service.name()) } { "Link " (l.service.label()) } } }
                     @if l.plays > 0 {
                         p { (super::calendar::number(l.plays as usize)) " plays read from there earlier are still here." }
@@ -242,13 +256,15 @@ async fn links(State(app): State<Arc<App>>, u: User) -> Res<Html> {
 #[derive(Deserialize)]
 struct Start {
     service: String,
+    #[serde(default)]
+    lists: String,
 }
 
 async fn start_link(State(app): State<Arc<App>>, u: User, Query(q): Query<Start>) -> Res<Response> {
     if app.cfg.rehearsal {
         return Err(Fail::bad("Accounts can't be linked on a rehearsal copy."));
     }
-    let (to, sealed) = app.start_link(&u, service(&q.service)?)?;
+    let (to, sealed) = app.start_link(&u, service(&q.service)?, q.lists == "yes").await?;
     Ok(([app.set_cookie("linking", &sealed, 900)], Redirect::to(&to)).into_response())
 }
 
@@ -269,7 +285,7 @@ async fn finish_link(
 ) -> Res<Response> {
     let s = service(&name)?;
     let clear = [app.set_cookie("linking", "", 0)];
-    if q.code.is_empty() {
+    if q.code.is_empty() && s != Service::Tmdb {
         // They pressed "no" there, which is an answer and not a fault.
         return Ok((clear, Redirect::to("/account/links")).into_response());
     }
@@ -282,6 +298,8 @@ async fn change_link(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
     let s = service(p.form.get("service"))?;
     match p.form.get("do") {
         "read" if !app.cfg.rehearsal => app.read_all_again(p.user.id, s),
+        "lists-on" => app.set_watchlist(&p.user, s, true).await?,
+        "lists-off" => app.set_watchlist(&p.user, s, false).await?,
         "unlink" => app.unlink(&p.user, s, false).await?,
         "forget" => app.unlink(&p.user, s, true).await?,
         _ => return Err(Fail::bad("That can't be done here.")),

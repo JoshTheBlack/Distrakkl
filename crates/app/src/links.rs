@@ -1,6 +1,7 @@
-//! Linking a person's own Trakt and Simkl accounts, and keeping those logins working.
+//! Linking a person's own Trakt, Simkl and TMDB accounts, and keeping those logins working.
 //!
-//! Links are only ever used to read. Nothing here or in `history` changes anything at a service.
+//! Links are used to read what people watched. Only `watchlist` changes anything at a service, and
+//! only for those who ask for it. TMDB keeps no history, so a watchlist is all it is linked for.
 
 use crate::{
     App,
@@ -11,6 +12,7 @@ use crate::{
     sources::s,
 };
 use distrakkl_store::{Stmt, vals};
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use utoipa::ToSchema;
@@ -22,10 +24,11 @@ const LINKING: i64 = 15 * 60;
 pub enum Service {
     Trakt,
     Simkl,
+    Tmdb,
 }
 
 impl Service {
-    pub const ALL: [Service; 2] = [Service::Trakt, Service::Simkl];
+    pub const ALL: [Service; 3] = [Service::Trakt, Service::Simkl, Service::Tmdb];
 
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|x| x.name() == s)
@@ -36,6 +39,7 @@ impl Service {
         match self {
             Service::Trakt => "trakt",
             Service::Simkl => "simkl",
+            Service::Tmdb => "tmdb",
         }
     }
 
@@ -43,6 +47,7 @@ impl Service {
         match self {
             Service::Trakt => "Trakt",
             Service::Simkl => "Simkl",
+            Service::Tmdb => "TMDB",
         }
     }
 
@@ -50,6 +55,7 @@ impl Service {
         match self {
             Service::Trakt => "https://api.trakt.tv/oauth/token",
             Service::Simkl => "https://api.simkl.com/oauth2/token",
+            Service::Tmdb => "https://api.themoviedb.org/4/auth/access_token",
         }
     }
 
@@ -57,6 +63,7 @@ impl Service {
         match self {
             Service::Trakt => "https://api.trakt.tv/oauth/revoke",
             Service::Simkl => "https://api.simkl.com/oauth2/revoke",
+            Service::Tmdb => "https://api.themoviedb.org/4/auth/access_token",
         }
     }
 }
@@ -75,6 +82,10 @@ pub struct Link {
     pub read: i64,
     /// Episodes and films read from there.
     pub plays: i64,
+    /// Whether what you mark as watching is put on your watchlist there.
+    pub watchlist: bool,
+    /// Titles still to be put on it.
+    pub waiting: i64,
 }
 
 /// What comes back with the browser, and what has to match when it does.
@@ -83,8 +94,11 @@ struct Pending {
     person: i64,
     service: Service,
     state: String,
+    /// What only this browser and the service know: a secret of ours, or TMDB's request.
     verifier: String,
     expires: i64,
+    /// Whether they are also switching on their watchlist.
+    lists: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -110,8 +124,18 @@ impl App {
         self.cfg.link(&format!("/auth/{}/callback", service.name()))
     }
 
+    /// TMDB's long kind of key, the only one that can link people's accounts.
+    fn tmdb_token(&self) -> Option<String> {
+        self.setting("tmdb_api_key").filter(|k| k.len() > 60)
+    }
+
+    fn offers(&self, service: Service) -> bool {
+        if service == Service::Tmdb { self.tmdb_token().is_some() } else { self.client(service).is_ok() }
+    }
+
     pub async fn links(&self, person: i64) -> Res<Vec<Link>> {
-        let rows = self.db.rows("SELECT service, name, secret, synced FROM link WHERE person = ?", &vals![person]).await?;
+        let sql = "SELECT l.service, l.name, l.secret, l.synced, l.lists, (SELECT COUNT(*) FROM (SELECT person, title FROM tracked WHERE state <> 'dismissed' UNION SELECT person, title FROM to_watch) w WHERE w.person = l.person AND NOT EXISTS (SELECT 1 FROM listed x WHERE x.person = l.person AND x.service = l.service AND x.title = w.title)) FROM link l WHERE l.person = ?";
+        let rows = self.db.rows(sql, &vals![person]).await?;
         let counts = self.db.rows("SELECT service, COUNT(*) FROM play WHERE person = ? GROUP BY service", &vals![person]).await?;
         Ok(Service::ALL
             .into_iter()
@@ -119,12 +143,14 @@ impl App {
                 let r = rows.iter().find(|r| r.text(0) == service.name());
                 Link {
                     service,
-                    offered: self.client(service).is_ok(),
+                    offered: self.offers(service),
                     linked: r.is_some(),
                     name: r.map_or(String::new(), |r| r.text(1).into()),
                     broken: r.is_some_and(|r| r.text(2).is_empty()),
                     read: r.map_or(0, |r| r.int(3)),
                     plays: counts.iter().find(|c| c.text(0) == service.name()).map_or(0, |c| c.int(1)),
+                    watchlist: r.is_some_and(|r| r.flag(4)),
+                    waiting: r.filter(|r| r.flag(4)).map_or(0, |r| r.int(5)),
                 }
             })
             .filter(|l| l.offered || l.linked || l.plays > 0)
@@ -132,12 +158,24 @@ impl App {
     }
 
     /// Where to send someone to allow the link, and what to keep in their browser meanwhile.
-    pub fn start_link(&self, u: &User, service: Service) -> Res<(String, String)> {
+    pub async fn start_link(&self, u: &User, service: Service, lists: bool) -> Res<(String, String)> {
+        let mut p = Pending { person: u.id, service, state: token(), verifier: token(), expires: now() + LINKING, lists };
+        let seal = |p: &Pending| self.vault.seal("linking", &serde_json::to_string(p).unwrap_or_default());
+        if service == Service::Tmdb {
+            // TMDB hands back nothing of its own, so what proves the way back goes in the address.
+            let back = format!("{}?state={}", self.callback(service), p.state);
+            let v = self.tmdb_v(Method::POST, "4/auth/request_token", None, &json!({"redirect_to": back})).await?;
+            p.verifier = s(&v["request_token"]);
+            if p.verifier.is_empty() {
+                return Err(Fail::new(502, "TMDB isn't answering properly. Try again later."));
+            }
+            p.lists = true;
+            return Ok((format!("https://www.themoviedb.org/auth/access?request_token={}", crate::auth::encode(&p.verifier)), seal(&p)));
+        }
         let (id, _) = self.client(service)?;
-        let p = Pending { person: u.id, service, state: token(), verifier: token(), expires: now() + LINKING };
         let base = match service {
             Service::Trakt => "https://trakt.tv/oauth/authorize",
-            Service::Simkl => "https://simkl.com/oauth2/authorize",
+            _ => "https://simkl.com/oauth2/authorize",
         };
         let mut url = url::Url::parse(base).map_err(|e| Fail::new(500, "That service can't be reached.").detail(e))?;
         url.query_pairs_mut().extend_pairs([
@@ -148,12 +186,12 @@ impl App {
         ]);
         if service == Service::Simkl {
             url.query_pairs_mut().extend_pairs([
-                ("scope", "media:read"),
+                ("scope", if lists { "media:read media:write" } else { "media:read" }),
                 ("code_challenge", &pkce_challenge(&p.verifier)),
                 ("code_challenge_method", "S256"),
             ]);
         }
-        Ok((url.into(), self.vault.seal("linking", &serde_json::to_string(&p).unwrap_or_default())))
+        Ok((url.into(), seal(&p)))
     }
 
     /// Finishes linking after the service sends the browser back.
@@ -161,6 +199,17 @@ impl App {
         let p: Option<Pending> = self.vault.open("linking", sealed).and_then(|t| serde_json::from_str(&t).ok());
         let p = p.filter(|p| p.person == u.id && p.service == service && p.expires > now() && same(&p.state, state));
         let Some(p) = p else { return Err(Fail::bad("That took too long, or was started somewhere else. Try linking again.")) };
+        if service == Service::Tmdb {
+            let v = self.tmdb_v(Method::POST, "4/auth/access_token", None, &json!({"request_token": p.verifier})).await?;
+            let (access, remote) = (s(&v["access_token"]), s(&v["account_id"]));
+            if access.is_empty() || remote.is_empty() || !remote.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Err(Fail::bad("TMDB says you didn't allow it, so nothing was linked."));
+            }
+            let me = self.tmdb_v(Method::GET, "3/account", Some(&access), &Value::Null).await?;
+            // It works until it is taken back.
+            let t = (Tokens { access, refresh: String::new() }, i64::MAX / 2);
+            return self.keep_link(u, service, t, remote, s(&me["username"]), true).await;
+        }
         let mut form = json!({"grant_type": "authorization_code", "code": code, "redirect_uri": self.callback(service)});
         if service == Service::Simkl {
             form["code_verifier"] = p.verifier.into();
@@ -173,10 +222,17 @@ impl App {
                 return Err(f);
             }
         };
+        self.keep_link(u, service, t, remote, name, p.lists).await
+    }
+
+    async fn keep_link(&self, u: &User, service: Service, t: (Tokens, i64), remote: String, name: String, lists: bool) -> Res<()> {
         let secret = self.seal_tokens(u.id, service, &t.0);
-        let columns = ["person", "service", "remote", "name", "secret", "expires", "progress", "synced"];
+        let columns = ["person", "service", "remote", "name", "secret", "expires", "progress", "synced", "lists"];
         let sql = self.db.dialect().upsert("link", &["person", "service"], &columns, 1);
-        self.db.run(Stmt::new(sql, vals![u.id, service.name(), remote, name, secret, t.1, "{}", 0])).await?;
+        self.db.run(Stmt::new(sql, vals![u.id, service.name(), remote, name, secret, t.1, "{}", 0, lists])).await?;
+        if lists {
+            self.run_soon("Watchlists").await?;
+        }
         self.record(&u.name, &format!("linked {}", service.label())).await;
         Ok(())
     }
@@ -217,12 +273,12 @@ impl App {
                 let r = self.trakt("users/settings", &[], Some(access)).await?;
                 crate::sources::json(r, "Trakt").await?
             }
-            Service::Simkl => self.simkl("users/settings", &[], access).await?,
+            _ => self.simkl("users/settings", &[], access).await?,
         };
         let u = &v["user"];
         let (id, name) = match service {
             Service::Trakt => (s(&u["ids"]["uuid"]), s(&u["username"])),
-            Service::Simkl => (s(&v["account"]["id"]), s(&u["name"])),
+            _ => (s(&v["account"]["id"]), s(&u["name"])),
         };
         if id.is_empty() {
             return Err(Fail::new(502, format!("{} didn't say whose account that is. Try again.", service.label())));
@@ -264,7 +320,28 @@ impl App {
         }
     }
 
+    /// A request about someone's TMDB account: with their login, or with the app's own key while
+    /// there is none yet.
+    pub async fn tmdb_v(&self, method: Method, path: &str, login: Option<&str>, body: &Value) -> Res<Value> {
+        let own = self
+            .tmdb_token()
+            .ok_or_else(|| Fail::new(424, "An administrator has to enter TMDB's long key, the \"API Read Access Token\", first."))?;
+        let r = crate::sources::ask(&self.paces.tmdb, "TMDB", || {
+            let r =
+                self.net.trusted().request(method.clone(), format!("https://api.themoviedb.org/{path}")).bearer_auth(login.unwrap_or(&own));
+            if body.is_null() { r } else { r.json(body) }
+        })
+        .await?;
+        crate::sources::json(r, "TMDB").await
+    }
+
     async fn revoke(&self, service: Service, access: &str) {
+        if service == Service::Tmdb {
+            if let Err(f) = self.tmdb_v(Method::DELETE, "4/auth/access_token", None, &json!({"access_token": access})).await {
+                f.log();
+            }
+            return;
+        }
         let Ok((id, secret)) = self.client(service) else { return };
         let form = json!({"token": access, "client_id": id, "client_secret": secret});
         let r = self.net.trusted().post(service.revoke_url());
@@ -277,7 +354,11 @@ impl App {
     /// Ends a link. What was read from there stays unless `forget` is set.
     pub async fn unlink(&self, u: &User, service: Service, forget: bool) -> Res<()> {
         let secret = self.db.row("SELECT secret FROM link WHERE person = ? AND service = ?", &vals![u.id, service.name()]).await?;
-        let mut steps = vec![Stmt::new("DELETE FROM link WHERE person = ? AND service = ?", vals![u.id, service.name()])];
+        let mut steps = vec![
+            Stmt::new("DELETE FROM link WHERE person = ? AND service = ?", vals![u.id, service.name()]),
+            // What was put on the watchlist stays there, and is theirs from now on.
+            Stmt::new("DELETE FROM listed WHERE person = ? AND service = ?", vals![u.id, service.name()]),
+        ];
         if forget {
             steps.push(Stmt::new("DELETE FROM play WHERE person = ? AND service = ?", vals![u.id, service.name()]));
         }

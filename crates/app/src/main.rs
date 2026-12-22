@@ -28,6 +28,7 @@ mod shares;
 mod sources;
 mod storage;
 mod titles;
+mod watchlist;
 mod web;
 
 use axum::serve::ListenerExt;

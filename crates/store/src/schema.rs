@@ -121,8 +121,12 @@ pub const TABLES: &[Table] = &[
             ("expires", Int),
             ("progress", Text),
             ("synced", Int),
+            // Whether what they watch is put on their watchlist there.
+            ("lists", Int),
         ],
     ),
+    // What has been put on a watchlist, and whether the app did that or found it there.
+    table("listed", "person, service, title", &[("person", Int), ("service", Key), ("title", Int), ("ours", Int)]),
     table("mail", "id", &[("id", Int), ("recipient", Text), ("subject", Text), ("body", Text), ("due", Int), ("tries", Int)])
         .index(&["due"]),
     // --- titles: facts shared by everyone ---

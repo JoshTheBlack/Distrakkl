@@ -135,6 +135,7 @@ const THEIRS: &[&str] = &[
     "ticket",
     "feed",
     "link",
+    "listed",
     "hidden",
     "view",
     "share",

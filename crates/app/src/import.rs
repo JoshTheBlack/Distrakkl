@@ -461,7 +461,7 @@ fn people(c: &Connection, b: &mut Batch, report: &mut Report, vault: &Vault, key
         }
         let purpose = format!("link/{}/{service}", person.unwrap_or(0));
         let secret = vault.seal(&purpose, &json!({"access": access, "refresh": refresh}).to_string());
-        b.add("link", vals![person, service, remote, s(r, "display_name"), secret, n(r, "token_expires_at").unwrap_or(0), "{}", 0]);
+        b.add("link", vals![person, service, remote, s(r, "display_name"), secret, n(r, "token_expires_at").unwrap_or(0), "{}", 0, 0]);
         Ok(())
     })?;
     each(c, "SELECT * FROM passkeys", |r| {

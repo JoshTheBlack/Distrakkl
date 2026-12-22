@@ -5,7 +5,7 @@ A calendar of TV premieres and films, a tracker for what you're watching, and ti
 - **Calendar.** New shows, season premieres, finales, every episode, or films, by day, week or month. Mark a title as watching, or hide it. Filter by genre, language, country and network, save views, share them, or subscribe from Google Calendar.
 - **Distrakt.** A month board of what you're watching, what starts and ends, and what to catch up on. It writes your monthly post for Discord, in your own wording and split to fit.
 - **Ranker.** Drag shows, seasons or films into tiers, or answer "which is better?" questions and let it work out the place. Lists can share one pool of titles.
-- **Linked accounts.** Bring in your watch history from Trakt and Simkl. Both are optional, and the app never changes anything there.
+- **Linked accounts.** Bring in your watch history from Trakt and Simkl. If you ask for it, what you mark as watching is also added to your watchlist on Trakt, Simkl or TMDB. Nothing else is ever changed there, and it is off until you switch it on.
 - **Sonarr, Radarr and Seerr.** Send a title to your server with one button.
 - **An API for everything.** Whatever a person can do on the pages, a program can do with a key. The app describes it at `/api/docs`.
 
@@ -53,6 +53,8 @@ Both are optional, and an administrator sets them up under **Admin**, **Title in
 
 Without a Trakt client ID, the app never contacts Trakt.
 
+Linking TMDB, for its watchlist, needs no redirect address. It does need the long key, which TMDB calls the *API Read Access Token*, instead of the short one.
+
 ## Moving from Distrakkl 1.3.2
 
 Only version 1.3.2 can be brought over, so update to that first.
@@ -69,7 +71,7 @@ People use their old password once more, to connect their account to the provide
 
 ## Try changes on a copy
 
-Set `REHEARSAL=true` on a second container with a **copy** of the data. It reads new dates as usual but changes nothing elsewhere: it sends no email, leaves people's Trakt and Simkl logins alone, and adds nothing to your servers. Administrators can also look at it as any other person. Never set this on the real one.
+Set `REHEARSAL=true` on a second container with a **copy** of the data. It reads new dates as usual but changes nothing elsewhere: it sends no email, leaves people's Trakt, Simkl and TMDB logins alone, and adds nothing to your servers. Administrators can also look at it as any other person. Never set this on the real one.
 
 ## Back up
 

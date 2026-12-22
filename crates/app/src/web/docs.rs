@@ -169,7 +169,7 @@ mod tests {
         ("/account/passkeys/remove", &["delete /passkeys/{id}"]),
         ("/account/sessions/end", &["delete /sessions"]),
         ("/account/delete", &["delete /me"]),
-        ("/account/links/do", &["delete /links/{service}", "post /links/{service}/read"]),
+        ("/account/links/do", &["delete /links/{service}", "post /links/{service}/read", "put /links/{service}/watchlist"]),
         ("/account/servers", &["put /servers/{kind}", "delete /servers/{kind}"]),
         ("/admin/people/{id}", &["patch /admin/people/{id}", "delete /admin/people/{id}"]),
         ("/admin/jobs/run", &["post /admin/jobs/{name}/run"]),

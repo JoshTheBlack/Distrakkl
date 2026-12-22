@@ -114,6 +114,7 @@ impl App {
             (Service::Trakt, false) => self.trakt_news(person, &login, &mut p).await?,
             (Service::Simkl, true) => self.simkl_whole(person, &login, &mut p).await?,
             (Service::Simkl, false) => self.simkl_news(person, &login, &mut p).await?,
+            (Service::Tmdb, _) => 0,
         };
         self.keep_progress(person, service, &p, now()).await?;
         Ok(changed)
@@ -304,17 +305,34 @@ impl App {
 
     /// Simkl asks for one request at a time, which `Paces` and waiting for each see to.
     pub async fn simkl(&self, path: &str, query: &[(&str, &str)], login: &str) -> Res<Value> {
+        self.simkl_ask(reqwest::Method::GET, path, query, None, login).await
+    }
+
+    pub async fn simkl_send(&self, path: &str, body: &Value, login: &str) -> Res<Value> {
+        self.simkl_ask(reqwest::Method::POST, path, &[], Some(body), login).await
+    }
+
+    async fn simkl_ask(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+        login: &str,
+    ) -> Res<Value> {
         let id = self.setting("simkl_client_id").ok_or_else(|| Fail::new(424, "Simkl isn't set up here."))?;
         let _turn = self.simkl_turn.lock().await;
         let r = crate::sources::ask(&self.paces.simkl, "Simkl", || {
             let known = [("client_id", id.as_str()), ("app-name", "distrakkl"), ("app-version", env!("CARGO_PKG_VERSION"))];
-            self.net
+            let r = self
+                .net
                 .trusted()
-                .get(format!("https://api.simkl.com/{path}"))
+                .request(method.clone(), format!("https://api.simkl.com/{path}"))
                 .query(&known)
                 .query(query)
                 .bearer_auth(login)
-                .timeout(Duration::from_secs(120))
+                .timeout(Duration::from_secs(120));
+            if let Some(b) = body { r.json(b) } else { r }
         })
         .await?;
         json(r, "Simkl").await

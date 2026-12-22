@@ -34,6 +34,7 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(links))
         .routes(routes!(unlink))
         .routes(routes!(read_again))
+        .routes(routes!(watchlist))
         .routes(routes!(servers))
         .routes(routes!(save_server, remove_server))
 }
@@ -195,7 +196,7 @@ async fn end_sessions(State(app): State<Arc<App>>, KeyUser(u): KeyUser) -> Done 
     DONE
 }
 
-/// The Trakt and Simkl accounts you've linked. Linking one takes a browser: open `/account/links`.
+/// The Trakt, Simkl and TMDB accounts you've linked. Linking one takes a browser: open `/account/links`.
 #[utoipa::path(get, path = "/api/v1/links", tag = "Account", responses((status = 200, body = Vec<Link>)))]
 async fn links(State(app): State<Arc<App>>, KeyUser(u): KeyUser) -> Answer<Vec<Link>> {
     Ok(Json(app.links(u.id).await?))
@@ -209,10 +210,24 @@ struct Forget {
     forget: bool,
 }
 
-/// Unlink an account. Nothing changes at the service.
+/// Unlink an account. Nothing on your lists there changes.
 #[utoipa::path(delete, path = "/api/v1/links/{service}", tag = "Account", params(("service" = Service, Path), Forget), responses((status = 204)))]
 async fn unlink(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(s): Path<Service>, super::Asked(f): super::Asked<Forget>) -> Done {
     app.unlink(&u, s, f.forget).await?;
+    DONE
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct Watchlist {
+    on: bool,
+}
+
+/// Choose whether what you mark as watching is put on your watchlist at a service. Switching it on
+/// for Simkl takes a browser, because Simkl asks you for permission.
+#[utoipa::path(put, path = "/api/v1/links/{service}/watchlist", tag = "Account", params(("service" = Service, Path)), request_body = Watchlist, responses((status = 204)))]
+async fn watchlist(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(s): Path<Service>, Body(w): Body<Watchlist>) -> Done {
+    app.set_watchlist(&u, s, w.on).await?;
     DONE
 }
 
