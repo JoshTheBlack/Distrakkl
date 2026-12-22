@@ -128,7 +128,7 @@ fn month(u: &User, m: &Month, own: bool) -> Html {
                 }
             }
         }
-        @if m.groups.iter().all(|g| g.lines.is_empty()) && !m.reading {
+        @if m.groups.iter().all(|g| g.lines.is_empty()) && m.later.is_empty() && !m.reading {
             div.panel.empty {
                 h2 { "Nothing here yet" }
                 @if m.current { p { "Press Watching on a show in the calendar and it shows up here. " } a.btn.main href="/calendar?kind=premieres" { "Find a show" } }
@@ -140,6 +140,12 @@ fn month(u: &User, m: &Month, own: bool) -> Html {
                 section.panel.stack.tight {
                     h2 { (g.part.label()) " " span.faint { (number(g.lines.len())) } }
                     ul.lines { @for l in &g.lines { (line(u, m, g.part, l, own)) } }
+                }
+            }
+            @if !m.later.is_empty() {
+                section.panel.stack.tight {
+                    h2 { "Starting later " span.faint { (number(m.later.len())) } }
+                    ul.lines { @for l in &m.later { (line(u, m, if l.season == 1 { Part::New } else { Part::Returning }, l, own)) } }
                 }
             }
         }

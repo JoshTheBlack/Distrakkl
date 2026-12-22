@@ -19,7 +19,7 @@ use distrakkl_rules::{
     season::{self, Part, Shape},
     text::sort_key,
 };
-use distrakkl_store::{Error, Stmt, Val, vals};
+use distrakkl_store::{Error, Row, Stmt, Val, vals};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use utoipa::ToSchema;
@@ -122,6 +122,8 @@ pub struct Month {
     pub questions: Vec<Question>,
     /// New seasons of shows you've watched before.
     pub returning: Vec<Line>,
+    /// On your list, and starting after this month or on a day nobody has said yet.
+    pub later: Vec<Line>,
     /// Your history is being read for the first time, so nothing is decided yet.
     pub reading: bool,
 }
@@ -442,6 +444,12 @@ impl App {
                 (if matches!(g.part, Part::New | Part::Returning) { l.first } else { None }, sort_key(&l.name), l.season)
             });
         }
+        let mut later = vec![];
+        if current {
+            let ahead = |l: &Line| l.unfiled.is_none() && l.watched == 0 && l.first.is_none_or(|d| day::month_of(d) > this);
+            later = open.into_iter().filter(|l| ahead(l)).collect();
+            later.sort_by_cached_key(|l| (l.first.unwrap_or(i64::MAX), sort_key(&l.name)));
+        }
         let decide = current && !reading;
         Ok(Month {
             month: day::month_name(month),
@@ -451,6 +459,7 @@ impl App {
             groups,
             questions: if decide { self.questions(u).await? } else { vec![] },
             returning: if decide { self.returning(u).await? } else { vec![] },
+            later,
             reading,
         })
     }
@@ -523,14 +532,20 @@ impl App {
 
     // ---- What people do ----
 
-    /// The season someone means when they say they're watching a show: the one on now, else the
-    /// next to come, else the latest.
-    async fn season_now(&self, title: i64, today: i64) -> Res<i64> {
-        let sql = "SELECT number, first, last FROM season WHERE title = ? AND number > 0 ORDER BY number";
-        let seasons = self.db.rows(sql, &vals![title]).await?;
-        let on = seasons.iter().rev().find(|r| r.opt_int(1).is_some_and(|f| f <= today) && r.opt_int(2).is_none_or(|l| l >= today));
+    /// The season someone means when they say they're watching a show: the one on now, else where
+    /// they left off, else the next to come, else the first.
+    async fn season_now(&self, person: i64, title: i64, today: i64) -> Res<i64> {
+        let sql = "SELECT s.number, s.first, s.last, s.episodes, (SELECT COUNT(DISTINCT p.number) FROM play p WHERE p.person = ? AND p.title = s.title AND p.season = s.number AND p.number > 0)
+            FROM season s WHERE s.title = ? AND s.number > 0 ORDER BY s.number";
+        let seasons = self.db.rows(sql, &vals![person, title]).await?;
+        let begun = |r: &&Row| r.opt_int(1).is_some_and(|f| f <= today);
+        let on = seasons.iter().rev().filter(begun).find(|r| r.opt_int(2).is_none_or(|l| l >= today));
+        let left_off = || {
+            let last = seasons.iter().rev().find(|r| r.int(4) > 0)?;
+            seasons.iter().filter(begun).find(|r| r.int(0) >= last.int(0) && r.int(4) < r.int(3))
+        };
         let next = || seasons.iter().find(|r| r.opt_int(1).is_some_and(|f| f > today));
-        if let Some(r) = on.or_else(next).or(seasons.last()) {
+        if let Some(r) = on.or_else(left_off).or_else(next).or(seasons.first()) {
             return Ok(r.int(0));
         }
         let near = "SELECT season FROM airing WHERE title = ? AND season > 0 ORDER BY CASE WHEN day >= ? THEN 0 ELSE 1 END, day LIMIT 1";
@@ -539,8 +554,13 @@ impl App {
 
     /// Says someone is watching a title, or no longer. Watching also undoes hiding.
     pub async fn watch(&self, u: &User, title: i64, season: Option<i64>, on: bool) -> Res<()> {
-        let movie =
-            self.db.row("SELECT movie FROM title WHERE id = ?", &vals![title]).await?.ok_or_else(|| Fail::missing("title"))?.flag(0);
+        let sql = "SELECT t.movie, (SELECT COUNT(*) FROM season s WHERE s.title = t.id AND s.number > 0 AND s.episodes > 0) FROM title t WHERE t.id = ?";
+        let r = self.db.row(sql, &vals![title]).await?.ok_or_else(|| Fail::missing("title"))?;
+        let movie = r.flag(0);
+        if on && !movie && r.int(1) == 0 {
+            // Known only from a search or a calendar so far, which isn't enough to track it by.
+            self.freshen(title).await;
+        }
         let this = day::month_of(u.today());
         let steps = match (on, movie) {
             (true, true) => {
@@ -550,7 +570,7 @@ impl App {
             (true, false) => {
                 let season = match season.filter(|s| *s > 0) {
                     Some(s) => s,
-                    None => self.season_now(title, u.today()).await?,
+                    None => self.season_now(u.id, title, u.today()).await?,
                 };
                 let sql = "SELECT COUNT(*) FROM tracked WHERE person = ? AND title = ? AND season = ? AND state <> 'dismissed'";
                 let there = self.db.count(sql, &vals![u.id, title, season]).await? > 0;
