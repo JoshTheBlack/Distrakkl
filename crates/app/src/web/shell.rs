@@ -139,7 +139,7 @@ pub fn page_with(app: &App, u: &User, title: &str, at: At, width: &str, bar: Bar
                 }
             }
             main class=(width) { (body) }
-            @if at == At::Calendar { aside id="filters" aria-label="Filters" { (bar.side) } }
+            @if matches!(at, At::Calendar | At::Ranker) { aside id="side" aria-label="Options" { (bar.side) } }
             (credits())
             dialog id="panel" aria-label="Details" {}
             // What can be done with something small, beside it.

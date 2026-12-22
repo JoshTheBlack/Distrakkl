@@ -248,6 +248,10 @@ impl App {
 
     /// Fetches full descriptions for the titles that need one most.
     async fn describe_some(self: Arc<Self>, most: i64) -> Res<String> {
+        // What TMDB doesn't have never gets more than the other services said. Until that is noted,
+        // filters wait for the rest and let it through. Should TMDB get it one day, it's still due.
+        let sql = "UPDATE title SET described = 2 WHERE described <= 1 AND services <> 0 AND NOT EXISTS (SELECT 1 FROM title_ref r WHERE r.title = title.id AND r.source = 'tmdb')";
+        self.db.run(Stmt::new(sql, vals![])).await?;
         if self.setting("tmdb_api_key").is_none() {
             return Ok("Nothing to do".into());
         }

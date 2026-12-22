@@ -5,7 +5,7 @@
 Distrakkl has been rewritten from the ground up. Your shows, history, rankings, shared pages and settings come along; the README says how to move.
 
 ### Signing in
-- **No more passwords.** You sign in with a passkey, or through your own sign-in provider if your administrator has set one up. An old password works once, to set up the new way.
+- **No more passwords.** You sign in with a passkey, or through your own sign-in provider if your administrator has set one up. An old password works once, to set up the new way. Administrators can switch to a provider and back under Admin, Signing in.
 - **Invitations** are made from inside the app.
 
 ### Calendar
@@ -21,7 +21,8 @@ Distrakkl has been rewritten from the ground up. Your shows, history, rankings, 
 - **Your watchlist** at Trakt, Simkl or TMDB can follow what you mark as watching.
 
 ### Ranker
-- **Several lists on a board,** each with tiers of its own that you drag into order.
+- **Several lists on a board,** each with tiers of its own that you drag into order. What a list offers is chosen beside the board, which changes as you press.
+- **History** beside the board shows what you took off in the last 30 days. What went together can be put back together.
 - **Pick several at once** with Ctrl and Shift, as in a list of files, and drag them together.
 - **Add titles** without leaving the board, and change which season is ranked from its poster.
 - **Help me rank** finds a title's place with a few questions.

@@ -52,6 +52,7 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(removed))
         .routes(routes!(place, remove_item))
         .routes(routes!(restore_item))
+        .routes(routes!(restore_items))
         .routes(routes!(question))
 }
 
@@ -493,6 +494,26 @@ async fn restore_item(
     Asked(v): Asked<At>,
 ) -> Answer<Changed> {
     changed(app.restore_item(&u, &at(&app, &u, id, v).await?, title, season).await?)
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct Back {
+    titles: Vec<Pick>,
+}
+
+/// Put back several titles that were taken off. Those that are on the board again are left alone.
+#[utoipa::path(post, path = "/api/v1/boards/{id}/titles/restore", tag = "Ranker", params(("id" = i64, Path), At), request_body = Back, responses((status = 200, body = Changed)))]
+async fn restore_items(
+    State(app): State<Arc<App>>,
+    KeyUser(u): KeyUser,
+    Path(id): Path<i64>,
+    Asked(v): Asked<At>,
+    Body(s): Body<Back>,
+) -> Answer<Changed> {
+    let mut seen = HashSet::new();
+    let which: Vec<_> = s.titles.iter().map(|p| (p.title, p.season)).filter(|k| seen.insert(*k)).collect();
+    changed(app.restore_items(&u, &at(&app, &u, id, v).await?, &which).await?)
 }
 
 #[derive(Clone, Copy, Deserialize, ToSchema)]

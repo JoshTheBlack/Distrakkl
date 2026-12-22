@@ -2,9 +2,10 @@
 
 use super::{
     account::when,
-    calendar::{chosen, genre_words, group, number, poster, words},
+    calendar::{genre_words, number, poster, words},
+    filters::{Sends, asked, fact, stay},
     names,
-    shell::{self, At, act, ask, csrf, page},
+    shell::{self, At, Bar, ask, csrf, page, page_with},
     title,
 };
 use crate::{
@@ -13,7 +14,7 @@ use crate::{
     drawing::{Look, dark},
     error::{Fail, Res},
     links::Service,
-    ranker::{Backup, Board, Item, List, Rules, colour_of},
+    ranker::{Backup, Board, Item, List, Removed, Rules, colour_of},
 };
 use axum::{
     Extension, Router,
@@ -28,7 +29,7 @@ use distrakkl_rules::{
 };
 use maud::{Html, html};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -43,7 +44,6 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/ranker/{id}/sort", post(sort))
         .route("/ranker/{id}/tier/{tier}", get(one_tier))
         .route("/ranker/{id}/seasons", get(seasons))
-        .route("/ranker/{id}/settings", get(settings))
         .route("/ranker/{id}/add", get(add).post(added))
         .route("/ranker/{id}/help", get(help).post(answer))
         .route("/ranker/{id}/ratings", get(ratings).post(seeded))
@@ -59,7 +59,26 @@ struct View {
     list: i64,
     rules: Rules,
     small: bool,
+    /// What is open beside it.
+    side: Side,
     raw: Fields,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Side {
+    #[default]
+    Nothing,
+    Lists,
+    History,
+    Settings,
+}
+
+impl Side {
+    const ALL: [(Side, &str, &str, &str); 3] = [
+        (Side::Lists, "lists", "Lists", "🗂️"),
+        (Side::History, "history", "History", "🕘"),
+        (Side::Settings, "settings", "Settings", "⚙️"),
+    ];
 }
 
 impl View {
@@ -67,7 +86,17 @@ impl View {
         let raw = raw.unwrap_or_default();
         let raw = Fields(url::form_urlencoded::parse(raw.as_bytes()).into_owned().take(500).collect());
         let list = raw.get("list").parse().unwrap_or(0);
-        Self { list, rules: rules(&raw), small: raw.get("size") == "small", raw }
+        let side = Side::ALL.iter().find(|s| s.1 == raw.get("side")).map_or(Side::Nothing, |s| s.0);
+        Self { list, rules: rules(&raw).unwrap_or_default(), small: raw.get("size") == "small", side, raw }
+    }
+
+    /// The same view with another list, or something else open beside it.
+    fn with(&self, list: i64, side: Side) -> Self {
+        Self { list, rules: self.rules.clone(), small: self.small, side, raw: Fields::default() }
+    }
+
+    fn at(&self, board: i64) -> String {
+        format!("/ranker/{board}?{}", self.write())
     }
 
     /// The same view in an address.
@@ -78,7 +107,10 @@ impl View {
         let kind = r.movie.map_or("", |m| if m { "films" } else { "shows" });
         let (from, to) = (r.from_year.map_or(String::new(), |y| y.to_string()), r.to_year.map_or(String::new(), |y| y.to_string()));
         let size = if self.small { "small" } else { "" };
-        for (k, v) in [("kind", kind), ("genre", &r.genre), ("from", &from), ("to", &to), ("words", &r.words), ("size", size)] {
+        let side = Side::ALL.iter().find(|s| s.0 == self.side).map_or("", |s| s.1);
+        for (k, v) in
+            [("kind", kind), ("genre", &r.genre), ("from", &from), ("to", &to), ("words", &r.words), ("size", size), ("side", side)]
+        {
             if !v.is_empty() {
                 q.append_pair(k, v);
             }
@@ -92,11 +124,11 @@ impl View {
     }
 }
 
-fn rules(f: &Fields) -> Rules {
-    let told = chosen(&f.0).pairs();
+fn rules(f: &Fields) -> Res<Rules> {
+    let told = asked(&f.0)?.pairs();
     let list = |n: &str| told.iter().find(|p| p.0 == n).map_or(String::new(), |p| p.1.clone());
     let year = |n: &str| f.get(n).parse().ok().filter(|y| (1800..3000).contains(y));
-    Rules {
+    Ok(Rules {
         movie: match f.get("kind") {
             "films" => Some(true),
             "shows" => Some(false),
@@ -109,7 +141,7 @@ fn rules(f: &Fields) -> Rules {
         from_year: year("from"),
         to_year: year("to"),
         words: f.get("words").chars().take(100).collect(),
-    }
+    })
 }
 
 /// `title:season`, the way tiles are named.
@@ -145,7 +177,7 @@ async fn boards(State(app): State<Arc<App>>, u: User) -> Res<Response> {
             ul.lines.panel { @for b in &all {
                 li {
                     a.grow href={ "/ranker/" (b.id) } { b { (b.name) } } span.faint { (count(b.titles as usize, "title")) }
-                    a.btn.small href={ "/ranker/" (b.id) "/settings" } { "Settings" }
+                    a.btn.small href={ "/ranker/" (b.id) "?side=settings" } { "Settings" }
                 }
             } }
         }
@@ -252,7 +284,16 @@ async fn show(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQuer
     app.watch_proxy();
     let b = app.board(&u, id).await?;
     let v = View::parse(raw);
-    Ok(coloured(page(&app, &u, &b.name, At::Ranker, "", board(&app, &u, &b, &v, &[]))))
+    let list = b.list(v.list).map_or(0, |l| l.id);
+    let acts = html! {
+        a.pill href={ "/ranker/" (id) "/share?list=" (list) } { (shell::label("🔗", "Share")) }
+        @for (side, _, label, emoji) in Side::ALL {
+            @let open = v.side == side;
+            (stay(&v.with(list, if open { Side::Nothing } else { side }).at(id), shell::label(emoji, label), if open { "pill on" } else { "pill" }))
+        }
+    };
+    let bar = Bar { side: beside(&app, &u, &b, &v).await?, acts, ..Bar::titled("Rankings") };
+    Ok(coloured(page_with(&app, &u, &b.name, At::Ranker, "", bar, board(&app, &u, &b, &v, &[]))))
 }
 
 fn tile(app: &App, board: i64, view: &str, i: &Item, chosen: bool) -> Html {
@@ -272,11 +313,11 @@ fn tile(app: &App, board: i64, view: &str, i: &Item, chosen: bool) -> Html {
 /// A board, which is also what comes back after something on it changed.
 fn board(app: &App, u: &User, b: &Board, v: &View, chosen: &[(i64, i64)]) -> Html {
     let Some(l) = b.list(v.list) else { return html! { p { "This board has no list." } } };
-    let v = View { list: l.id, rules: v.rules.clone(), small: v.small, raw: Fields::default() };
+    let v = v.with(l.id, v.side);
     let (view, pool) = (v.write(), v.pool(b, l));
     let (to, sort) = (format!("/ranker/{}/do?{view}", b.id), format!("/ranker/{}/sort", b.id));
     let on = |i: &Item| chosen.contains(&(i.title, i.season));
-    let resized = View { small: !v.small, list: l.id, rules: v.rules.clone(), raw: Fields::default() }.write();
+    let resized = View { small: !v.small, ..v.with(l.id, v.side) }.write();
     let one = |what: &str, class: &str, sure: Option<String>, label: &str| {
         html! {
             form method="post" action=(to) hx-post=(to) hx-target="#board" hx-swap="outerHTML" hx-confirm=[sure] {
@@ -291,11 +332,9 @@ fn board(app: &App, u: &User, b: &Board, v: &View, chosen: &[(i64, i64)]) -> Htm
         div id="board" data-version=(b.version) .small[v.small] {
             div.row.moves {
                 h1 { (b.name) }
-                @if b.lists.len() > 1 { nav.row aria-label="Lists" { @for x in &b.lists { a.btn.small.on[x.id == l.id] href={ "/ranker/" (b.id) "?list=" (x.id) } { (x.name) " " span.faint { (x.ranked().len()) } } } } }
+                @if b.lists.len() > 1 { nav.row aria-label="Lists" { @for x in &b.lists { (stay(&v.with(x.id, v.side).at(b.id), html! { (x.name) " " span.faint { (x.ranked().len()) } }, if x.id == l.id { "btn small on" } else { "btn small" })) } } }
                 span.grow {}
                 @if !pool.is_empty() { a.btn.small.main href={ "/ranker/" (b.id) "/help?" (view) } { "Help me rank" } }
-                a.btn.small href={ "/ranker/" (b.id) "/share?list=" (l.id) } { "Share" }
-                a.btn.small href={ "/ranker/" (b.id) "/settings" } { "Settings" }
             }
             form.placing id="place" method="post" action=(to) hx-post=(to) hx-target="#board" hx-swap="outerHTML" {
                 (csrf(u))
@@ -344,7 +383,7 @@ fn board(app: &App, u: &User, b: &Board, v: &View, chosen: &[(i64, i64)]) -> Htm
                         h2 { "Still to rank " span.dim { span data-left { (number(pool.len())) } @if pool.len() < b.pool.len() { " of " (number(b.pool.len())) } } }
                         @if !pool.is_empty() { div.row {
                             (one("choose", "", None, "Pick all"))
-                            (one("empty", "risky", Some(format!("Take {} off this board? They can be put back for 30 days, in the settings.", count(pool.len(), "title"))), "Empty"))
+                            (one("empty", "risky", Some(format!("Take {} off this board? They can be put back for 30 days, under History.", count(pool.len(), "title"))), "Empty"))
                         } }
                     }
                     p.faint.tip { "Click a poster to pick it, Ctrl+click for more, and Shift+click for everything in between. Dragging one takes the others along." }
@@ -355,9 +394,10 @@ fn board(app: &App, u: &User, b: &Board, v: &View, chosen: &[(i64, i64)]) -> Htm
                         div id="found" {}
                         noscript { a.btn.small href={ "/ranker/" (b.id) "/add" } { "Add titles" } }
                     }
-                    form.stack.tight method="get" action={ "/ranker/" (b.id) } hx-get={ "/ranker/" (b.id) } hx-trigger="change, submit" hx-target="#board" hx-select="#board" hx-swap="outerHTML" hx-push-url="true" {
+                    form.stack.tight method="get" action={ "/ranker/" (b.id) } hx-get={ "/ranker/" (b.id) } hx-trigger="change, submit" hx-target="#board" hx-select="#board" hx-select-oob="#top" hx-swap="outerHTML" hx-push-url="true" {
                         input type="hidden" name="list" value=(l.id);
                         @if v.small { input type="hidden" name="size" value="small"; }
+                        @for (_, name, ..) in Side::ALL.iter().filter(|s| s.0 == v.side) { input type="hidden" name="side" value=(name); }
                         input type="search" name="words" value=(v.rules.words) placeholder="Find in the pool" aria-label="Find in the pool" maxlength="100";
                         div.row.halves {
                             select name="kind" aria-label="Shows or films" {
@@ -482,6 +522,12 @@ async fn change(State(app): State<Arc<App>>, Path(id): Path<i64>, RawQuery(raw):
             let (t, s) = item()?;
             app.restore_item(u, &b, t, s).await?;
         }
+        "restore-all" => {
+            let at = f.number("at")?;
+            let all: Vec<_> =
+                app.removed_items(u, id).await?.iter().filter(|r| r.at == at).map(|r| (r.item.title, r.item.season)).collect();
+            app.restore_items(u, &b, &all).await?;
+        }
         "details" => {
             let (t, s) = item()?;
             if !p.part {
@@ -509,7 +555,8 @@ async fn change(State(app): State<Arc<App>>, Path(id): Path<i64>, RawQuery(raw):
         }
         "add-list" => v.list = app.add_list(u, &b, f.get("name")).await?,
         "save-list" => {
-            app.save_list(u, &b, list()?, f.get("name"), &rules(f)).await?;
+            let rules = if f.has("clear") { Rules::default() } else { rules(f)? };
+            app.save_list(u, &b, list()?, f.get("name"), &rules).await?;
         }
         "remove-list" => {
             app.remove_list(u, &b, list()?).await?;
@@ -530,7 +577,19 @@ async fn change(State(app): State<Arc<App>>, Path(id): Path<i64>, RawQuery(raw):
     if !p.part {
         return Ok(p.done());
     }
-    Ok(coloured(board(&app, u, &app.board(u, id).await?, &v, &chosen)))
+    let kept = f.get("do") == "save-list";
+    Ok(([("hx-replace-url", v.at(id))], redrawn(&app, u, id, &v, &chosen, !kept).await?).into_response())
+}
+
+/// The board after a change, and what is open beside it. While someone is choosing rules there,
+/// that part says itself which of its parts to draw again.
+async fn redrawn(app: &App, u: &User, id: i64, v: &View, chosen: &[(i64, i64)], side: bool) -> Res<Response> {
+    let b = app.board(u, id).await?;
+    let v = v.with(b.list(v.list).map_or(0, |l| l.id), v.side);
+    Ok(coloured(html! {
+        (board(app, u, &b, &v, chosen))
+        aside id="side" aria-label="Options" hx-swap-oob=[side.then_some("innerHTML")] { (beside(app, u, &b, &v).await?) }
+    }))
 }
 
 /// What a board has to say about one of its titles, above its details.
@@ -626,80 +685,186 @@ fn to_plain(id: i64) -> String {
     format!("/ranker/{id}/do")
 }
 
-// ---- Settings ----
+// ---- Beside a board ----
 
-async fn settings(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>) -> Res<Response> {
-    let b = app.board(&u, id).await?;
-    let (removed, tiers) = (app.removed_items(&u, id).await?, app.removed_tiers(&u, id).await?);
-    let to = to_plain(id);
-    let version = b.version.to_string();
-    let networks: BTreeSet<String> = b.items().map(|i| i.network.to_lowercase()).filter(|n| !n.is_empty()).collect();
-    let networks: Vec<(String, String)> = networks.into_iter().map(|n| (n.clone(), n)).collect();
-    let body = html! {
-        p { a href={ "/ranker/" (id) } { "‹ " (b.name) } }
-        h1 { "Settings" }
-        div.cols data-version=(b.version) {
-            section.panel.stack {
-                h2 { "The board" }
-                form.row method="post" action=(to) { (csrf(&u)) input type="hidden" name="version" value=(version); input.grow name="name" value=(b.name) maxlength="80" aria-label="Name" required; button name="do" value="rename" { "Rename" } }
-                form.row method="post" action=(to) { (csrf(&u)) input type="hidden" name="version" value=(version); input.grow name="name" value={ "Copy of " (b.name) } maxlength="80" aria-label="Name of the copy" required; button name="do" value="copy" { "Make a copy" } }
-                div.row {
-                    a.btn.small href={ "/ranker/" (id) "/share" } { "Share as a picture or text" }
-                    a.btn.small href={ "/ranker/" (id) "/backup.json" } { "Save a backup" }
-                    (ask(&u, &to, &[("do", "delete"), ("version", &version)], "Delete", "The board and its ranking are gone for good.", "Delete it"))
-                }
-            }
-            @if !removed.is_empty() || !tiers.is_empty() {
-                section.panel.stack {
-                    h2 { "Taken off" }
-                    p.dim { "Kept for 30 days." }
-                    ul.lines { @for t in &tiers {
-                        li { span.grow { "The tier " b { (t.name) } @if b.lists.len() > 1 { " of " (t.list) } br; span.faint { (when(&u, t.at)) ", with " (count(t.titles, "title")) } } (act(&u, &to, &[("do", "restore-tier"), ("version", &version), ("tier", &t.id.to_string())], "small", "Put back")) }
-                    } }
-                    ul.lines { @for r in &removed {
-                        li { span.grow { (r.item.dated()) br; span.faint { (when(&u, r.at)) } } (act(&u, &to, &[("do", "restore"), ("version", &version), ("item", &format!("{}:{}", r.item.title, r.item.season))], "small", "Put back")) }
-                    } }
-                }
-            }
-        }
-        section.stack {
-            h2 { "Lists" }
-            p.dim { "Each list has its own tiers. They share one pool, and a list's rules decide which of its titles it offers. Rules never move what's ranked already." }
-            @if b.lists.len() > 1 { p.faint { "Drag them by their names to change their order." } }
-            div.stack data-sort="lists" data-handle="summary" data-url={ "/ranker/" (id) "/sort" } { @for l in &b.lists {
-                @let f = l.rules.filter();
-                details.panel data-id=(l.id) open[b.lists.len() == 1] {
-                    summary { b { (l.name) } " " span.faint { (count(l.ranked().len(), "title")) ", " (count(l.tiers.len(), "tier")) @if !l.rules.is_empty() { ", with rules" } } }
-                    form.stack method="post" action=(to) {
-                        (csrf(&u))
-                        input type="hidden" name="version" value=(version);
-                        input type="hidden" name="list" value=(l.id);
-                        label { "Name" input name="name" value=(l.name) maxlength="80" required; }
-                        div.row {
-                            label { "Offers" select name="kind" {
-                                option value="" { "Shows and films" }
-                                option value="shows" selected[l.rules.movie == Some(false)] { "Shows only" }
-                                option value="films" selected[l.rules.movie == Some(true)] { "Films only" }
-                            } }
-                            label { "From year" input type="number" name="from" min="1870" max="2100" value=[l.rules.from_year]; }
-                            label { "To year" input type="number" name="to" min="1870" max="2100" value=[l.rules.to_year]; }
-                            label.grow { "With these words in the title" input name="words" value=(l.rules.words) maxlength="100"; }
-                        }
-                        div.filters {
-                            (group("Genres", "genre", &f.genre, &genre_words()))
-                            (group("Language", "language", &f.language, &words(names::LANGUAGES)))
-                            (group("Country", "country", &f.country, &words(names::COUNTRIES)))
-                            (group("Network", "network", &f.network, &networks))
-                        }
-                        p { button.main name="do" value="save-list" { "Save this list" } }
-                    }
-                    @if b.lists.len() > 1 { (ask(&u, &to, &[("do", "remove-list"), ("version", &version), ("list", &l.id.to_string())], "Remove", "Its tiers go, and its titles return to the pool.", "Remove it")) }
-                }
-            } }
-            form.row method="post" action=(to) { (csrf(&u)) input type="hidden" name="version" value=(version); input.short name="name" placeholder="New list" aria-label="Name of a new list" maxlength="80" required; button name="do" value="add-list" { "Add a list" } }
-        }
+/// The parts of the lists' panel that change with every press.
+const LIVE: &str = "#lists-all,#rules-now,#rules-end,#sum-genre,#sum-language,#sum-country,#sum-network,#sum-more";
+
+async fn beside(app: &App, u: &User, b: &Board, v: &View) -> Res<Html> {
+    let Some(l) = b.list(v.list) else { return Ok(html! {}) };
+    let v = v.with(l.id, v.side);
+    let (title, body) = match v.side {
+        Side::Nothing => return Ok(html! {}),
+        Side::Lists => ("Lists", lists(u, b, l, &v)),
+        Side::History => ("History", history(app, u, b, &v).await?),
+        Side::Settings => ("Settings", settings(u, b)),
     };
-    Ok(page(&app, &u, "Ranking settings", At::Ranker, "mid stack", body).into_response())
+    Ok(html! {
+        header { h2 { (title) } span.grow {} (stay(&v.with(l.id, Side::Nothing).at(b.id), html! { "✕" span.sr { "Close" } }, "btn small plain")) }
+        (body)
+    })
+}
+
+/// A form beside a board, which changes the board without leaving the page.
+fn does(u: &User, b: &Board, v: &View, class: &str, body: Html) -> Html {
+    let to = format!("/ranker/{}/do?{}", b.id, v.write());
+    html! {
+        form class=(class) method="post" action=(to) hx-post=(to) hx-target="#board" hx-swap="outerHTML" {
+            (csrf(u))
+            input type="hidden" name="version" value=(b.version);
+            (body)
+        }
+    }
+}
+
+/// What was taken off, with what went together as one line.
+async fn history(app: &App, u: &User, b: &Board, v: &View) -> Res<Html> {
+    let (removed, tiers) = (app.removed_items(u, b.id).await?, app.removed_tiers(u, b.id).await?);
+    let one = |r: &Removed| {
+        let key = format!("{}:{}", r.item.title, r.item.season);
+        does(
+            u,
+            b,
+            v,
+            "",
+            html! { input type="hidden" name="item" value=(key); button.small name="do" value="restore" aria-label={ "Put back " (r.item.dated()) } { "Put back" } },
+        )
+    };
+    let mut rows: Vec<(i64, Html)> = tiers
+        .iter()
+        .map(|t| {
+            let back = html! { input type="hidden" name="tier" value=(t.id); button.small name="do" value="restore-tier" { "Put back" } };
+            let row = html! { li { span.grow { "The tier " b { (t.name) } @if b.lists.len() > 1 { " of " (t.list) } br; span.faint { (when(u, t.at)) ", with " (count(t.titles, "title")) } } (does(u, b, v, "", back)) } };
+            (t.at, row)
+        })
+        .collect();
+    for some in removed.chunk_by(|a, b| a.at == b.at) {
+        let (first, at) = (&some[0], some[0].at);
+        let row = if some.len() == 1 {
+            html! { li { span.grow { (first.item.dated()) br; span.faint { (when(u, at)) } } (one(first)) } }
+        } else {
+            html! {
+                li.batch {
+                    details {
+                        summary id={ "gone-" (at) } { b { (count(some.len(), "title")) } br; span.faint { (when(u, at)) ": " (first.item.name) ", " (some[1].item.name) @if some.len() > 2 { " and more" } } }
+                        ul { @for r in some { li { span.grow { (r.item.dated()) } (one(r)) } } }
+                    }
+                    (does(u, b, v, "", html! { input type="hidden" name="at" value=(at); button.small name="do" value="restore-all" { "Put all back" } }))
+                }
+            }
+        };
+        rows.push((at, row));
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+    Ok(html! {
+        p.dim { @if rows.is_empty() { "Nothing was taken off in the last 30 days." } @else { "What you took off this board, newest first. It's kept for 30 days." } }
+        div.values.history {
+            @if removed.len() > 12 { input type="search" data-narrow placeholder="Find" aria-label="Find in what was taken off" autocomplete="off"; }
+            ul { @for (_, row) in &rows { (row) } }
+        }
+    })
+}
+
+fn settings(u: &User, b: &Board) -> Html {
+    let to = to_plain(b.id);
+    let version = b.version.to_string();
+    let hidden = html! { (csrf(u)) input type="hidden" name="version" value=(version); };
+    html! {
+        div.stack {
+            form.stack.tight method="post" action=(to) { (hidden) label { "Name" input name="name" value=(b.name) maxlength="80" required; } p { button.small name="do" value="rename" { "Rename" } } }
+            form.stack.tight method="post" action=(to) { (hidden) label { "Make a copy called" input name="name" value={ "Copy of " (b.name) } maxlength="80" required; } p { button.small name="do" value="copy" { "Make a copy" } } }
+            div.row {
+                a.btn.small href={ "/ranker/" (b.id) "/share" } { "Share as a picture or text" }
+                a.btn.small href={ "/ranker/" (b.id) "/backup.json" } { "Save a backup" }
+            }
+            (ask(u, &to, &[("do", "delete"), ("version", &version)], "Delete this board", "The board and its ranking are gone for good.", "Delete it"))
+        }
+    }
+}
+
+/// In a few words, which titles a list offers.
+fn offers(r: &Rules) -> String {
+    let what = r.movie.map_or("Shows and films", |m| if m { "Films" } else { "Shows" });
+    let years = match (r.from_year, r.to_year) {
+        (Some(a), Some(b)) if a == b => format!(" from {a}"),
+        (Some(a), Some(b)) => format!(" from {a} to {b}"),
+        (Some(a), None) => format!(" since {a}"),
+        (None, Some(b)) => format!(" until {b}"),
+        _ => String::new(),
+    };
+    let more = if r.filter().is_empty() && r.words.is_empty() { "" } else { ", with rules" };
+    format!("{what}{years}{more}")
+}
+
+/// The lists of a board, and what the one being looked at offers from the pool.
+fn lists(u: &User, b: &Board, l: &List, v: &View) -> Html {
+    let (r, f) = (&l.rules, l.rules.filter());
+    let to = format!("/ranker/{}/do?{}", b.id, v.write());
+    let sends = Sends { to: &to, live: LIVE };
+    let mut counts: HashMap<&str, HashMap<String, usize>> = HashMap::new();
+    let mut networks = BTreeMap::new();
+    for i in &b.pool {
+        let one = [("language", i.language.as_str()), ("country", &i.country), ("network", &i.network)];
+        for (n, v) in one.into_iter().chain(i.genres.split('|').map(|g| ("genre", g))).filter(|x| !x.1.is_empty()) {
+            *counts.entry(n).or_default().entry(v.to_lowercase()).or_default() += 1;
+        }
+    }
+    for i in b.items().filter(|i| !i.network.is_empty()) {
+        networks.insert(i.network.to_lowercase(), i.network.clone());
+    }
+    let none = HashMap::new();
+    let one = |title: &str, name: &'static str, r, list| fact(&sends, title, name, r, &list, Some(counts.get(name).unwrap_or(&none)), 0);
+    let some = !r.words.is_empty() || r.from_year.is_some() || r.to_year.is_some();
+    html! {
+        p.dim { "Each list has tiers of its own and takes its titles from the same pool." }
+        ul.lines.lists id="lists-all" data-sort="lists" data-handle=".grip" data-url={ "/ranker/" (b.id) "/sort" } { @for x in &b.lists {
+            li.on[x.id == l.id] data-id=(x.id) {
+                @if b.lists.len() > 1 { span.grip title="Drag to change the order" { "⠿" } }
+                (stay(&v.with(x.id, Side::Lists).at(b.id), html! { b { (x.name) } span.faint { (offers(&x.rules)) ". " (number(x.ranked().len())) " ranked in " (count(x.tiers.len(), "tier")) } }, "grow"))
+            }
+        } }
+        (does(u, b, v, "row", html! { input.grow name="name" placeholder="New list" aria-label="Name of a new list" maxlength="80" required; button.small name="do" value="add-list" { "Add a list" } }))
+        form.rules id="rules" method="post" action=(to) hx-post=(to) hx-trigger="change" hx-target="#board" hx-select="#board" hx-select-oob=(LIVE) hx-swap="outerHTML" hx-sync="this:queue last" {
+            (csrf(u))
+            input type="hidden" name="version" value=(b.version);
+            input type="hidden" name="do" value="save-list";
+            input type="hidden" name="list" value=(l.id);
+            // The first button is the one Enter presses.
+            button.noscript { "Save this list" }
+            label { "Name of this list" input name="name" value=(l.name) maxlength="80" required; }
+            fieldset.seg {
+                legend { "It offers" }
+                @for (value, label, on) in [("", "Everything", r.movie.is_none()), ("shows", "Shows", r.movie == Some(false)), ("films", "Films", r.movie == Some(true))] {
+                    label { input type="radio" name="kind" value=(value) checked[on]; (label) }
+                }
+            }
+            p.now id="rules-now" role="status" { b { (number(r.pick(&b.pool).len())) } " of " b { (number(b.pool.len())) } " titles in the pool. What's ranked already stays." }
+            (one("Genres", "genre", &f.genre, genre_words()))
+            (one("Languages", "language", &f.language, words(names::LANGUAGES)))
+            (one("Countries", "country", &f.country, words(names::COUNTRIES)))
+            (one("Networks", "network", &f.network, networks.into_iter().collect()))
+            details.fact name="fact" {
+                summary { span.grow id="sum-more" { b { "Years and words" } span.says { @if some { span.only { (offers(&Rules { from_year: r.from_year, to_year: r.to_year, ..Rules::default() }).trim_start_matches("Shows and films").trim_start()) @if !r.words.is_empty() { " “" (r.words) "”" } } } @else { span.faint { "Everything" } } } } }
+                div.values {
+                    div.halves {
+                        label { "From year" input type="number" name="from" min="1870" max="2100" value=[r.from_year]; }
+                        label { "To year" input type="number" name="to" min="1870" max="2100" value=[r.to_year]; }
+                    }
+                    label { "With these words in the title" input name="words" value=(r.words) maxlength="100"; }
+                }
+            }
+            footer id="rules-end" {
+                span.grow.faint { "Saved as you go." }
+                @if !r.is_empty() { button.small.plain type="submit" name="clear" value="yes" hx-post=(to) hx-select-oob="#side" { "Clear the rules" } }
+            }
+        }
+        @if b.lists.len() > 1 {
+            details.menu {
+                summary.btn.small.risky { "Remove this list" }
+                (does(u, b, v, "stack", html! { p { "Its tiers go, and its titles return to the pool." } input type="hidden" name="list" value=(l.id); button.risky name="do" value="remove-list" { "Remove it" } }))
+            }
+        }
+    }
 }
 
 // ---- Adding titles ----
@@ -815,8 +980,8 @@ async fn added(State(app): State<Arc<App>>, Path(id): Path<i64>, headers: Header
     if p.part {
         // The board as it was being looked at, which only the page's address says.
         let from = headers.get("hx-current-url").and_then(|v| v.to_str().ok()).and_then(|v| v.split_once('?')).map(|v| v.1.to_string());
-        let body = board(&app, &p.user, &app.board(&p.user, id).await?, &View::parse(from), &[]);
-        return Ok(([("hx-trigger-after-settle", "added")], coloured(body)).into_response());
+        let body = redrawn(&app, &p.user, id, &View::parse(from), &[], true).await?;
+        return Ok(([("hx-trigger-after-settle", "added")], body).into_response());
     }
     Ok(Redirect::to(&format!("/ranker/{id}")).into_response())
 }

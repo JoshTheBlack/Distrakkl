@@ -724,7 +724,9 @@ impl App {
     /// Takes several titles off. They can be put back for 30 days.
     pub async fn remove_items(&self, u: &User, b: &Board, which: &[(i64, i64)]) -> Res<i64> {
         let sql = "UPDATE board_item SET removed = ? WHERE board = ? AND title = ? AND season = ? AND removed IS NULL";
-        let steps = which.iter().map(|k| Stmt::new(sql, vals![now(), b.id, k.0, k.1]).expect(1)).collect();
+        // One moment for all of them, by which they can be put back together.
+        let at = now();
+        let steps = which.iter().map(|k| Stmt::new(sql, vals![at, b.id, k.0, k.1]).expect(1)).collect();
         self.change_board(u, b.id, b.version, steps).await
     }
 
@@ -791,14 +793,24 @@ impl App {
     }
 
     pub async fn restore_item(&self, u: &User, b: &Board, title: i64, season: i64) -> Res<i64> {
-        if b.has(title, season) || b.item(title, 0).is_some() {
-            return Err(Fail::bad("That show is on the board already."));
+        self.restore_items(u, b, &[(title, season)]).await
+    }
+
+    /// Puts back all of these that aren't on the board again by now.
+    pub async fn restore_items(&self, u: &User, b: &Board, which: &[(i64, i64)]) -> Res<i64> {
+        let whole = |t: i64| b.item(t, 0).is_some() || which.contains(&(t, 0));
+        let which: Vec<_> = which.iter().filter(|(t, s)| !b.has(*t, *s) && (*s == 0 || !whole(*t))).collect();
+        if which.is_empty() {
+            return Err(Fail::bad("That is on the board already."));
+        }
+        if b.count() + which.len() > MOST {
+            return Err(Fail::bad(format!("A board can hold {MOST} titles, and this one has {}.", b.count())));
         }
         // Back where it was if that tier still exists. The pool otherwise.
         let sql = "UPDATE board_item SET removed = NULL WHERE board = ? AND title = ? AND season = ? AND removed IS NOT NULL";
         let lost = "UPDATE board_item SET list = NULL, tier = NULL WHERE board = ? AND title = ? AND season = ? AND tier NOT IN (SELECT id FROM tier WHERE removed IS NULL)";
-        let args = vals![b.id, title, season];
-        self.change_board(u, b.id, b.version, vec![Stmt::new(sql, args.clone()).expect(1), Stmt::new(lost, args)]).await
+        let step = |k: &(i64, i64)| [Stmt::new(sql, vals![b.id, k.0, k.1]).expect(1), Stmt::new(lost, vals![b.id, k.0, k.1])];
+        self.change_board(u, b.id, b.version, which.into_iter().flat_map(step).collect()).await
     }
 
     pub async fn removed_items(&self, u: &User, board: i64) -> Res<Vec<Removed>> {

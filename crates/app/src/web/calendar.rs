@@ -22,10 +22,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use distrakkl_rules::{
-    day,
-    filter::{Filter, Rule},
-};
+use distrakkl_rules::{day, filter::Filter};
 use maud::{Html, html};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -473,7 +470,7 @@ async fn fact(State(app): State<Arc<App>>, u: User, headers: HeaderMap, RawQuery
             stay(&to(f), html! { (label) }, class)
         } else {
             html! {
-                form method="post" action="/calendar/filter" hx-post="/calendar/filter" hx-target="main" hx-select="main" hx-select-oob="#top,#filters" hx-swap="outerHTML show:none" {
+                form method="post" action="/calendar/filter" hx-post="/calendar/filter" hx-target="main" hx-select="main" hx-select-oob="#top,#side" hx-swap="outerHTML show:none" {
                     (csrf(&u))
                     input type="hidden" name="query" value=(write_query(kind, &f));
                     input type="hidden" name="stay" value="yes";
@@ -576,49 +573,6 @@ pub fn words(list: &[(&str, &str)]) -> Vec<(String, String)> {
 
 pub fn genre_words() -> Vec<(String, String)> {
     names::GENRES.iter().map(|g| (g.to_string(), names::genre(g))).collect()
-}
-
-/// Something that can be let through alone, kept out, or neither. Each press goes to the next.
-fn tri(name: &str, value: &str, label: &str, r: &Rule) -> Html {
-    let now = if r.only.contains(value) {
-        "only"
-    } else if r.never.contains(value) {
-        "never"
-    } else {
-        ""
-    };
-    html! {
-        span.tri role="radiogroup" aria-label=(label) {
-            @for (v, says) in [("", "not filtered"), ("only", "only these"), ("never", "filtered out")] { label { input type="radio" name={ (name) ":" (value) } value=(v) checked[v == now] aria-label=(says); (label) } }
-        }
-    }
-}
-
-/// One kind of fact in the filter window. Admins choose from the same lists for everyone.
-pub fn group(title: &str, name: &str, r: &Rule, list: &[(String, String)]) -> Html {
-    let n = r.only.len() + r.never.len();
-    let extra = r.only.iter().chain(&r.never).filter(|c| !list.iter().any(|l| l.0 == **c)).map(|c| (c.clone(), names::fact(name, c)));
-    html! {
-        section.facts {
-            h3 { (title) @if n > 0 { " " span { (n) " set" } } }
-            div.tris { @for (v, label) in extra.chain(list.iter().cloned()) { (tri(name, &v, &label, r)) } }
-        }
-    }
-}
-
-/// What a form with `group`s in it says. Values nobody touched are left out of it.
-pub fn chosen(fields: &[(String, String)]) -> Filter {
-    let tris = fields.iter().filter_map(|(n, v)| {
-        let (name, value) = n.split_once(':')?;
-        match v.as_str() {
-            "only" => Some((name, value.to_string())),
-            "never" => Some((name, format!("-{value}"))),
-            _ => None,
-        }
-    });
-    let plain = fields.iter().filter(|(n, _)| !n.contains(':')).map(|(n, v)| (n.as_str(), v.clone()));
-    let all: Vec<(&str, String)> = tris.chain(plain).collect();
-    Filter::parse(all.iter().map(|(n, v)| (*n, v.as_str())))
 }
 
 pub fn number(n: usize) -> String {

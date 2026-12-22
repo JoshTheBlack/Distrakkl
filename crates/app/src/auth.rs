@@ -560,9 +560,10 @@ impl App {
         (header::SET_COOKIE, format!("{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={age}{secure}"))
     }
 
-    /// Where the provider lives, which the browser must be allowed to send people to.
+    /// Where the provider lives, which the browser must be allowed to send people to. That goes for
+    /// one that is still being set up as well: trying it out starts with a form here.
     pub fn provider_origin(&self) -> Option<String> {
-        url::Url::parse(&self.oidc()?.issuer).ok().map(|u| u.origin().ascii_serialization())
+        url::Url::parse(&self.oidc_entered()?.issuer).ok().map(|u| u.origin().ascii_serialization())
     }
 
     async fn start_session(&self, person: i64, sid: &str, tokens: &Tokens) -> Res<Cookie> {

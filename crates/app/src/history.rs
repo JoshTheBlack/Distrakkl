@@ -27,6 +27,8 @@ use std::{
 
 const EVERY: i64 = 3_600;
 const PAGE: usize = 250;
+/// How many pages are asked for without a pause.
+const AT_ONCE: usize = 150;
 /// Some services write a date long ago for "watched, but nobody knows when".
 const NO_DATE_BEFORE: i64 = 946_684_800;
 
@@ -49,6 +51,9 @@ struct Progress {
     /// Trakt's word on when anything last changed, and how often each title was played.
     gate: Value,
     counts: Counts,
+    /// How much was asked for so far this time.
+    #[serde(skip)]
+    asked: usize,
     /// Where a first read that was cut short goes on: up to which moment, and which page of it.
     resume: Option<(String, usize)>,
 }
@@ -228,12 +233,23 @@ impl App {
 
     // ---- Trakt keeps a log: every viewing, with a number of its own ----
 
-    async fn trakt_page(&self, login: &str, path: &str, page: usize, query: &[(&str, &str)]) -> Res<(Vec<Value>, usize)> {
+    async fn trakt_page(
+        &self,
+        login: &str,
+        asked: &mut usize,
+        path: &str,
+        page: usize,
+        query: &[(&str, &str)],
+    ) -> Res<(Vec<Value>, usize)> {
         let (page, limit) = (page.to_string(), PAGE.to_string());
         let mut q = vec![("limit", limit.as_str()), ("page", page.as_str())];
         q.extend(query);
-        // Trakt allows each person 500 of these in five minutes, and their other apps share it.
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        // Trakt allows each person 500 of these in five minutes, and their other apps share it. Most
+        // reads need far fewer, so only a long one slows down.
+        *asked += 1;
+        if *asked > AT_ONCE {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
         let r = self.trakt(path, &q, Some(login)).await?;
         let pages = r.headers().get("x-pagination-page-count").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(1);
         Ok((json(r, "Trakt").await?.as_array().cloned().unwrap_or_default(), pages))
@@ -246,11 +262,11 @@ impl App {
 
     /// How often each title was played. It moves both ways, so comparing it with the last time
     /// finds removals and plays added with an old date, which the log alone doesn't show.
-    async fn trakt_counts(&self, login: &str) -> Res<Counts> {
+    async fn trakt_counts(&self, login: &str, asked: &mut usize) -> Res<Counts> {
         let mut out = Counts::new();
         for (path, kind) in [("sync/watched/shows", "show"), ("sync/watched/movies", "movie")] {
             for page in 1.. {
-                let (rows, pages) = self.trakt_page(login, path, page, &[]).await?;
+                let (rows, pages) = self.trakt_page(login, asked, path, page, &[]).await?;
                 out.extend(rows.iter().map(|r| (format!("{kind}s/{}", s(&r[kind]["ids"]["trakt"])), n(&r["plays"]).unwrap_or(0))));
                 if page >= pages {
                     break;
@@ -265,7 +281,7 @@ impl App {
             self.reading_says(person, Service::Trakt, "Asking Trakt what you've watched", true);
             // Taken before reading, so that whatever changes meanwhile is news to the next pass.
             p.gate = self.trakt_gate(login).await?;
-            p.counts = self.trakt_counts(login).await?;
+            p.counts = self.trakt_counts(login, &mut p.asked).await?;
         }
         let from_the_start = p.resume.is_none();
         let (mut end, mut page) = p.resume.clone().unwrap_or((String::new(), 1));
@@ -274,7 +290,8 @@ impl App {
             // Pages are asked for up to a moment. By number alone, a play removed during the read
             // would move everything up and one would be skipped.
             let up_to = [("end_at", end.as_str())];
-            let (rows, pages) = self.trakt_page(login, "users/me/history", page, if end.is_empty() { &[] } else { &up_to }).await?;
+            let (rows, pages) =
+                self.trakt_page(login, &mut p.asked, "users/me/history", page, if end.is_empty() { &[] } else { &up_to }).await?;
             let oldest = rows.iter().map(|r| s(&r["watched_at"])).min();
             let plays: Vec<Play> = rows.iter().filter_map(trakt_play).collect();
             seen.extend(plays.iter().map(|p| p.id.clone()));
@@ -313,14 +330,14 @@ impl App {
         let since = jiff::Timestamp::from_second(since.max(0)).unwrap_or_default().to_string();
         let mut plays = vec![];
         for page in 1.. {
-            let (rows, pages) = self.trakt_page(login, "users/me/history", page, &[("start_at", &since)]).await?;
+            let (rows, pages) = self.trakt_page(login, &mut p.asked, "users/me/history", page, &[("start_at", &since)]).await?;
             plays.extend(rows.iter().filter_map(trakt_play));
             if page >= pages {
                 break;
             }
         }
         let mut changed = self.keep_plays(person, Service::Trakt, plays, |_, _| false).await?;
-        let counts = self.trakt_counts(login).await?;
+        let counts = self.trakt_counts(login, &mut p.asked).await?;
         // Every title gone at once is a fault at their end, not somebody's evening.
         if !counts.is_empty() || p.counts.is_empty() {
             let moved = counts
@@ -331,7 +348,7 @@ impl App {
             for key in moved.cloned().collect::<Vec<_>>() {
                 let mut plays = vec![];
                 for page in 1.. {
-                    let (rows, pages) = self.trakt_page(login, &format!("users/me/history/{key}"), page, &[]).await?;
+                    let (rows, pages) = self.trakt_page(login, &mut p.asked, &format!("users/me/history/{key}"), page, &[]).await?;
                     plays.extend(rows.iter().filter_map(trakt_play));
                     if page >= pages {
                         break;

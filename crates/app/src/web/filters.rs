@@ -17,21 +17,29 @@ use distrakkl_rules::filter::{Filter, Rule, UNKNOWN};
 use maud::{Html, html};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-type Words = Vec<(String, String)>;
+pub type Words = Vec<(String, String)>;
+
+/// Where the presses in a list go, and what changes on the page besides its main part.
+pub struct Sends<'a> {
+    pub to: &'a str,
+    pub live: &'a str,
+}
+
+const HERE: Sends = Sends { to: "/calendar/filter", live: LIVE };
 
 /// The parts of the panel that change with every press. The lists stay, with whatever was typed
 /// or scrolled in them.
 const LIVE: &str = "#top,#filters-on,#filters-now,#filters-end,#sum-genre,#sum-country,#sum-language,#sum-network,#sum-age,#sum-form,#sum-status,#sum-keyword,#sum-service,#sum-market,#sum-release,#sum-more";
 
 /// Everything, for what changes the lists themselves.
-const ALL: &str = "#top,#filters";
+const ALL: &str = "#top,#side";
 
 /// Lists that aren't complete, where something can be added by typing it.
 const OPEN: [&str; 7] = ["genre", "country", "language", "network", "age", "keyword", "market"];
 
 /// What a link needs to change the calendar and its panel without leaving the page.
 pub fn stay(to: &str, label: Html, class: &str) -> Html {
-    html! { a class=(class) href=(to) hx-get=(to) hx-target="main" hx-select="main" hx-select-oob="#top,#filters" hx-swap="outerHTML show:none" hx-replace-url="true" { (label) } }
+    html! { a class=(class) href=(to) hx-get=(to) hx-target="main" hx-select="main" hx-select-oob="#top,#side" hx-swap="outerHTML show:none" hx-replace-url="true" { (label) } }
 }
 
 /// What a form says a filter is. Its lists are called `of:genre` and so on, because a field called
@@ -86,7 +94,7 @@ fn few(list: &BTreeSet<String>, say: &impl Fn(&str) -> String) -> String {
 }
 
 /// One kind of fact: what is chosen, and every value with a plus and a minus.
-fn fact(title: &str, name: &str, r: &Rule, list: &Words, counts: Option<&HashMap<String, usize>>, cut: usize) -> Html {
+pub fn fact(s: &Sends, title: &str, name: &str, r: &Rule, list: &Words, counts: Option<&HashMap<String, usize>>, cut: usize) -> Html {
     let known: HashMap<&str, &str> = list.iter().map(|(v, l)| (v.as_str(), l.as_str())).collect();
     let say = |v: &str| known.get(v).map_or_else(|| names::fact(name, v), |l| l.to_string());
     let n = |v: &str| counts.and_then(|c| c.get(v)).copied().unwrap_or(0);
@@ -118,11 +126,11 @@ fn fact(title: &str, name: &str, r: &Rule, list: &Words, counts: Option<&HashMap
             div.values id={ "list-" (name) } {
                 @if open || rows.len() > 12 { input type="search" name={ "new:" (name) } data-narrow placeholder=(find) aria-label={ (find) ": " (title) } maxlength="500" autocomplete="off"; }
                 @if open {
-                    @let oob = format!("{LIVE},#list-{name}");
+                    @let oob = format!("{},#list-{name}", s.live);
                     div.new hidden {
                         span.grow { "Add " b data-said { "it" } }
-                        button.p type="submit" name="add" value={ (name) ":+" } hx-post="/calendar/filter" hx-select-oob=(oob) title="Show only this" { "+" }
-                        button.m type="submit" name="add" value={ (name) ":-" } hx-post="/calendar/filter" hx-select-oob=(oob) title="Leave this out" { "−" }
+                        button.p type="submit" name="add" value={ (name) ":+" } hx-post=(s.to) hx-select-oob=(oob) title="Show only this" { "+" }
+                        button.m type="submit" name="add" value={ (name) ":-" } hx-post=(s.to) hx-select-oob=(oob) title="Leave this out" { "−" }
                     }
                 }
                 ul {
@@ -136,7 +144,7 @@ fn fact(title: &str, name: &str, r: &Rule, list: &Words, counts: Option<&HashMap
                     }
                 }
                 @if rows.is_empty() { p.faint { "Type a word to add it." } }
-                @if !r.is_empty() { button.small.plain type="submit" name="drop" value=(name) hx-post="/calendar/filter" hx-select-oob={ (LIVE) ",#list-" (name) } { "Clear this list" } }
+                @if !r.is_empty() { button.small.plain type="submit" name="drop" value=(name) hx-post=(s.to) hx-select-oob={ (s.live) ",#list-" (name) } { "Clear this list" } }
             }
         }
     }
@@ -158,8 +166,8 @@ pub fn panel(u: &User, q: &Q, found: &Found, all: &Found, networks: &[String]) -
         all.cards.iter().map(|c| &c.network).filter(|n| !n.is_empty()).chain(networks).map(|n| (n.to_lowercase(), n.clone())).collect();
     let mut networks: Words = networks.into_iter().collect();
     networks.push((UNKNOWN.into(), "Not known".into()));
-    let one = |title: &str, name: &'static str, r: &Rule, list: Words| fact(title, name, r, &list, counts.get(name), cut(name));
-    let plain = |title: &str, name: &'static str, r: &Rule, list: Words| fact(title, name, r, &list, None, cut(name));
+    let one = |title: &str, name: &'static str, r: &Rule, list: Words| fact(&HERE, title, name, r, &list, counts.get(name), cut(name));
+    let plain = |title: &str, name: &'static str, r: &Rule, list: Words| fact(&HERE, title, name, r, &list, None, cut(name));
     let more: Vec<(&str, bool, &str, usize)> = [
         ("poster", f.poster, "Titles without a poster", cut("poster")),
         ("known", f.known, "Films hardly anyone has heard of", cut("popularity")),

@@ -20,7 +20,7 @@
   document.addEventListener('htmx:configRequest', e => {
     e.detail.headers['X-CSRF'] = csrf();
     // Parts that stay while the board around them is drawn again carry an older version.
-    if (version() && e.detail.verb === 'post' && 'version' in e.detail.parameters) e.detail.parameters.version = version();
+    if (version() && e.detail.verb === 'post' && e.detail.parameters.version !== undefined) e.detail.parameters.version = version();
   });
   document.addEventListener('version', e => {
     $('[data-version]').dataset.version = e.detail.value;
@@ -72,7 +72,7 @@
   // --- filters ---
   // A list that was open is still open after the panel is drawn again.
   let open = [];
-  document.addEventListener('htmx:beforeSwap', () => { open = all('#filters details[open]').map(d => $('[id]', d)?.id); });
+  document.addEventListener('htmx:beforeSwap', () => { open = all('#side details[open]').map(d => $('[id]', d)?.id); });
   document.addEventListener('htmx:afterSettle', () => { open.forEach(i => { const d = i && document.getElementById(i)?.closest('details'); if (d && !d.open) d.open = true; }); open = []; });
   // Something is either let in or kept out, and typing in a list isn't a change to the filter yet.
   document.addEventListener('change', e => {
@@ -84,11 +84,13 @@
     if (!e.target.matches('[data-narrow]')) return;
     const said = e.target.value.trim(), list = e.target.closest('.values'), add = $('.new', list);
     let same = false;
-    all('li', list).forEach(li => {
+    all('li:not(.batch)', list).forEach(li => {
       const name = $('.grow', li).textContent.toLowerCase();
       same ||= name === said.toLowerCase();
       li.hidden = !name.includes(said.toLowerCase());
     });
+    // What went together stands under one line, which opens when something in it was meant.
+    all('.batch', list).forEach(b => { const any = $('details li:not([hidden])', b); b.hidden = !any; $('details', b).open = !!said && !!any; });
     if (add) { add.hidden = !said || same; $('[data-said]', add).textContent = `“${said}”`; }
   });
   document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.matches?.('[data-narrow]')) e.preventDefault(); });

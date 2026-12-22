@@ -231,6 +231,7 @@ mod tests {
                 "get /titles/{id}/collection",
                 "delete /boards/{id}/titles/{title}/{season}",
                 "post /boards/{id}/titles/{title}/{season}/restore",
+                "post /boards/{id}/titles/restore",
                 "post /boards/{id}/lists/{list}/tiers",
                 "put /boards/{id}/tiers/{tier}",
                 "delete /boards/{id}/tiers/{tier}",
