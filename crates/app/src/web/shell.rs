@@ -75,10 +75,21 @@ pub fn page(app: &App, u: &User, title: &str, at: At, width: &str, body: Html) -
                 }
             }
             main class=(width) { (body) }
+            (credits())
             dialog id="panel" aria-label="Details" {}
             div id="notices" role="status" {}
         },
     )
+}
+
+/// Where the information comes from. TMDB's terms ask for its mark and this sentence.
+fn credits() -> Html {
+    html! {
+        footer.faint {
+            a href="https://www.themoviedb.org" rel="noopener" { img src=(assets::url("tmdb.svg")) alt="TMDB" height="14"; }
+            span { "This product uses the TMDB API but is not endorsed or certified by TMDB. Calendars also come from " a href="https://simkl.com" rel="noopener" { "Simkl" } " and " a href="https://trakt.tv" rel="noopener" { "Trakt" } "." }
+        }
+    }
 }
 
 /// A page for someone who isn't signed in.
@@ -112,6 +123,7 @@ pub fn public(title: &str, about: &str, picture: Option<&str>, address: &str, bo
             body {
                 header.top { a.brand href="/" { img src=(assets::url("wordmark.svg")) alt="Distrakkl" height="34"; } }
                 main { (body) }
+                (credits())
                 dialog id="panel" aria-label="Details" {}
                 div id="notices" role="status" {}
             }

@@ -242,14 +242,15 @@ impl App {
         if self.setting("tmdb_api_key").is_none() {
             return Ok("Nothing to do".into());
         }
-        let (d, week) = (today(), now() - 7 * 86_400);
+        let (d, started) = (today(), now());
+        // TMDB's terms allow keeping its information for six months, so everything is renewed before that.
         // First what has no name yet and what people follow, then what is on soon, then the rest that was never described.
         let sql = "SELECT t.id, t.movie, MIN(r.ref) FROM title t JOIN title_ref r ON r.title = t.id AND r.source = 'tmdb' AND r.movie = t.movie
-            WHERE t.described <= 1 OR (t.described < ? AND t.status <> 'ended' AND (t.id IN (SELECT title FROM tracked) OR t.id IN (SELECT title FROM airing WHERE day BETWEEN ? AND ?)))
+            WHERE t.described <= 1 OR t.described < ? OR (t.described < ? AND t.status <> 'ended' AND (t.id IN (SELECT title FROM tracked) OR t.id IN (SELECT title FROM airing WHERE day BETWEEN ? AND ?)))
             GROUP BY t.id, t.movie, t.name, t.described, t.popularity
             ORDER BY CASE WHEN t.name = '' OR t.id IN (SELECT title FROM tracked) THEN 0 WHEN t.id IN (SELECT title FROM airing WHERE number = 1 AND day BETWEEN ? AND ?) THEN 1 WHEN t.id IN (SELECT title FROM airing WHERE day BETWEEN ? AND ?) THEN 2 WHEN t.popularity IS NULL AND t.id IN (SELECT title FROM movie_release WHERE day BETWEEN ? AND ?) THEN 2 ELSE 3 END, t.described
             LIMIT ?";
-        let args = vals![week, d - 2, d + 30, d - 14, d + 45, d - 14, d + 45, d - 31, d + 45, most];
+        let args = vals![started - 150 * 86_400, started - 7 * 86_400, d - 2, d + 30, d - 14, d + 45, d - 14, d + 45, d - 31, d + 45, most];
         let due: Vec<(i64, bool, String)> =
             self.db.rows(sql, &args).await?.into_iter().map(|mut r| (r.int(0), r.flag(1), r.take(2))).collect();
         if due.is_empty() {
@@ -278,7 +279,7 @@ impl App {
             self.store(&found, true).await?;
             // Descriptions are looked up by any of a title's numbers, and could land on another copy of it.
             for (id, ..) in part {
-                self.db.run(Stmt::new("UPDATE title SET described = ? WHERE id = ? AND described <= 1", vals![now(), *id])).await?;
+                self.db.run(Stmt::new("UPDATE title SET described = ? WHERE id = ? AND described < ?", vals![now(), *id, started])).await?;
             }
         }
         if total as i64 == most {

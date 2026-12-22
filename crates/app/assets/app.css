@@ -41,6 +41,8 @@ main.narrow { max-width: 760px; } main.mid { max-width: 1080px; }
 .notice { background: var(--raised); border: 1px solid var(--line); border-left: 3px solid var(--green); border-radius: var(--r); padding: 10px 14px; color: var(--text); box-shadow: 0 6px 24px rgb(0 0 0 / .5); }
 .notice.bad { border-left-color: var(--red); }
 
+footer { display: flex; gap: 12px; align-items: center; justify-content: center; flex-wrap: wrap; padding: 0 3vw 24px; }
+
 /* --- layout --- */
 .row { display: flex; gap: var(--gap); align-items: center; flex-wrap: wrap; } .row.start { align-items: flex-start; }
 .between { justify-content: space-between; } .grow { flex: 1; min-width: 0; }
