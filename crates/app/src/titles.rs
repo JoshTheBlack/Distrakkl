@@ -12,7 +12,7 @@ use crate::{
 };
 use distrakkl_rules::{
     day,
-    filter::{Facts as Seen, Filter},
+    filter::{Facts as Seen, Filter, service_names},
     season::Shape,
     text,
 };
@@ -29,6 +29,8 @@ pub struct Found {
     /// What each service calls it, the surest first.
     pub refs: Vec<(&'static str, String)>,
     pub source: i64,
+    /// The bit of the service that lists it, when that isn't `source`.
+    pub lister: Option<i64>,
     pub facts: Option<Facts>,
     pub airings: Vec<Airing>,
     /// Seasons listed in full. Episodes of these that aren't in `airings` don't exist.
@@ -55,6 +57,16 @@ pub struct Facts {
     pub rating: Option<i64>,
     /// How much attention it gets at TMDB, times 100. Most titles stay under 100.
     pub popularity: Option<i64>,
+    /// The American age rating, in lower case.
+    pub age: String,
+    /// What kind of show it is.
+    pub form: String,
+    /// Written like genres.
+    pub keywords: String,
+    /// Its score at IMDb, out of 100.
+    pub imdb: Option<i64>,
+    /// The path of the network's logo at TMDB.
+    pub logo: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -68,6 +80,8 @@ pub struct Airing {
     pub finale: i64,
     pub name: String,
     pub runtime: Option<i64>,
+    /// Out of 100.
+    pub rating: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -75,6 +89,7 @@ pub struct Season {
     pub number: i64,
     pub name: String,
     pub poster: String,
+    pub overview: String,
     /// How many episodes it will have, when more are expected than are listed.
     pub episodes: i64,
 }
@@ -94,6 +109,7 @@ struct Kept {
     finale: i64,
     name: String,
     runtime: Option<i64>,
+    rating: Option<i64>,
     source: i64,
     listed: i64,
 }
@@ -109,7 +125,7 @@ fn settle(old: Option<&Kept>, new: &Airing, from: i64, zone: &TimeZone, listed: 
     }
     let mut k = match old {
         Some(k) => k.clone(),
-        None => Kept { day: 0, at: None, finale: 0, name: String::new(), runtime: None, source: from, listed },
+        None => Kept { day: 0, at: None, finale: 0, name: String::new(), runtime: None, rating: None, source: from, listed },
     };
     match (new.at, new.day) {
         // A time counts when its source knows at least as much about times as the one before it.
@@ -138,6 +154,7 @@ fn settle(old: Option<&Kept>, new: &Airing, from: i64, zone: &TimeZone, listed: 
         k.name = new.name.clone();
     }
     k.runtime = new.runtime.filter(|m| *m > 0).or(k.runtime);
+    k.rating = new.rating.filter(|m| *m > 0).or(k.rating);
     Some(k)
 }
 
@@ -151,7 +168,7 @@ fn describes(from: i64) -> i64 {
     }
 }
 
-#[derive(Clone, Debug, Serialize, ToSchema)]
+#[derive(Clone, Debug, Default, Serialize, ToSchema)]
 pub struct Title {
     pub id: i64,
     pub movie: bool,
@@ -170,11 +187,35 @@ pub struct Title {
     pub rating: Option<i64>,
     /// How much attention it gets at TMDB, times 100. Most titles stay under 100.
     pub popularity: Option<i64>,
+    /// The American age rating, such as tv-ma.
+    pub age: String,
+    /// What kind of show it is, such as scripted or miniseries.
+    pub form: String,
+    pub keywords: Vec<String>,
+    /// Its score at IMDb, out of 100.
+    pub imdb: Option<i64>,
+    /// Which services list it.
+    #[serde(serialize_with = "as_services")]
+    #[schema(value_type = Vec<String>)]
+    pub services: i64,
     #[serde(skip)]
     pub described: i64,
 }
 
-pub const TITLE: &str = "t.id, t.movie, t.name, t.year, t.language, t.country, t.network, t.status, t.genres, t.overview, t.poster, t.runtime, t.rating, t.described, t.popularity";
+fn as_services<S: serde::Serializer>(bits: &i64, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(service_names(*bits))
+}
+
+/// `|a|b|` as a list, and back.
+pub fn unbar(s: &str) -> Vec<String> {
+    s.split('|').filter(|g| !g.is_empty()).map(String::from).collect()
+}
+
+fn bar(all: &[String]) -> String {
+    if all.is_empty() { String::new() } else { format!("|{}|", all.join("|")) }
+}
+
+pub const TITLE: &str = "t.id, t.movie, t.name, t.year, t.language, t.country, t.network, t.status, t.genres, t.overview, t.poster, t.runtime, t.rating, t.described, t.popularity, t.age, t.form, t.keywords, t.imdb, t.services";
 
 pub fn title(r: &distrakkl_store::Row) -> Title {
     Title {
@@ -186,13 +227,18 @@ pub fn title(r: &distrakkl_store::Row) -> Title {
         country: r.text(5).into(),
         network: r.text(6).into(),
         status: r.text(7).into(),
-        genres: r.text(8).split('|').filter(|g| !g.is_empty()).map(String::from).collect(),
+        genres: unbar(r.text(8)),
         overview: r.text(9).into(),
         poster: r.text(10).into(),
         runtime: r.opt_int(11),
         rating: r.opt_int(12),
         described: r.int(13),
         popularity: r.opt_int(14),
+        age: r.text(15).into(),
+        form: r.text(16).into(),
+        keywords: unbar(r.text(17)),
+        imdb: r.opt_int(18),
+        services: r.int(19),
     }
 }
 
@@ -201,7 +247,8 @@ pub fn marks(n: usize) -> String {
     vec!["?"; n].join(", ")
 }
 
-const FACTS: usize = 17;
+/// How many of the columns above come from `TITLE`.
+const TITLES: usize = 20;
 
 impl App {
     /// What the administrator has switched off for everybody.
@@ -211,8 +258,20 @@ impl App {
         let no = |n: &str| get(n).iter().map(|w| format!("-{w}")).collect::<Vec<_>>().join(",");
         let (genres, countries) = (no("never_genres"), no("never_countries"));
         let languages = format!("{},{}", no("never_languages"), get("only_languages").join(","));
-        let poster = if s.contains_key("never_without_poster") { "yes" } else { "" };
-        Filter::parse([("genre", genres.as_str()), ("language", &languages), ("country", &countries), ("poster", poster)])
+        let (ages, forms, keywords) = (no("never_ages"), no("never_forms"), no("never_keywords"));
+        let yes = |n: &str| if s.contains_key(n) { "yes" } else { "" };
+        Filter::parse([
+            ("genre", genres.as_str()),
+            ("language", &languages),
+            ("country", &countries),
+            ("age", &ages),
+            ("form", &forms),
+            ("keyword", &keywords),
+            ("poster", yes("never_without_poster")),
+            ("whole", yes("never_incomplete")),
+            ("shared", yes("never_single")),
+            ("placed", yes("never_without_network")),
+        ])
     }
 
     /// Looks up the numbers other services use. Returns the title each one leads to.
@@ -261,7 +320,8 @@ impl App {
     async fn store_some(&self, all: &[Found], wanted: bool) -> Res<Vec<Option<i64>>> {
         let refs: HashSet<_> = all.iter().flat_map(|f| f.refs.iter().map(|(s, r)| (*s, f.movie, r.clone()))).collect();
         let mut known = self.known(&refs).await?;
-        let never = self.never();
+        // Every title is new to a second service at first, so how many list it can only be judged later.
+        let never = Filter { shared: false, placed: false, ..self.never() };
 
         // Which title each of them is.
         let mut which = vec![];
@@ -295,35 +355,19 @@ impl App {
         ids.dedup();
         let sql = format!("SELECT {TITLE}, t.source FROM title t WHERE t.id IN ({{}})");
         let mut now_known: HashMap<i64, (Title, i64)> =
-            self.about(&sql, &ids).await?.iter().map(|r| (r.int(0), (title(r), r.int(15)))).collect();
+            self.about(&sql, &ids).await?.iter().map(|r| (r.int(0), (title(r), r.int(TITLES)))).collect();
 
         // What is known about them.
         let mut rows: HashMap<i64, Vec<Val>> = HashMap::new();
+        let mut logos: HashMap<String, String> = HashMap::new();
         for (f, id) in all.iter().zip(&which) {
             let (Some(id), Some(x)) = (id, &f.facts) else { continue };
             let old = now_known.get(id);
             let better = old.is_none_or(|(_, by)| describes(f.source) >= describes(*by));
             let pick = |new: &str, old: &str| if (better && !new.is_empty()) || old.is_empty() { new.to_string() } else { old.to_string() };
             let pick_n = |new: Option<i64>, old: Option<i64>| if better { new.or(old) } else { old.or(new) };
-            let blank = Title {
-                id: *id,
-                movie: f.movie,
-                name: String::new(),
-                year: None,
-                language: String::new(),
-                country: String::new(),
-                network: String::new(),
-                status: String::new(),
-                genres: vec![],
-                overview: String::new(),
-                poster: String::new(),
-                runtime: None,
-                rating: None,
-                popularity: None,
-                described: 0,
-            };
-            let (o, by) = old.map_or((blank, 0), |(t, by)| (t.clone(), *by));
-            let genres = if o.genres.is_empty() { String::new() } else { format!("|{}|", o.genres.join("|")) };
+            let (o, by) = old.map_or((Title::default(), 0), |(t, by)| (t.clone(), *by));
+            let list = |new: &str, old: &[String]| unbar(&pick(new, &bar(old)));
             let t = Title {
                 id: *id,
                 movie: f.movie,
@@ -333,17 +377,24 @@ impl App {
                 country: pick(&x.country, &o.country),
                 network: pick(&x.network, &o.network),
                 status: pick(&x.status, &o.status),
-                genres: pick(&x.genres, &genres).split('|').filter(|g| !g.is_empty()).map(String::from).collect(),
+                genres: list(&x.genres, &o.genres),
                 overview: pick(&x.overview, &o.overview),
                 poster: pick(&x.poster, &o.poster),
                 runtime: pick_n(x.runtime.filter(|r| *r > 0), o.runtime),
                 rating: pick_n(x.rating.filter(|r| *r > 0), o.rating),
                 popularity: x.popularity.or(o.popularity),
+                age: pick(&x.age, &o.age),
+                form: pick(&x.form, &o.form),
+                keywords: list(&x.keywords, &o.keywords),
+                imdb: x.imdb.or(o.imdb),
+                services: o.services | f.lister.unwrap_or(f.source).checked_sub(1).map_or(0, |bit| 1 << bit),
                 // Only TMDB describes a title fully; the others leave it waiting for that.
                 described: if f.source == source::TMDB { now() } else { o.described },
             };
             let by = if better { f.source } else { by };
-            let genres = if t.genres.is_empty() { String::new() } else { format!("|{}|", t.genres.join("|")) };
+            if !x.logo.is_empty() && !x.network.is_empty() {
+                logos.insert(x.network.chars().take(191).collect::<String>(), x.logo.clone());
+            }
             let short = |s: &str, n: usize| s.chars().take(n).collect::<String>();
             let row = vals![
                 t.id,
@@ -355,12 +406,17 @@ impl App {
                 short(&t.country, 20),
                 &t.network,
                 short(&t.status, 20),
-                genres,
+                bar(&t.genres),
                 &t.overview,
                 &t.poster,
                 t.runtime,
                 t.rating,
                 t.popularity,
+                short(&t.age, 20),
+                short(&t.form, 20),
+                bar(&t.keywords),
+                t.imdb,
+                t.services,
                 by,
                 t.described
             ];
@@ -385,19 +441,28 @@ impl App {
             "runtime",
             "rating",
             "popularity",
+            "age",
+            "form",
+            "keywords",
+            "imdb",
+            "services",
             "source",
             "described",
         ];
-        debug_assert_eq!(columns.len(), FACTS);
         // Titles before what refers to them, so that stopping half-way never leaves anything loose.
         self.db.upsert_many("title", &["id"], &columns, rows.into_values().collect()).await?;
         self.db.upsert_many("title_ref", &["source", "movie", "ref"], &["source", "movie", "ref", "title"], new_refs).await?;
+        if which.iter().any(Option::is_some) {
+            self.written.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let logos = logos.into_iter().map(|(n, p)| vals![n, p].to_vec()).collect();
+        self.db.upsert_many("logo", &["network"], &["network", "path"], logos).await?;
         for part in steps.deletes.chunks(200) {
             self.db.batch(part).await?;
         }
-        let columns = ["title", "season", "number", "day", "at", "finale", "name", "runtime", "source", "listed"];
+        let columns = ["title", "season", "number", "day", "at", "finale", "name", "runtime", "rating", "source", "listed"];
         self.db.upsert_many("airing", &["title", "season", "number"], &columns, steps.airings).await?;
-        let columns = ["title", "number", "episodes", "first", "last", "weekday", "name", "poster", "checked"];
+        let columns = ["title", "number", "episodes", "first", "last", "weekday", "name", "poster", "overview", "checked"];
         self.db.upsert_many("season", &["title", "number"], &columns, steps.seasons).await?;
         let columns = ["title", "region", "kind", "day", "source", "listed"];
         self.db.upsert_many("movie_release", &["title", "region", "kind"], &columns, steps.releases).await?;
@@ -407,7 +472,8 @@ impl App {
     async fn plan_airings(&self, all: &[Found], which: &[Option<i64>], known: &HashMap<i64, (Title, i64)>, old_ids: &[i64]) -> Res<Steps> {
         let mut kept: HashMap<i64, HashMap<(i64, i64), Kept>> = HashMap::new();
         if all.iter().any(|f| !f.airings.is_empty() || !f.seasons.is_empty()) {
-            let sql = "SELECT title, season, number, day, at, finale, name, runtime, source, listed FROM airing WHERE title IN ({})";
+            let sql =
+                "SELECT title, season, number, day, at, finale, name, runtime, rating, source, listed FROM airing WHERE title IN ({})";
             for r in self.about(sql, old_ids).await? {
                 let k = Kept {
                     day: r.int(3),
@@ -415,10 +481,18 @@ impl App {
                     finale: r.int(5),
                     name: r.text(6).into(),
                     runtime: r.opt_int(7),
-                    source: r.int(8),
-                    listed: r.int(9),
+                    rating: r.opt_int(8),
+                    source: r.int(9),
+                    listed: r.int(10),
                 };
                 kept.entry(r.int(0)).or_default().insert((r.int(1), r.int(2)), k);
+            }
+        }
+        // When a release first turned up, which writing it again must not change.
+        let mut first: HashMap<(i64, String, i64), i64> = HashMap::new();
+        if all.iter().any(|f| !f.releases.is_empty()) {
+            for mut r in self.about("SELECT title, region, kind, listed FROM movie_release WHERE title IN ({})", old_ids).await? {
+                first.insert((r.int(0), r.take(1), r.int(2)), r.int(3));
             }
         }
         let mut s = Steps::default();
@@ -470,7 +544,8 @@ impl App {
             }
             for (season, number) in &changed {
                 let k = &here[&(*season, *number)];
-                s.airings.push(vals![id, *season, *number, k.day, k.at, k.finale, &k.name, k.runtime, k.source, k.listed].to_vec());
+                s.airings
+                    .push(vals![id, *season, *number, k.day, k.at, k.finale, &k.name, k.runtime, k.rating, k.source, k.listed].to_vec());
             }
             for x in &f.seasons {
                 let days: Vec<i64> = here.iter().filter(|(k, _)| k.0 == x.number).map(|(_, v)| v.day).collect();
@@ -484,6 +559,7 @@ impl App {
                     shape.weekday.map(|d| d as i64),
                     &x.name,
                     &x.poster,
+                    &x.overview,
                     now()
                 ];
                 s.seasons.push(row.to_vec());
@@ -495,7 +571,10 @@ impl App {
                         vals![id, source::TMDB],
                     ));
                 }
-                s.releases.extend(f.releases.iter().map(|r| vals![id, &r.region, r.kind, r.day, f.source, now()].to_vec()));
+                s.releases.extend(f.releases.iter().map(|r| {
+                    let listed = first.get(&(id, r.region.clone(), r.kind)).copied().unwrap_or_else(now);
+                    vals![id, &r.region, r.kind, r.day, f.source, listed].to_vec()
+                }));
             }
         }
         // The same title can be named twice in one go, and a row can only be written once.
@@ -524,8 +603,12 @@ fn seen(x: &Facts) -> Seen<'_> {
         language: &x.language,
         country: &x.country,
         network: &x.network,
+        status: &x.status,
+        age: &x.age,
+        form: &x.form,
+        keywords: &x.keywords,
         poster: !x.poster.is_empty(),
-        obscure: false,
+        ..Default::default()
     }
 }
 

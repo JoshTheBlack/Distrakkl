@@ -13,7 +13,10 @@ use crate::{
 use distrakkl_store::{Stmt, vals};
 use lettre::{
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
-    message::{Mailbox, header::ContentType},
+    message::{
+        Mailbox,
+        header::{ContentType, Header, HeaderName, HeaderValue},
+    },
     transport::smtp::{
         authentication::Credentials,
         client::{Tls, TlsParameters},
@@ -25,6 +28,8 @@ pub struct Mail {
     pub to: String,
     pub subject: String,
     pub body: String,
+    /// Where to stop getting ones like it, for those that aren't about the account itself.
+    pub stop: Option<String>,
 }
 
 pub trait Post: Send + Sync {
@@ -56,12 +61,47 @@ impl Smtp {
     }
 }
 
+/// Lets mail programs show a button of their own for it.
+#[derive(Clone)]
+struct Unsubscribe(String);
+
+impl Header for Unsubscribe {
+    fn name() -> HeaderName {
+        HeaderName::new_from_ascii_str("List-Unsubscribe")
+    }
+    fn parse(s: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Self(s.into()))
+    }
+    fn display(&self) -> HeaderValue {
+        HeaderValue::new(Self::name(), self.0.clone())
+    }
+}
+
+/// Says that button may work without opening a page.
+#[derive(Clone)]
+struct OneClick;
+
+impl Header for OneClick {
+    fn name() -> HeaderName {
+        HeaderName::new_from_ascii_str("List-Unsubscribe-Post")
+    }
+    fn parse(_: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Self)
+    }
+    fn display(&self) -> HeaderValue {
+        HeaderValue::new(Self::name(), "List-Unsubscribe=One-Click".into())
+    }
+}
+
 impl Post for Smtp {
     fn send<'a>(&'a self, m: &'a Mail) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             let to: Mailbox = m.to.parse().map_err(|_| "that isn't an email address")?;
-            let message =
-                Message::builder().from(self.from.clone()).to(to).subject(&m.subject).header(ContentType::TEXT_PLAIN).body(m.body.clone());
+            let mut b = Message::builder().from(self.from.clone()).to(to).subject(&m.subject).header(ContentType::TEXT_PLAIN);
+            if let Some(stop) = &m.stop {
+                b = b.header(Unsubscribe(format!("<{stop}>"))).header(OneClick);
+            }
+            let message = b.body(m.body.clone());
             self.server.send(message.map_err(|e| e.to_string())?).await.map(drop).map_err(|e| e.to_string())
         })
     }
@@ -95,7 +135,7 @@ impl App {
             .ok_or_else(|| Fail::bad("Your account has no email address to send a test to. Add one under People."))?;
         let post = self.post().ok_or_else(|| Fail::bad("Enter a mail server and a sender first."))?.map_err(Fail::bad)?;
         let body = "This is a test from Distrakkl. If you can read it, email works.\n".to_string();
-        post.send(&Mail { to: to.clone(), subject: "Distrakkl can send email".into(), body })
+        post.send(&Mail { to: to.clone(), subject: "Distrakkl can send email".into(), body, stop: None })
             .await
             .map_err(|e| Fail::new(502, format!("The mail server said: {e}")))?;
         Ok(format!("Sent a test to {to}."))
@@ -104,8 +144,8 @@ impl App {
     pub async fn queue_mail(&self, m: &Mail) -> Res<()> {
         // Messages can hold a link that signs someone in, so they're kept sealed.
         let body = self.vault.seal("mail", &m.body);
-        let sql = "INSERT INTO mail (id, recipient, subject, body, due, tries) VALUES (?, ?, ?, ?, ?, 0)";
-        self.db.run(Stmt::new(sql, vals![ids::next(), &m.to, &m.subject, body, now()])).await?;
+        let sql = "INSERT INTO mail (id, recipient, subject, body, stop, due, tries) VALUES (?, ?, ?, ?, ?, ?, 0)";
+        self.db.run(Stmt::new(sql, vals![ids::next(), &m.to, &m.subject, body, m.stop.as_deref().unwrap_or(""), now()])).await?;
         self.run_soon("Email").await
     }
 
@@ -114,7 +154,7 @@ impl App {
         let post = post.map_err(Fail::bad)?;
         let due = self
             .db
-            .rows("SELECT id, recipient, subject, body, tries FROM mail WHERE due <= ? ORDER BY due LIMIT 50", &vals![now()])
+            .rows("SELECT id, recipient, subject, body, tries, stop FROM mail WHERE due <= ? ORDER BY due LIMIT 50", &vals![now()])
             .await?;
         let (mut sent, mut failed) = (0, 0);
         for mut r in due {
@@ -123,7 +163,9 @@ impl App {
                 self.db.run(Stmt::new("DELETE FROM mail WHERE id = ?", vals![id])).await?;
                 continue;
             };
-            let done = post.send(&Mail { to: r.take(1), subject: r.take(2), body }).await;
+            let done = post
+                .send(&Mail { to: r.take(1), subject: r.take(2), body, stop: Some(r.take(5)).filter(|s: &String| !s.is_empty()) })
+                .await;
             let step = match (done, TRIES.get(tries as usize)) {
                 (Err(why), Some(wait)) => {
                     failed += 1;
@@ -161,7 +203,7 @@ impl App {
             "Hello {},\n\nThis link signs you in to Distrakkl and lets you set up how you'll sign in from now on. Everything of yours is still there.\n\n{link}\n\nIt works once, for a week. If you weren't expecting it, you can ignore it.\n",
             r.text(0)
         );
-        self.queue_mail(&Mail { to: to.clone(), subject: "Your sign-in link for Distrakkl".into(), body }).await?;
+        self.queue_mail(&Mail { to: to.clone(), subject: "Your sign-in link for Distrakkl".into(), body, stop: None }).await?;
         Ok(to)
     }
 
@@ -197,7 +239,7 @@ impl App {
                 r.text(1),
                 self.cfg.link("/login")
             );
-            self.queue_mail(&Mail { to: r.text(2).into(), subject: "Distrakkl: set up your new sign-in".into(), body }).await?;
+            self.queue_mail(&Mail { to: r.text(2).into(), subject: "Distrakkl: set up your new sign-in".into(), body, stop: None }).await?;
         }
         Ok(people.len())
     }

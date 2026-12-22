@@ -25,6 +25,7 @@ pub const JOBS: &[(&str, i64)] = &[
     ("TMDB changes", 12 * HOUR),
     ("TMDB calendar", 24 * HOUR),
     ("TMDB details", 10 * 60),
+    ("Emails people asked for", 15 * 60),
     ("Email", 60),
     ("Watchlists", 5 * 60),
     ("Tidying up", 24 * HOUR),
@@ -40,7 +41,7 @@ fn today() -> i64 {
 impl App {
     /// Fetching can take minutes, and what people are waiting for shouldn't have to, so the two go on side by side.
     pub async fn run_jobs(self: Arc<Self>) {
-        let (mail, rest): (Vec<_>, Vec<_>) = JOBS.iter().partition(|j| ["Email", "Watchlists"].contains(&j.0));
+        let (mail, rest): (Vec<_>, Vec<_>) = JOBS.iter().partition(|j| ["Email", "Emails people asked for", "Watchlists"].contains(&j.0));
         tokio::join!(self.clone().run_lane(mail), self.run_lane(rest));
     }
 
@@ -105,6 +106,7 @@ impl App {
             "TMDB changes" => self.tmdb_changed().await,
             "TMDB calendar" => self.tmdb_calendar().await,
             "TMDB details" => self.describe_some(600).await,
+            "Emails people asked for" => self.send_letters().await,
             "Email" => self.send_queued().await,
             "Watchlists" => self.send_watchlists().await,
             _ => self.tidy().await,
@@ -112,6 +114,9 @@ impl App {
     }
 
     async fn simkl_calendar(&self) -> Res<String> {
+        if self.setting("no_simkl_calendar").is_some() {
+            return Ok("Nothing to do".into());
+        }
         let this = day::month_of(today());
         let (mut titles, mut episodes, mut gone) = (0, 0, 0);
         // Last month too, because episodes are still corrected just after they air.
@@ -244,11 +249,11 @@ impl App {
         }
         let (d, started) = (today(), now());
         // TMDB's terms allow keeping its information for six months, so everything is renewed before that.
-        // First what has no name yet and what people follow, then what is on soon, then the rest that was never described.
+        // First what no service has described and what people follow, then what is on soon, then the rest that was never described.
         let sql = "SELECT t.id, t.movie, MIN(r.ref) FROM title t JOIN title_ref r ON r.title = t.id AND r.source = 'tmdb' AND r.movie = t.movie
             WHERE t.described <= 1 OR t.described < ? OR (t.described < ? AND t.status <> 'ended' AND (t.id IN (SELECT title FROM tracked) OR t.id IN (SELECT title FROM airing WHERE day BETWEEN ? AND ?)))
-            GROUP BY t.id, t.movie, t.name, t.described, t.popularity
-            ORDER BY CASE WHEN t.name = '' OR t.id IN (SELECT title FROM tracked) THEN 0 WHEN t.id IN (SELECT title FROM airing WHERE number = 1 AND day BETWEEN ? AND ?) THEN 1 WHEN t.id IN (SELECT title FROM airing WHERE day BETWEEN ? AND ?) THEN 2 WHEN t.popularity IS NULL AND t.id IN (SELECT title FROM movie_release WHERE day BETWEEN ? AND ?) THEN 2 ELSE 3 END, t.described
+            GROUP BY t.id, t.movie, t.services, t.described, t.popularity
+            ORDER BY CASE WHEN t.services = 0 OR t.id IN (SELECT title FROM tracked) THEN 0 WHEN t.id IN (SELECT title FROM airing WHERE number = 1 AND day BETWEEN ? AND ?) THEN 1 WHEN t.id IN (SELECT title FROM airing WHERE day BETWEEN ? AND ?) THEN 2 WHEN t.popularity IS NULL AND t.id IN (SELECT title FROM movie_release WHERE day BETWEEN ? AND ?) THEN 2 ELSE 3 END, t.described
             LIMIT ?";
         let args = vals![started - 150 * 86_400, started - 7 * 86_400, d - 2, d + 30, d - 14, d + 45, d - 14, d + 45, d - 31, d + 45, most];
         let due: Vec<(i64, bool, String)> =
@@ -294,6 +299,7 @@ impl App {
             Stmt::new("DELETE FROM ticket WHERE expires < ?", vals![now()]),
             // Titles taken off a ranking can be put back for 30 days.
             Stmt::new("DELETE FROM board_item WHERE removed < ?", vals![now() - 30 * 86_400]),
+            Stmt::new("DELETE FROM tier WHERE removed < ?", vals![now() - 30 * 86_400]),
         ];
         let moved: i64 = self.note("moved").await?.and_then(|v| v.parse().ok()).unwrap_or(i64::MAX);
         self.remind_if_due(moved.saturating_add(PASSWORD_LIFE)).await?;

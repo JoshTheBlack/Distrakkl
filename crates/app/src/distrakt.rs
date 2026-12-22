@@ -37,6 +37,8 @@ pub struct Line {
     pub year: Option<i64>,
     pub network: String,
     pub poster: Option<String>,
+    /// A picture of its network.
+    pub logo: Option<String>,
     pub watched: i64,
     pub total: i64,
     /// The days its first and last episodes air, such as 2026-10-05.
@@ -69,7 +71,7 @@ pub struct Next {
     pub day: i64,
 }
 
-fn maybe_date<S: serde::Serializer>(d: &Option<i64>, s: S) -> Result<S::Ok, S::Error> {
+pub fn maybe_date<S: serde::Serializer>(d: &Option<i64>, s: S) -> Result<S::Ok, S::Error> {
     match d {
         Some(d) => as_date(d, s),
         None => s.serialize_none(),
@@ -197,6 +199,7 @@ impl App {
             let poster = r.take(4);
             names.insert(r.int(0), (r.take(1), r.opt_int(2), r.take(3), self.poster(&poster, 60)));
         }
+        let logos = self.logos().await?;
         let mut shapes: HashMap<(i64, i64), Shape> = HashMap::new();
         for r in self.about("SELECT title, number, episodes, first, last, weekday FROM season WHERE title IN ({})", &ids).await? {
             let shape = Shape { episodes: r.int(2), first: r.opt_int(3), last: r.opt_int(4), weekday: r.opt_int(5).map(|d| d as usize) };
@@ -234,12 +237,17 @@ impl App {
                     seen.entry(number).and_modify(|t| *t = at.min(*t)).or_insert(at);
                 }
                 let watched = if season == 0 { seen.len() as i64 } else { seen.keys().filter(|n| **n > 0).count() as i64 };
+                // Someone may have seen more episodes than the service has listed so far.
+                if shape.episodes > 0 && season > 0 {
+                    shape.episodes = shape.episodes.max(seen.keys().last().copied().unwrap_or(0));
+                }
                 let whole = shape.episodes > 0 && watched >= shape.episodes;
                 let next =
                     on.into_iter().flatten().find(|d| *d.0 > 0 && !seen.contains_key(d.0)).map(|(n, d)| Next { number: *n, day: *d });
                 Some(Line {
                     title,
                     season,
+                    logo: logos.get(&network).and_then(|l| self.logo(l)),
                     name,
                     year,
                     network,
@@ -343,7 +351,11 @@ impl App {
     }
 
     async fn has_month(&self, person: i64, month: i64) -> Res<bool> {
-        Ok(self.db.count("SELECT COUNT(*) FROM month_line WHERE person = ? AND month = ?", &vals![person, month]).await? > 0)
+        Ok(self
+            .db
+            .count("SELECT COUNT(*) FROM month_line WHERE person = ? AND month = ? AND kind <> 'later'", &vals![person, month])
+            .await?
+            > 0)
     }
 
     async fn finish(&self, u: &User, l: &Line, month: i64) -> Res<()> {
@@ -480,8 +492,9 @@ impl App {
     async fn questions(&self, u: &User) -> Res<Vec<Question>> {
         let sql = "SELECT p.title, p.season, MAX(p.at), COUNT(DISTINCT p.number) FROM play p WHERE p.person = ? AND p.season > 0 AND p.number > 0 AND p.at > ?
             AND NOT EXISTS (SELECT 1 FROM tracked t WHERE t.person = p.person AND t.title = p.title AND t.season = p.season)
+            AND NOT EXISTS (SELECT 1 FROM month_line m WHERE m.person = p.person AND m.title = p.title AND m.season = p.season AND m.kind = 'later' AND m.month = ?)
             GROUP BY p.title, p.season";
-        let recent = self.db.rows(sql, &vals![u.id, now() - RECENT]).await?;
+        let recent = self.db.rows(sql, &vals![u.id, now() - RECENT, day::month_of(u.today())]).await?;
         let ids: Vec<i64> = recent.iter().map(|r| r.int(0)).collect();
         // The latest time each season was filed as finished or given up.
         let sql = format!(
@@ -519,8 +532,8 @@ impl App {
             AND EXISTS (SELECT 1 FROM play p WHERE p.person = ? AND p.title = s.title AND p.season = s.number - 1)
             AND NOT EXISTS (SELECT 1 FROM tracked t WHERE t.person = ? AND t.title = s.title AND t.season = s.number)
             AND NOT EXISTS (SELECT 1 FROM hidden h WHERE h.person = ? AND h.title = s.title)
-            AND NOT EXISTS (SELECT 1 FROM month_line m WHERE m.person = ? AND m.title = s.title AND m.season = s.number)";
-        let args = vals![day::month_start(this), day::month_start(this + 2) - 1, u.id, u.id, u.id, u.id];
+            AND NOT EXISTS (SELECT 1 FROM month_line m WHERE m.person = ? AND m.title = s.title AND m.season = s.number AND (m.kind <> 'later' OR m.month = ?))";
+        let args = vals![day::month_start(this), day::month_start(this + 2) - 1, u.id, u.id, u.id, u.id, this];
         let new: Vec<(i64, i64)> = self.db.rows(sql, &args).await?.iter().map(|r| (r.int(0), r.int(1))).collect();
         let before: Vec<_> = new.iter().map(|n| (n.0, n.1 - 1, 0)).collect();
         let liked: HashSet<i64> = self.describe(u, &before).await?.iter().filter(|l| l.watched * 2 > l.total).map(|l| l.title).collect();
@@ -626,6 +639,65 @@ impl App {
         Ok(())
     }
 
+    /// Leaves a question for next month.
+    pub async fn not_now(&self, u: &User, title: i64, season: i64) -> Res<()> {
+        self.title_name(title).await?;
+        self.db.run(self.line(u.id, day::month_of(u.today()), (title, season), "later", None, "")).await?;
+        Ok(())
+    }
+
+    /// Writes a season down as finished in a month that is over, whatever is known of its viewing.
+    pub async fn file_in(&self, u: &User, title: i64, season: i64, month: i64) -> Res<()> {
+        let this = day::month_of(u.today());
+        if month >= this || month < this - 1200 {
+            return Err(Fail::bad("Choose a month that is over. For this month, mark its episodes as seen."));
+        }
+        let l = self.describe(u, &[(title, season, 0)]).await?.pop().filter(|_| season > 0).ok_or_else(|| Fail::missing("season"))?;
+        let gone = Stmt::new(
+            "DELETE FROM tracked WHERE person = ? AND title = ? AND season = ? AND state <> 'dismissed'",
+            vals![u.id, title, season],
+        );
+        let line = self.line(u.id, month, (title, season), "completed", Some((l.total, l.total)), "");
+        self.db.batch(&[gone, line]).await?;
+        Ok(())
+    }
+
+    /// Fills the record of a month that is over from what was watched: seasons finished in it, and
+    /// premieres of shows that were watched. Adds what is missing and changes nothing else. Returns
+    /// how many lines that made.
+    pub async fn fill(&self, u: &User, month: i64) -> Res<usize> {
+        let this = day::month_of(u.today());
+        if month >= this || month < this - 1200 {
+            return Err(Fail::bad("Only a month that is over can be filled in. This one keeps itself up to date."));
+        }
+        let edge = |m: i64| day::begins(day::month_start(m), &u.zone);
+        let sql = "SELECT DISTINCT p.title, p.season FROM play p WHERE p.person = ? AND p.season > 0 AND p.number > 0 AND p.at >= ? AND p.at < ?
+            UNION SELECT s.title, s.number FROM season s WHERE s.number > 0 AND s.first BETWEEN ? AND ? AND EXISTS (SELECT 1 FROM play p WHERE p.person = ? AND p.title = s.title AND p.season = s.number)";
+        let args = vals![u.id, edge(month), edge(month + 1), day::month_start(month) - 1, day::month_start(month + 1), u.id];
+        let wanted: Vec<_> = self.db.rows(sql, &args).await?.iter().map(|r| (r.int(0), r.int(1), 0)).collect();
+        let sql = "SELECT title, season, kind FROM month_line WHERE person = ? AND kind IN ('new', 'returning', 'completed') UNION SELECT title, season, 'dismissed' FROM tracked WHERE person = ? AND state = 'dismissed'";
+        let there: HashSet<(i64, i64, String)> =
+            self.db.rows(sql, &vals![u.id, u.id]).await?.into_iter().map(|mut r| (r.int(0), r.int(1), r.take(2))).collect();
+        let mut steps = vec![];
+        for l in self.describe(u, &wanted).await? {
+            let has = |kind: &str| there.contains(&(l.title, l.season, kind.to_string()));
+            let premiere = season::premiere(l.season).name();
+            if has("dismissed") {
+                continue;
+            }
+            if l.first.is_some_and(|d| day::month_of(d) == month) && !has(premiere) {
+                steps.push(self.line(u.id, month, (l.title, l.season), premiere, None, ""));
+            }
+            if l.finished.is_some_and(|t| day::month_of(day::of_moment(t, &u.zone)) == month) && !has("completed") {
+                steps.push(self.line(u.id, month, (l.title, l.season), "completed", Some((l.watched, l.total)), ""));
+            }
+        }
+        self.db.batch(&steps).await?;
+        // Its premieres get the counts the month ended with.
+        self.freeze(u, this).await?;
+        Ok(steps.len())
+    }
+
     /// Removes one line from one month's record.
     pub async fn drop_line(&self, u: &User, month: i64, title: i64, season: i64, kind: &str) -> Res<()> {
         let step = if kind == Part::Movies.name() {
@@ -665,24 +737,23 @@ impl App {
         Ok(())
     }
 
-    // ---- Marking things as seen, for people who have linked no service that does it ----
+    // ---- Marking things as seen here, beside what linked services say ----
 
+    /// Whether nothing is linked that says what they watch.
     pub async fn keeps_own_history(&self, person: i64) -> Res<bool> {
         Ok(self.db.count("SELECT COUNT(*) FROM link WHERE person = ? AND service IN ('trakt', 'simkl')", &vals![person]).await? == 0)
     }
 
     /// Marks an episode as seen, or everything up to it. Season and episode are 0 for a film.
-    pub async fn saw(&self, u: &User, title: i64, season: i64, number: i64, up_to: bool, on: Option<i64>) -> Res<()> {
-        if !self.keeps_own_history(u.id).await? {
-            return Err(Fail::bad("Your viewing is read from the services you've linked. Mark it there, and it will show up here."));
-        }
+    /// Nothing is sent to a linked service. Returns the moment written down, which is what undoing
+    /// it goes by.
+    pub async fn saw(&self, u: &User, title: i64, season: i64, number: i64, up_to: bool, at: Option<i64>) -> Res<i64> {
         let movie =
             self.db.row("SELECT movie FROM title WHERE id = ?", &vals![title]).await?.ok_or_else(|| Fail::missing("title"))?.flag(0);
-        if movie != (season == 0 && number == 0) || on.is_some_and(|d| d > u.today() || d < -36_500) {
+        if movie != (season == 0 && number == 0) || at.is_some_and(|t| t > now() + 60 || t < 1) {
             return Err(Fail::bad("That can't be marked as seen."));
         }
-        // Noon, so that the day stays the same day wherever they are when they look at it.
-        let at = on.filter(|d| *d != u.today()).map_or(now(), |d| d * 86_400 + 43_200);
+        let at = at.unwrap_or(now());
         let numbers: Vec<i64> = if up_to {
             let sql = "SELECT a.number FROM airing a WHERE a.title = ? AND a.season = ? AND a.number BETWEEN 1 AND ? AND NOT EXISTS (SELECT 1 FROM play p WHERE p.person = ? AND p.title = a.title AND p.season = a.season AND p.number = a.number)";
             self.db.rows(sql, &vals![title, season, number, u.id]).await?.iter().map(|r| r.int(0)).collect()
@@ -692,26 +763,50 @@ impl App {
         let columns = ["person", "title", "season", "number", "at", "service", "ref"];
         let rows: Vec<Vec<Val>> = numbers.iter().map(|n| vals![u.id, title, season, *n, at, "here", ""].to_vec()).collect();
         self.db.upsert_many("play", &columns[..5], &columns, rows).await?;
-        Ok(())
+        Ok(at)
     }
 
     /// Marks the next episode that has aired as seen.
     pub async fn saw_next(&self, u: &User, title: i64, season: i64) -> Res<()> {
         let next = self.on_list(u, title, season).await?.next.filter(|n| n.day <= u.today());
         let next = next.ok_or_else(|| Fail::bad("There is no episode to mark yet."))?;
-        self.saw(u, title, season, next.number, false, None).await
+        self.saw(u, title, season, next.number, false, None).await?;
+        Ok(())
     }
 
-    /// Takes back every mark made here for an episode or film. What a service says stays.
-    pub async fn unsaw(&self, u: &User, title: i64, season: i64, number: i64) -> Res<()> {
-        let sql = "DELETE FROM play WHERE person = ? AND title = ? AND season = ? AND number = ? AND service = 'here'";
-        if self.db.run(Stmt::new(sql, vals![u.id, title, season, number])).await? == 0 {
+    /// Takes back marks made here: of one episode or a whole season, and from one moment or any.
+    /// What a service says stays.
+    pub async fn unsaw(&self, u: &User, title: i64, season: i64, number: Option<i64>, at: Option<i64>) -> Res<()> {
+        let mut sql = "DELETE FROM play WHERE person = ? AND title = ? AND season = ? AND service = 'here'".to_string();
+        let mut args = vals![u.id, title, season].to_vec();
+        for (column, value) in [("number", number), ("at", at)] {
+            if let Some(v) = value {
+                sql += &format!(" AND {column} = ?");
+                args.push(v.into());
+            }
+        }
+        if self.db.run(Stmt::new(sql, args)).await? == 0 {
             return Err(Fail::bad("That was marked at a service you've linked. Change it there, and it will follow here."));
         }
         Ok(())
     }
 
+    /// Every time someone saw an episode or film, latest first.
+    pub async fn viewings(&self, u: &User, title: i64, season: i64, number: i64) -> Res<Vec<Viewing>> {
+        let sql = "SELECT at, service FROM play WHERE person = ? AND title = ? AND season = ? AND number = ? ORDER BY at DESC";
+        let rows = self.db.rows(sql, &vals![u.id, title, season, number]).await?;
+        Ok(rows.into_iter().map(|mut r| Viewing { at: r.int(0), service: r.take(1) }).collect())
+    }
+
     // ---- Posts ----
+
+    pub async fn save_layout(&self, u: &User, l: Layout) -> Res<()> {
+        l.check().map_err(Fail::bad)?;
+        let mut p = u.prefs.clone();
+        // The usual look isn't kept, so that it can still improve.
+        p.layout = Some(l).filter(|l| *l != Layout::default());
+        self.save_prefs(u, &p).await
+    }
 
     pub fn posts(&self, u: &User, m: &Month, layout: &Layout, nitro: bool, link: Option<&str>) -> Res<Vec<Written>> {
         let items = |p: Part| m.lines(p).iter().map(Line::item).collect::<Vec<_>>();
@@ -730,7 +825,10 @@ impl App {
 
     /// The months someone has a record of, latest first.
     pub async fn months(&self, person: i64) -> Res<Vec<i64>> {
-        let rows = self.db.rows("SELECT DISTINCT month FROM month_line WHERE person = ? ORDER BY month DESC", &vals![person]).await?;
+        let rows = self
+            .db
+            .rows("SELECT DISTINCT month FROM month_line WHERE person = ? AND kind <> 'later' ORDER BY month DESC", &vals![person])
+            .await?;
         Ok(rows.iter().map(|r| r.int(0)).collect())
     }
 
@@ -747,15 +845,19 @@ impl App {
         let sql = format!("SELECT {} FROM title t WHERE t.id = ?", crate::titles::TITLE);
         let r = self.db.row(&sql, &vals![id]).await?.ok_or_else(|| Fail::missing("title"))?;
         let t = crate::titles::title(&r);
-        let seasons = self.db.rows("SELECT number, episodes FROM season WHERE title = ? ORDER BY number", &vals![id]).await?;
+        let seasons =
+            self.db.rows("SELECT number, episodes, name, overview FROM season WHERE title = ? ORDER BY number", &vals![id]).await?;
+        let about: HashMap<i64, (String, String)> = seasons.iter().map(|r| (r.int(0), (r.text(2).into(), r.text(3).into()))).collect();
         let mut counts: BTreeMap<i64, i64> = seasons.iter().map(|r| (r.int(0), r.int(1))).collect();
-        let sql = "SELECT season, number, day, at, name, finale, runtime FROM airing WHERE title = ? ORDER BY season, number";
+        let sql = "SELECT season, number, day, at, name, finale, runtime, rating FROM airing WHERE title = ? ORDER BY season, number";
         let airings = self.db.rows(sql, &vals![id]).await?;
         airings.iter().for_each(|r| *counts.entry(r.int(0)).or_default() += 0);
         let mut seen: Seen = HashMap::new();
         let mut plays = 0;
-        for r in self.db.rows("SELECT season, number, at FROM play WHERE person = ? AND title = ?", &vals![u.id, id]).await? {
+        let mut own: HashMap<i64, i64> = HashMap::new();
+        for r in self.db.rows("SELECT season, number, at, service FROM play WHERE person = ? AND title = ?", &vals![u.id, id]).await? {
             plays += 1;
+            *own.entry(r.int(0)).or_default() += i64::from(r.text(3) == "here");
             seen.entry((id, r.int(0))).or_default().entry(r.int(1)).and_modify(|t| *t = r.int(2).max(*t)).or_insert(r.int(2));
         }
         let list = self.db.rows("SELECT season, state FROM tracked WHERE person = ? AND title = ?", &vals![u.id, id]).await?;
@@ -774,6 +876,7 @@ impl App {
                             at: r.opt_int(3),
                             finale: r.int(5),
                             runtime: r.opt_int(6),
+                            rating: r.opt_int(7),
                             seen: None,
                         };
                         (r.int(1), e)
@@ -782,12 +885,25 @@ impl App {
                 for (n, at) in seen.get(&(id, number)).into_iter().flatten() {
                     episodes
                         .entry(*n)
-                        .or_insert(Episode { number: *n, name: String::new(), day: None, at: None, finale: 0, runtime: None, seen: None })
+                        .or_insert(Episode {
+                            number: *n,
+                            name: String::new(),
+                            day: None,
+                            at: None,
+                            finale: 0,
+                            runtime: None,
+                            rating: None,
+                            seen: None,
+                        })
                         .seen = Some(*at);
                 }
                 let episodes: Vec<Episode> = episodes.into_values().collect();
+                let (name, overview) = about.get(&number).cloned().unwrap_or_default();
                 SeasonDetails {
                     number,
+                    name,
+                    overview,
+                    own: own.get(&number).copied().unwrap_or(0),
                     total: total.max(episodes.iter().filter(|e| e.day.is_some()).count() as i64),
                     watched: episodes.iter().filter(|e| e.seen.is_some()).count() as i64,
                     tracked: list.iter().any(|r| r.int(0) == number && r.text(1) != "dismissed"),
@@ -837,6 +953,8 @@ pub struct Episode {
     pub at: Option<i64>,
     pub finale: i64,
     pub runtime: Option<i64>,
+    /// Out of 100.
+    pub rating: Option<i64>,
     /// When you last saw it.
     pub seen: Option<i64>,
 }
@@ -844,11 +962,24 @@ pub struct Episode {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SeasonDetails {
     pub number: i64,
+    pub name: String,
+    pub overview: String,
+    /// How many of its viewings were marked here rather than at a linked service.
+    pub own: i64,
     pub total: i64,
     pub watched: i64,
     /// Whether it's on your list.
     pub tracked: bool,
     pub episodes: Vec<Episode>,
+}
+
+/// One time someone saw something.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct Viewing {
+    /// In seconds since 1970. 0 when no service says when.
+    pub at: i64,
+    /// `here` when it was marked here, otherwise the service that says so.
+    pub service: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -870,7 +1001,7 @@ pub struct Details {
     pub picture: Option<String>,
     pub mark: crate::calendar::Mark,
     pub watching: bool,
-    /// Whether episodes and films are marked as seen here, rather than at a linked service.
+    /// Whether no service is linked that says what you watch.
     pub own_history: bool,
     /// For a film: when you last saw it, and how many times.
     pub last_seen: Option<i64>,

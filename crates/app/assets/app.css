@@ -33,6 +33,10 @@ code, pre, textarea.code { font-family: ui-monospace, Consolas, monospace; font-
 .top nav a:hover { color: var(--text); text-decoration: none; background: var(--raised); }
 .top nav a[aria-current] { color: var(--gold); background: rgb(232 181 69 / .12); }
 .top .end { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.unread { position: relative; }
+.unread::after { content: ""; position: absolute; top: 0; right: 0; width: 9px; height: 9px; border-radius: 50%; background: var(--gold); }
+.news ul { padding-left: 1.2em; list-style: disc; }
 .avatar { width: 30px; height: 30px; border-radius: 50%; object-fit: cover; background: var(--raised); display: grid; place-items: center; color: var(--gold); font-weight: 700; }
 main { padding: 20px 3vw 60px; max-width: 1700px; margin: auto; }
 main.narrow { max-width: 760px; } main.mid { max-width: 1080px; }
@@ -95,6 +99,17 @@ dialog::backdrop { background: rgb(4 5 8 / .75); }
 .card .in { padding: 9px 11px 38px; display: grid; gap: 2px; align-content: start; }
 .card .name { color: var(--text); font-weight: 700; line-height: 1.25; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .card .acts { position: absolute; right: 7px; bottom: 7px; display: flex; gap: 5px; }
+/* Posters alone: the facts lie over the picture until someone points at it or tabs to it. */
+.cards.posters { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
+.posters .card { display: block; aspect-ratio: 2 / 3; min-height: 0; } .posters .poster { width: 100%; height: 100%; }
+.posters .in, .posters .acts { opacity: 0; transition: opacity .15s; } .posters .card:is(:hover, :focus-within) :is(.in, .acts) { opacity: 1; }
+.posters .in { position: absolute; inset: 0; overflow: hidden; background: linear-gradient(rgb(10 12 16 / .93) 60%, rgb(10 12 16 / .75)); pointer-events: none; }
+.posters .card:is(:hover, :focus-within) .in { pointer-events: auto; } .posters .poster.none { font-size: .9rem; }
+.posters .acts { left: 7px; justify-content: center; }
+/* The dot before each fact sits in a margin that is cut off where a line starts. */
+.dots { display: flex; flex-wrap: wrap; align-items: center; overflow: hidden; } .dots > span::before { content: "·"; display: inline-block; width: 13px; text-align: center; } .dots > span { margin-left: -13px; margin-right: 13px; }
+.dots a { color: inherit; } .logo { display: inline-block; height: 16px; max-width: 64px; object-fit: contain; vertical-align: -3px; background: #8d96a8; border-radius: 3px; padding: 1px 4px; }
+.tally { margin-bottom: 8px; } .jump { flex-wrap: nowrap; gap: 6px; } .tally .menu > div { right: auto; left: 0; max-height: 300px; overflow: auto; } .tally .menu .row { padding: 4px 8px; }
 .month { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; }
 .month a, .month div { min-height: 84px; padding: 10px; border-radius: var(--r); background: var(--card); border: 1px solid var(--line); color: var(--text); display: grid; align-content: space-between; }
 .month a.today { border-color: var(--gold); } .month .off { opacity: .35; } .month h3 { color: var(--faint); font-size: .8rem; text-align: center; }
@@ -142,7 +157,7 @@ progress::-webkit-progress-bar { background: var(--raised); } progress::-webkit-
 @media (max-width: 620px) { .tier { grid-template-columns: 62px minmax(0, 1fr); } .duel { gap: 8px; } .duel button.small { white-space: normal; width: 74px; } }
 /* Choosing a title brings out what can be done with it, and a button on every tier. */
 .placing { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 25; display: none; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: center; width: max-content; max-width: 94vw; padding: 10px 14px; background: var(--raised); border: 1px solid var(--gold); border-radius: 14px; box-shadow: 0 10px 40px rgb(0 0 0 / .6); }
-#board:has(.tile :checked) .placing { display: flex; } button.colour { color: #101216; border-color: transparent; } button.colour.light { color: #fff; }
+#board:has(.tile :checked) .placing, #board.many .placing { display: flex; } button.colour { color: #101216; border-color: transparent; } button.colour.light { color: #fff; }
 .halves { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; } .centre { text-align: center; justify-content: center; } .duel.one { grid-template-columns: 1fr; } .duel h2 { color: var(--text); }
 .sortable-ghost { opacity: .35; }
 .duel { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 18px; align-items: center; text-align: center; } .duel .poster { width: min(220px, 34vw); height: min(330px, 51vw); margin: auto; border-radius: var(--r); }
@@ -156,3 +171,7 @@ progress::-webkit-progress-bar { background: var(--raised); } progress::-webkit-
 .api details { padding: .5rem 0; border-top: 1px solid var(--line); }
 .api details > div { margin: .8rem 0; }
 pre { overflow-x: auto; }
+.search { position: relative; } .search .lines { position: absolute; right: 0; top: calc(100% + 6px); z-index: 40; width: min(420px, 92vw); padding: 6px 10px; background: var(--raised); border: 1px solid var(--line); border-radius: var(--r); box-shadow: 0 10px 40px rgb(0 0 0 / .6); }
+.search .lines:empty, .search:not(:focus-within) .lines { display: none; }
+.eps .views:not(:empty) { grid-column: 1 / -1; } .eps .views:empty { display: none; }
+img.shown { max-width: 100%; border-radius: var(--r); border: 1px solid var(--line); }

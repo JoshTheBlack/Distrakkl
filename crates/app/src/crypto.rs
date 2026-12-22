@@ -10,31 +10,60 @@ use aws_lc_rs::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 
-pub struct Vault(LessSafeKey);
+pub struct Vault {
+    key: LessSafeKey,
+    /// Keys used before this one. They still open what they sealed.
+    previous: Vec<LessSafeKey>,
+}
 
 impl Vault {
     pub fn new(secret: &str) -> Self {
+        Self { key: Self::key(secret), previous: vec![] }
+    }
+
+    pub fn with_previous(mut self, secrets: &[String]) -> Self {
+        self.previous = secrets.iter().map(|s| Self::key(s)).collect();
+        self
+    }
+
+    pub fn has_previous(&self) -> bool {
+        !self.previous.is_empty()
+    }
+
+    fn key(secret: &str) -> LessSafeKey {
         // The secret is already high-entropy, so it only needs shaping to 32 bytes, not stretching.
         let key = digest::digest(&digest::SHA256, format!("distrakkl/vault/v1\0{secret}").as_bytes());
-        Self(LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key.as_ref()).expect("SHA-256 output is 32 bytes")))
+        LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key.as_ref()).expect("SHA-256 output is 32 bytes"))
     }
 
     /// `purpose` is authenticated, so a value sealed for one use cannot be moved to another.
     pub fn seal(&self, purpose: &str, plain: &str) -> String {
         let nonce: [u8; 12] = random();
         let mut data = plain.as_bytes().to_vec();
-        self.0
+        self.key
             .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(purpose), &mut data)
             .expect("values are far below the AES-GCM size limit");
         B64.encode([&nonce[..], &data].concat())
     }
 
     pub fn open(&self, purpose: &str, sealed: &str) -> Option<String> {
+        std::iter::once(&self.key).chain(&self.previous).find_map(|k| Self::open_with(k, purpose, sealed))
+    }
+
+    /// The same value under the current key, if it was sealed with an earlier one.
+    pub fn renew(&self, purpose: &str, sealed: &str) -> Option<String> {
+        if Self::open_with(&self.key, purpose, sealed).is_some() {
+            return None;
+        }
+        self.open(purpose, sealed).map(|v| self.seal(purpose, &v))
+    }
+
+    fn open_with(key: &LessSafeKey, purpose: &str, sealed: &str) -> Option<String> {
         let raw = B64.decode(sealed).ok()?;
         let (nonce, data) = raw.split_at_checked(12)?;
         let mut data = data.to_vec();
         let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
-        let plain = self.0.open_in_place(nonce, Aad::from(purpose), &mut data).ok()?;
+        let plain = key.open_in_place(nonce, Aad::from(purpose), &mut data).ok()?;
         String::from_utf8(plain.to_vec()).ok()
     }
 }
@@ -112,5 +141,16 @@ mod tests {
         assert_eq!(v.open("a", &B64.encode(raw)), None);
         assert_eq!(v.open("a", ""), None);
         assert_ne!(s, v.seal("a", "secret"), "nonces must differ");
+    }
+
+    #[test]
+    fn a_new_key_takes_over_from_the_old_one() {
+        let (old, new) = ("0123456789abcdef0123456789abcdef", "another-key-another-key-another-");
+        let s = Vault::new(old).seal("a", "secret");
+        let v = Vault::new(new).with_previous(&[old.into()]);
+        assert_eq!(v.open("a", &s).as_deref(), Some("secret"));
+        let renewed = v.renew("a", &s).unwrap();
+        assert_eq!(Vault::new(new).open("a", &renewed).as_deref(), Some("secret"), "the old key is no longer needed");
+        assert_eq!((v.renew("a", &renewed), v.renew("b", &s)), (None, None));
     }
 }

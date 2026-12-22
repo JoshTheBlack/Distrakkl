@@ -1,7 +1,7 @@
 //! One title's details, in a panel over any page or on a page of its own, and searching.
 
 use super::{
-    calendar::{back_link, buttons, number, poster},
+    calendar::{back_link, buttons, number, poster, score},
     names,
     shell::{At, csrf, page},
 };
@@ -29,8 +29,10 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/title/{id}", get(show))
         .route("/title/{id}/more", get(more))
         .route("/title/{id}/servers", get(servers).post(send_to))
-        .route("/title/{id}/season/{number}", get(one_season))
+        .route("/title/{id}/season/{number}", get(one_season).post(change_season))
+        .route("/title/{id}/viewings/{season}/{number}", get(viewings))
         .route("/search", get(search))
+        .route("/search/quick", get(quick))
         .route("/seen", post(seen))
 }
 
@@ -39,9 +41,9 @@ async fn show(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, headers
     app.freshen(id).await;
     let d = app.details(&u, id).await?;
     if headers.contains_key("hx-request") {
-        return Ok(panel(&u, &d, true, true));
+        return Ok(panel(&u, &d, true, true, None));
     }
-    let body = html! { p { a href=(back_link(&headers, &app)) { "‹ Back" } } div.panel { (panel(&u, &d, false, true)) } };
+    let body = html! { p { a href=(back_link(&headers, &app)) { "‹ Back" } } div.panel { (panel(&u, &d, false, true, None)) } };
     Ok(page(&app, &u, &d.title.name, At::Elsewhere, "mid stack", body))
 }
 
@@ -68,8 +70,9 @@ pub fn elsewhere(service: &str, movie: bool, id: &str) -> Option<(&'static str, 
 const KINDS: [&str; 7] = ["Release", "Premiere", "Limited release", "In cinemas", "Digital", "On disc", "On TV"];
 
 /// Everything about a title. `over` is set when it opens over another page. A visitor to a shared
-/// page isn't a `member`, and gets no buttons and nothing that asks a service.
-pub fn panel(u: &User, d: &Details, over: bool, member: bool) -> Html {
+/// page isn't a `member`, and gets no buttons and nothing that asks a service. `focus` is a season
+/// to show open.
+pub fn panel(u: &User, d: &Details, over: bool, member: bool, focus: Option<i64>) -> Html {
     let t = &d.title;
     let today = u.today();
     let next = d
@@ -83,11 +86,15 @@ pub fn panel(u: &User, d: &Details, over: bool, member: bool) -> Html {
     let open = d
         .seasons
         .iter()
-        .rev()
-        .find(|s| s.tracked)
+        .find(|s| Some(s.number) == focus)
+        .or_else(|| d.seasons.iter().rev().find(|s| s.tracked))
         .or_else(|| d.seasons.iter().rev().find(|s| s.number > 0 && s.episodes.first().is_some_and(|e| e.day.is_some_and(|x| x <= today))))
         .or(d.seasons.last())
         .map(|s| s.number);
+    // Some titles have two numbers at one service. One link to it is enough.
+    let mut links: Vec<_> = d.elsewhere.iter().filter_map(|(s, r)| elsewhere(s, t.movie, r)).collect();
+    links.dedup_by_key(|l| l.0);
+    let real: Vec<_> = d.seasons.iter().filter(|s| s.number > 0).collect();
     let on = if d.mark == crate::calendar::Mark::Hidden || !d.watching { d.mark } else { crate::calendar::Mark::Watching };
     html! {
         div.stack {
@@ -102,18 +109,24 @@ pub fn panel(u: &User, d: &Details, over: bool, member: bool) -> Html {
                     div.row.tags {
                         @if !t.network.is_empty() { span.tag.blue { (t.network) } }
                         @if !t.status.is_empty() { span.tag { (names::genre(&t.status)) } }
+                        @if !t.age.is_empty() { span.tag { (names::of(names::AGES, &t.age)) } }
                         @if let Some(r) = t.runtime { span.tag { (r) " min" } }
-                        @if let Some(r) = t.rating { span.tag { "★ " (r / 10) "." (r % 10) } }
+                        @if let Some(r) = t.rating { span.tag { "★ " (score(r)) } }
+                        @if let Some(r) = t.imdb { span.tag { "IMDb " (score(r)) } }
+                        @if !t.form.is_empty() { span.tag { (names::of(names::FORMS, &t.form)) } }
                         @if !t.language.is_empty() { span.tag { (names::of(names::LANGUAGES, &t.language)) } }
                         @if !t.country.is_empty() { span.tag { (names::of(names::COUNTRIES, &t.country)) } }
                         @for g in &t.genres { span.tag { (names::genre(g)) } }
                     }
                     @if t.overview.is_empty() { p.faint { "No service has a description yet." } } @else { p { (t.overview) } }
+                    @if !real.is_empty() {
+                        p.dim { (real.len()) (if real.len() == 1 { " season" } else { " seasons" }) ", " (number(real.iter().map(|s| s.total as usize).sum())) " episodes" }
+                    }
                     @if let Some((s, e)) = next { p { b { "Next: " } "S" (format!("{s:02}")) "E" (format!("{:02}", e.number)) @if !e.name.is_empty() { " · " (e.name) } " · " (date(e.day.unwrap_or(today))) } }
                     @if member { div.marks { (buttons(u, t.id, 0, on)) } }
-                    @if t.movie { (film_seen(u, d)) }
+                    @if t.movie && member { (film_seen(u, d)) }
                     div.row {
-                        @for (service, link) in d.elsewhere.iter().filter_map(|(s, r)| elsewhere(s, t.movie, r)) { a.tag href=(link) rel="noreferrer" target="_blank" { (service) } }
+                        @for (service, link) in &links { a.tag href=(link) rel="noreferrer" target="_blank" { (service) } }
                     }
                 }
             }
@@ -130,7 +143,11 @@ pub fn panel(u: &User, d: &Details, over: bool, member: bool) -> Html {
 fn film_seen(u: &User, d: &Details) -> Html {
     html! {
         @if let Some(at) = d.last_seen { p.good { "Seen " @if at > 0 { (super::account::when(u, at)) } @if d.times > 1 { ", " (d.times) " times" } } }
-        @if d.own_history { (seen_form(u, d.title.id, 0, 0, d.last_seen.is_some(), "I've seen it")) }
+        div.row {
+            @if d.last_seen.is_none() { (seen_form(u, d.title.id, 0, 0, false, "I've seen it")) }
+            (more_views(d.title.id, 0, 0, if d.last_seen.is_some() { "Viewings" } else { "Seen it earlier" }))
+        }
+        div.views {}
     }
 }
 
@@ -149,16 +166,25 @@ fn seen_form(u: &User, title: i64, season: i64, number: i64, seen: bool, label: 
     }
 }
 
+/// Opens every time something was seen, right below it.
+fn more_views(title: i64, season: i64, number: i64, label: &str) -> Html {
+    let to = format!("/title/{title}/viewings/{season}/{number}");
+    html! { a.btn.small.plain href=(to) hx-get=(to) hx-target="next .views" hx-swap="innerHTML" aria-label={ (label) @if number > 0 { " of episode " (number) } } { @if number > 0 { "⋯" } @else { (label) } } }
+}
+
 fn season(u: &User, d: &Details, s: &SeasonDetails, open: bool, member: bool) -> Html {
     let today = u.today();
-    let name = if s.number == 0 { "Specials".to_string() } else { format!("Season {}", s.number) };
+    let usual = if s.number == 0 { "Specials".to_string() } else { format!("Season {}", s.number) };
     html! {
         details.panel open[open] {
             summary {
-                b { (name) } " "
+                b { (usual) } " "
+                @if !s.name.is_empty() && s.name != usual { span { (s.name) " " } }
                 span.dim { @if s.watched > 0 { (s.watched) " of " } (s.total) " episodes" }
                 @if s.tracked { " " span.tag.gold { "on your list" } }
             }
+            @if !s.overview.is_empty() { p.dim { (s.overview) } }
+            @if member && s.number > 0 { (season_acts(u, d, s)) }
             ul.eps {
                 @for e in &s.episodes {
                     li {
@@ -166,10 +192,22 @@ fn season(u: &User, d: &Details, s: &SeasonDetails, open: bool, member: bool) ->
                         span {
                             (e.name)
                             @match e.finale { 1 => { " " span.tag.red { "Mid-season finale" } }, 2 => { " " span.tag.red { "Season finale" } }, 3 => { " " span.tag.red { "Series finale" } }, _ => {} }
-                            @if let Some(day) = e.day { br; span.faint { (date(day)) } }
+                            br;
+                            span.faint {
+                                @if let Some(day) = e.day { (date(day)) }
+                                @if let Some(m) = e.runtime.filter(|m| *m > 0) { " · " (m) " min" }
+                                @if let Some(r) = e.rating.filter(|r| *r > 0) { " · ★ " (score(r)) }
+                            }
                         }
-                        @if d.own_history && e.day.is_none_or(|x| x <= today) { (seen_form(u, d.title.id, s.number, e.number, e.seen.is_some(), "Seen")) }
-                        @else if let Some(at) = e.seen { span.good title=(super::account::when(u, at)) { "✓" } }
+                        @if member && e.day.is_none_or(|x| x <= today) {
+                            div.row {
+                                @if d.own_history || e.seen.is_none() { (seen_form(u, d.title.id, s.number, e.number, e.seen.is_some(), "Seen")) }
+                                @else if let Some(at) = e.seen { span.good title=(super::account::when(u, at)) { "✓" } }
+                                (more_views(d.title.id, s.number, e.number, "Viewings"))
+                            }
+                            div.views {}
+                        }
+                        @else if e.seen.is_some() { span.good { "✓" } }
                         @else { span {} }
                     }
                 }
@@ -179,6 +217,101 @@ fn season(u: &User, d: &Details, s: &SeasonDetails, open: bool, member: bool) ->
             }
         }
     }
+}
+
+/// What can be done with a whole season.
+fn season_acts(u: &User, d: &Details, s: &SeasonDetails) -> Html {
+    let to = format!("/title/{}/season/{}", d.title.id, s.number);
+    let form = |inner: Html| html! { form.row method="post" action=(to) hx-post=(to) hx-target="#panel" hx-swap="innerHTML" { (csrf(u)) (inner) } };
+    let this = day::month_of(u.today());
+    html! {
+        div.row {
+            @if s.tracked { (form(html! { button.small name="do" value="drop" { "Take it off my list" } })) }
+            @else { (form(html! { button.small name="do" value="track" { "Put this season on my list" } })) }
+            details.menu {
+                summary.btn.small.plain { "More" }
+                div.stack {
+                    (form(html! { label { "I'm watching it again since" input type="date" name="from" value=(day::date(u.today())) max=(day::date(u.today())) required; } button.small name="do" value="again" { "Start again" } }))
+                    (form(html! { label { "I finished it in" input type="month" name="month" value=(day::month_name(this - 1)) max=(day::month_name(this - 1)) required; } button.small name="do" value="finished" { "Write it down" } }))
+                    @if s.own > 0 { (form(html! { button.small.risky name="do" value="unsee" { "Remove the " (s.own) " marks I made here" } })) }
+                }
+            }
+        }
+    }
+}
+
+async fn change_season(State(app): State<Arc<App>>, Path((id, number)): Path<(i64, i64)>, p: Posted) -> Res<Response> {
+    let (u, f) = (&p.user, &p.form);
+    match f.get("do") {
+        "track" => app.watch(u, id, Some(number), true).await?,
+        "drop" => app.drop_season(u, id, number).await?,
+        "again" => {
+            let from = day::parse(f.get("from")).filter(|d| *d <= u.today()).ok_or_else(|| Fail::bad("Choose the day you started."))?;
+            app.watch_again(u, id, number, Some(day::begins(from, &u.zone))).await?
+        }
+        "finished" => {
+            let month = day::parse_month(f.get("month")).ok_or_else(|| Fail::bad("Choose a month."))?;
+            app.file_in(u, id, number, month).await?
+        }
+        "unsee" => app.unsaw(u, id, number, None, None).await?,
+        _ => return Err(Fail::bad("Say what to do with it.")),
+    }
+    if !p.part {
+        return Ok(p.done());
+    }
+    Ok(panel(u, &app.details(u, id).await?, true, true, Some(number)).into_response())
+}
+
+/// What a field for a day and a time says, where the person is.
+fn moment(u: &User, s: &str) -> Res<Option<i64>> {
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let at = s
+        .parse::<jiff::civil::DateTime>()
+        .ok()
+        .and_then(|d| u.zone.to_ambiguous_zoned_datetime(d).compatible().ok())
+        .map(|z| z.timestamp().as_second());
+    at.map(Some).ok_or_else(|| Fail::bad("Choose a day and a time."))
+}
+
+async fn viewings(
+    State(app): State<Arc<App>>,
+    u: User,
+    Path((id, season, number)): Path<(i64, i64, i64)>,
+    headers: HeaderMap,
+) -> Res<Html> {
+    let all = app.viewings(&u, id, season, number).await?;
+    let said = |s: &str| crate::links::Service::parse(s).map_or("here", |s| s.label());
+    let at = |t: i64| u.zone.to_datetime(jiff::Timestamp::from_second(t).unwrap_or_default());
+    let field = |name: &str, value: &str| html! { input type="hidden" name=(name) value=(value); };
+    let which = html! { (csrf(&u)) (field("title", &id.to_string())) (field("season", &season.to_string())) (field("number", &number.to_string())) };
+    let body = html! {
+        div.stack.tight {
+            @if !all.is_empty() {
+                ul.lines { @for v in &all {
+                    li {
+                        span.grow { @if v.at > 0 { (at(v.at).strftime("%-d %b %Y, %-I:%M %p").to_string()) } @else { "Nobody says when" } " " span.faint { "(" (said(&v.service)) ")" } }
+                        @if v.service == "here" {
+                            form method="post" action="/seen" hx-post="/seen" hx-target="#panel" hx-swap="innerHTML" { (which) (field("at", &v.at.to_string())) button.small.risky name="do" value="unsee" { "Remove" } }
+                        }
+                    }
+                } }
+            }
+            form.row method="post" action="/seen" hx-post="/seen" hx-target="#panel" hx-swap="innerHTML" {
+                (which)
+                input type="datetime-local" name="on" value=(at(crate::ids::now()).strftime("%Y-%m-%dT%H:%M").to_string()) aria-label="When you saw it" required;
+                button.small name="do" value="see" { "I saw it then" }
+                @if number > 1 { button.small.plain name="do" value="upto" { "And all before it" } }
+            }
+        }
+    };
+    if headers.contains_key("hx-request") {
+        return Ok(body);
+    }
+    let name = app.title_name(id).await?;
+    let body = html! { p { a href={ "/title/" (id) } { "‹ " (name) } } h1 { @if season > 0 { "Season " (season) ", episode " (number) } @else { (name) } } div.panel { (body) } };
+    Ok(page(&app, &u, &name, At::Elsewhere, "narrow stack", body))
 }
 
 async fn one_season(State(app): State<Arc<App>>, u: User, Path((id, number)): Path<(i64, i64)>) -> Res<Html> {
@@ -236,16 +369,56 @@ async fn more(State(app): State<Arc<App>>, _: User, Path(id): Path<i64>) -> Res<
 }
 
 async fn seen(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
-    let f = &p.form;
-    let (title, season, number) = (f.number("title")?, f.number("season")?, f.number("number")?);
+    let (u, f) = (&p.user, &p.form);
+    let (title, season, number) = (f.number("title")?, f.number("season")?, f.get("number").parse::<i64>().ok());
+    let mut undo = None;
     match f.get("do") {
-        "unsee" => app.unsaw(&p.user, title, season, number).await?,
-        what => app.saw(&p.user, title, season, number, what == "upto", day::parse(f.get("on"))).await?,
+        "unsee" => app.unsaw(u, title, season, number, f.get("at").parse().ok()).await?,
+        what @ ("see" | "upto") => {
+            let number = number.ok_or_else(|| Fail::missing("episode"))?;
+            let at = app.saw(u, title, season, number, what == "upto", moment(u, f.get("on"))?).await?;
+            // Many at once, or at another time, is where a slip costs the most to put right by hand.
+            undo = (what == "upto").then_some(at);
+        }
+        _ => return Err(Fail::bad("Say what to do with it.")),
     }
     if !p.part {
         return Ok(p.done());
     }
-    Ok(panel(&p.user, &app.details(&p.user, title).await?, true, true).into_response())
+    let d = app.details(u, title).await?;
+    let body = html! {
+        @if let Some(at) = undo {
+            form.row method="post" action="/seen" hx-post="/seen" hx-target="#panel" hx-swap="innerHTML" {
+                (csrf(u))
+                input type="hidden" name="title" value=(title);
+                input type="hidden" name="season" value=(season);
+                input type="hidden" name="at" value=(at);
+                span.good.grow { "Marked as seen, with everything before it." }
+                button.small name="do" value="unsee" { "Undo" }
+            }
+        }
+        (panel(u, &d, true, true, Some(season)))
+    };
+    Ok(body.into_response())
+}
+
+/// Suggestions while someone types in the search field, from what is already here.
+async fn quick(State(app): State<Arc<App>>, u: User, Query(w): Query<Words>) -> Res<Html> {
+    let found = app.quick(&u, &w.q).await?;
+    Ok(html! {
+        @for x in &found {
+            @let t = &x.title;
+            @let to = format!("/title/{}", t.id);
+            li {
+                (poster(app.poster(&t.poster, 60).as_deref(), &t.name))
+                a.grow href=(to) hx-get=(to) hx-target="#panel" hx-swap="innerHTML" { (t.name) @if let Some(y) = t.year { " " span.dim { "(" (y) ")" } } @if !t.network.is_empty() { br; span.faint { (t.network) } } }
+                @if let Some(d) = x.day {
+                    a.btn.small.plain title="See it in the calendar" href={ "/calendar?own=yes&view=day&kind=" (if t.movie { "movies" } else { "all" }) "&day=" (day::date(d)) } { (date(d)) }
+                }
+            }
+        }
+        @if !w.q.trim().is_empty() { li { a href={ "/search?q=" (encode(w.q.trim())) } { "Search everywhere for “" (w.q.trim()) "”" } } }
+    })
 }
 
 #[derive(Deserialize)]

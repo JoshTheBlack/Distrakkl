@@ -22,9 +22,13 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# Nearly as fast as a release, in a fraction of the build time: for trying things out.
+# Built in a fraction of the time, with everything we didn't write as fast as in a release.
 [profile.quick]
 inherits = "release"
-lto = false
+lto = "off"
 codegen-units = 16
 incremental = true
+
+[profile.quick.package.distrakkl]
+opt-level = 1
+codegen-units = 256

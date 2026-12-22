@@ -7,6 +7,7 @@ pub mod calendar;
 pub mod distrakt;
 mod docs;
 pub mod names;
+pub mod news;
 pub mod ranker;
 pub mod share;
 pub mod shell;
@@ -33,6 +34,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(distrakt::routes())
         .merge(ranker::routes())
         .merge(share::routes())
+        .merge(news::routes())
         .route("/login", get(auth::login_page))
         .route("/logout", post(auth::logout))
         .route("/welcome", get(auth::welcome).post(auth::welcome_done))
@@ -49,7 +51,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(docs::routes())
         .merge(api::router())
         .fallback(|| async { Fail::new(404, "There's nothing at this address.") })
-        .layer(DefaultBodyLimit::max(6 << 20))
+        .layer(DefaultBodyLimit::max(20 << 20))
         .layer(middleware::from_fn_with_state(app.clone(), crate::headers))
         .layer(CompressionLayer::new())
         .with_state(app)

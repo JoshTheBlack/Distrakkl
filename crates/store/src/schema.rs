@@ -127,8 +127,14 @@ pub const TABLES: &[Table] = &[
     ),
     // What has been put on a watchlist, and whether the app did that or found it there.
     table("listed", "person, service, title", &[("person", Int), ("service", Key), ("title", Int), ("ours", Int)]),
-    table("mail", "id", &[("id", Int), ("recipient", Text), ("subject", Text), ("body", Text), ("due", Int), ("tries", Int)])
-        .index(&["due"]),
+    table(
+        "mail",
+        "id",
+        &[("id", Int), ("recipient", Text), ("subject", Text), ("body", Text), ("stop", Text), ("due", Int), ("tries", Int)],
+    )
+    .index(&["due"]),
+    // The day the last of each kind of email someone asked for was due.
+    table("letter", "person, kind", &[("person", Int), ("kind", Key), ("day", Int)]),
     // --- titles: facts shared by everyone ---
     table(
         "title",
@@ -152,12 +158,23 @@ pub const TABLES: &[Table] = &[
             ("rating", OptInt),
             // What TMDB calls popularity, times 100.
             ("popularity", OptInt),
+            // The American age rating, such as tv-ma, and what TMDB calls the kind of show.
+            ("age", Key),
+            ("form", Key),
+            // Written like genres.
+            ("keywords", Text),
+            // Its score at IMDb, out of 100.
+            ("imdb", OptInt),
+            // Which services list it, a bit for each.
+            ("services", Int),
             // Which service described it (see the rank of a source), and when.
             ("source", Int),
             ("described", Int),
         ],
     )
     .index(&["sort"]),
+    // Where TMDB keeps each network's logo.
+    table("logo", "network", &[("network", Key), ("path", Text)]),
     // What each service calls a title. One title can have several numbers at one service.
     table("title_ref", "source, movie, ref", &[("source", Key), ("movie", Int), ("ref", Key), ("title", Int)]).index(&["title"]),
     // One episode's place in the calendar.
@@ -175,6 +192,7 @@ pub const TABLES: &[Table] = &[
             ("finale", Int),
             ("name", Text),
             ("runtime", OptInt),
+            ("rating", OptInt),
             ("source", Int),
             // When a service last listed it. An episode that drops off a full listing is removed.
             ("listed", Int),
@@ -200,16 +218,26 @@ pub const TABLES: &[Table] = &[
             ("weekday", OptInt),
             ("name", Text),
             ("poster", Text),
+            ("overview", Text),
             ("checked", Int),
         ],
     ),
     // --- calendar ---
     table("hidden", "person, title", &[("person", Int), ("title", Int), ("created", Int)]),
     table("view", "id", &[("id", Int), ("person", Int), ("name", Text), ("query", Text), ("position", Int)]).index(&["person"]),
-    // Not secret: its owner has to be able to see it again, and gives it to others.
-    table("share", "id", &[("id", Int), ("path", Key), ("person", Int), ("query", Text), ("picks", Text), ("created", Int)])
+    // How many titles a month of someone's calendar had, on each day they looked.
+    table(
+        "tally",
+        "person, kind, month, day",
+        &[("person", Int), ("kind", Key), ("month", Int), ("day", Int), ("titles", Int), ("at", Int)],
+    ),
+    // Not secret: its owner has to be able to see it again, and gives it to others. `options` is
+    // written like the rest of an address.
+    table("share", "id", &[("id", Int), ("path", Key), ("person", Int), ("options", Text), ("created", Int)])
         .unique(&["path"])
         .index(&["person"]),
+    // Addresses that were given out once. Nobody else can have them, or old links would lead to a stranger.
+    table("retired", "path", &[("path", Key), ("owner", Int), ("at", Int)]),
     // What its owner wants to see in the picture other sites show of a shared page.
     table("featured", "share, month, title", &[("share", Int), ("month", Int), ("title", Int), ("person", Int)]).index(&["person"]),
     // --- Distrakt ---
@@ -241,7 +269,13 @@ pub const TABLES: &[Table] = &[
     table("board", "id", &[("id", Int), ("person", Int), ("name", Text), ("version", Int), ("position", Int), ("created", Int)])
         .index(&["person"]),
     table("board_list", "id", &[("id", Int), ("board", Int), ("name", Text), ("rules", Text), ("position", Int)]).index(&["board"]),
-    table("tier", "id", &[("id", Int), ("list", Int), ("name", Text), ("colour", Key), ("position", Int)]).index(&["list"]),
+    // A removed tier remembers which titles it held, so that it can be put back.
+    table(
+        "tier",
+        "id",
+        &[("id", Int), ("list", Int), ("name", Text), ("colour", Key), ("position", Int), ("removed", OptInt), ("held", Text)],
+    )
+    .index(&["list"]),
     // Season 0 means the whole show or a film; real specials are never ranked on their own.
     // No tier means the title is still in the pool.
     table(

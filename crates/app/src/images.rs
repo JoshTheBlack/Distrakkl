@@ -47,6 +47,29 @@ impl App {
         address(poster, width, !self.proxy.down.load(Ordering::Relaxed))
     }
 
+    /// A network's logo, small enough for a card. Never made larger, and see-through where it is.
+    pub fn logo(&self, path: &str) -> Option<String> {
+        let clean = path.starts_with('/') && path.bytes().skip(1).all(|b| b.is_ascii_alphanumeric() || b == b'.');
+        if !clean {
+            return None;
+        }
+        Some(if self.proxy.down.load(Ordering::Relaxed) {
+            format!("https://image.tmdb.org/t/p/w92{path}")
+        } else {
+            format!("https://wsrv.nl/?url=image.tmdb.org/t/p/w185{path}&w=80&h=32&we&output=webp")
+        })
+    }
+
+    /// A network's logo in the size Discord wants for an emoji of your own.
+    pub fn emoji_picture(&self, path: &str) -> Option<String> {
+        self.logo(path)?;
+        Some(if self.proxy.down.load(Ordering::Relaxed) {
+            format!("https://image.tmdb.org/t/p/w185{path}")
+        } else {
+            format!("https://wsrv.nl/?url=image.tmdb.org/t/p/w185{path}&w=128&h=128&fit=contain&output=png")
+        })
+    }
+
     /// Called as pages are made. Looks at most every ten minutes, and never keeps a page waiting.
     pub fn watch_proxy(self: &Arc<Self>) {
         let last = self.proxy.checked.load(Ordering::Relaxed);

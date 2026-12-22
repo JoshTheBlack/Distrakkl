@@ -6,7 +6,7 @@ use crate::{
     calendar::{Card, Kind},
     error::{Fail, Res},
     pictures,
-    ranker::{List, colour_of},
+    ranker::{Board, Item, List, colour_of},
     shares::{self, Shared},
 };
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
@@ -16,6 +16,7 @@ use image::{
     codecs::jpeg::JpegEncoder,
     imageops::{self, FilterType},
 };
+use serde::Deserialize;
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet, VecDeque},
@@ -24,8 +25,8 @@ use std::{
     time::Duration,
 };
 use tokio::task::JoinSet;
+use utoipa::IntoParams;
 
-const WIDTH: u32 = 1_400;
 const HEAD: u32 = 96;
 const LABEL: u32 = 150;
 const GAP: u32 = 6;
@@ -102,42 +103,151 @@ fn undrawn(e: impl std::fmt::Display) -> Fail {
     Fail::new(500, "The picture couldn't be drawn.").detail(e)
 }
 
-/// Smaller posters for longer rankings, so the picture stays within what sites accept.
-fn poster_size(ranked: usize) -> u32 {
-    match ranked {
-        0..=60 => 98,
-        61..=200 => 72,
-        201..=600 => 48,
-        _ => 34,
+/// How someone wants the picture of a ranking.
+#[derive(Clone, Debug, Default, Deserialize, IntoParams)]
+#[serde(default)]
+pub struct Look {
+    /// The heading. The board's name when left out.
+    pub title: String,
+    /// `no` leaves out whose ranking it is.
+    pub by: String,
+    /// Only this many, from the best.
+    pub top: Option<usize>,
+    /// Posters side by side. As many as suit the length when left out.
+    pub columns: Option<u32>,
+    /// `all` for every list of the board.
+    pub scope: String,
+    /// Only this tier.
+    pub tier: Option<i64>,
+    /// small, large, or neither for in between.
+    pub size: String,
+    /// `png` for a sharper and much larger file.
+    pub format: String,
+    /// `yes` to write each name under its poster.
+    pub names: String,
+    /// `yes` to put the best three on a podium.
+    pub podium: String,
+}
+
+impl Look {
+    fn width(&self) -> u32 {
+        match self.size.as_str() {
+            "small" => 1_000,
+            "large" => 2_000,
+            _ => 1_400,
+        }
+    }
+
+    pub fn kind(&self) -> (&'static str, &'static str) {
+        if self.format == "png" { ("image/png", "png") } else { ("image/jpeg", "jpg") }
+    }
+
+    /// The lists as they will be drawn. Tiers left with nothing by this choice go too.
+    fn pick(&self, b: &Board, list: i64) -> Res<Vec<List>> {
+        let mut lists: Vec<List> = match (self.tier, self.scope.as_str()) {
+            (Some(t), _) => b.lists.iter().filter(|l| l.tiers.iter().any(|x| x.id == t)).cloned().collect(),
+            (None, "all") => b.lists.clone(),
+            _ => b.list(list).cloned().into_iter().collect(),
+        };
+        if let Some(t) = self.tier {
+            lists.iter_mut().for_each(|l| l.tiers.retain(|x| x.id == t));
+        }
+        if let Some(n) = self.top {
+            for l in &mut lists {
+                let mut left = n;
+                for t in &mut l.tiers {
+                    t.items.truncate(left);
+                    left -= t.items.len();
+                }
+                l.tiers.retain(|t| !t.items.is_empty());
+            }
+        }
+        if lists.is_empty() { Err(Fail::missing("list")) } else { Ok(lists) }
+    }
+
+    /// How wide a poster is: smaller for longer rankings, so the picture stays within what sites
+    /// accept.
+    fn poster(&self, ranked: usize) -> u32 {
+        let room = self.width() - LABEL - GAP;
+        let across = self.columns.map(|c| c.clamp(3, 40)).unwrap_or(match ranked {
+            0..=60 => 11,
+            61..=200 => 15,
+            201..=600 => 22,
+            _ => 30,
+        });
+        (room / across - GAP).clamp(24, 300)
     }
 }
 
-fn draw(l: &List, heading: &str, by: &str, face: Option<RgbImage>, posters: &HashMap<String, RgbImage>, w: u32) -> Res<Vec<u8>> {
-    let h = w * 3 / 2;
-    let per_row = ((WIDTH - LABEL - GAP) / (w + GAP)) as usize;
-    let tall = |n: usize| (n.div_ceil(per_row).max(1) as u32) * (h + GAP) + GAP;
-    let height = HEAD + l.tiers.iter().map(|t| tall(t.items.len()) + GAP).sum::<u32>() + 34;
-    let mut on = RgbImage::from_pixel(WIDTH, height, BACK);
+/// What is drawn above the tiers for the best three: second, first, third.
+const STEPS: [(usize, u32); 3] = [(1, 26), (0, 0), (2, 44)];
+/// How wide the posters on the podium are.
+const ON_PODIUM: u32 = 170;
+/// Larger pictures than this aren't accepted anywhere, and take more memory than they're worth.
+const TALLEST: u32 = 16_000;
+
+fn draw(
+    look: &Look,
+    lists: &[List],
+    heading: &str,
+    by: &str,
+    face: Option<RgbImage>,
+    posters: &HashMap<String, RgbImage>,
+    w: u32,
+) -> Res<Vec<u8>> {
+    let (wide, h) = (look.width(), w * 3 / 2);
+    let words = if look.names == "yes" && w >= 60 { 20 } else { 0 };
+    let per_row = ((wide - LABEL - GAP) / (w + GAP)).max(1) as usize;
+    let tall = |n: usize| (n.div_ceil(per_row).max(1) as u32) * (h + words + GAP) + GAP;
+    let best: Vec<&Item> = if look.podium == "yes" { lists[0].ranked().into_iter().take(3).collect() } else { vec![] };
+    let stage = if best.is_empty() { 0 } else { ON_PODIUM * 3 / 2 + 44 + 60 };
+    let title = if lists.len() > 1 { 40 } else { 0 };
+    let height =
+        HEAD + stage + lists.iter().map(|l| title + l.tiers.iter().map(|t| tall(t.items.len()) + GAP).sum::<u32>()).sum::<u32>() + 34;
+    if height > TALLEST {
+        return Err(Fail::bad("That picture would be too long. Choose more columns, or fewer titles."));
+    }
+    let mut on = RgbImage::from_pixel(wide, height, BACK);
     let mut left = 20;
     if let Some(f) = face {
         imageops::replace(&mut on, &f, 20, 16);
         left = 100;
     }
-    write(&mut on, heading, (left as f32, 16.0), 36.0, TEXT, (WIDTH - left - 20) as f32);
-    write(&mut on, by, (left as f32, 58.0), 20.0, DIM, (WIDTH - left - 20) as f32);
+    write(&mut on, heading, (left as f32, 16.0), 36.0, TEXT, (wide - left - 20) as f32);
+    write(&mut on, by, (left as f32, 58.0), 20.0, DIM, (wide - left - 20) as f32);
     let mut y = HEAD;
-    for t in &l.tiers {
+    for (place, (rank, lower)) in STEPS.iter().enumerate() {
+        let Some(i) = best.get(*rank) else { continue };
+        let x = wide / 2 - ON_PODIUM * 3 / 2 - 30 + place as u32 * (ON_PODIUM + 30);
+        poster(&mut on, posters.get(&format!("podium {}", i.poster)), &i.name, (x, y + lower, ON_PODIUM, ON_PODIUM * 3 / 2));
+        let label = format!("{}. {}", rank + 1, i.name);
+        let ink = if *rank == 0 { GOLD } else { TEXT };
+        write(&mut on, &label, (x as f32, (y + lower + ON_PODIUM * 3 / 2 + 8) as f32), 19.0, ink, ON_PODIUM as f32);
+    }
+    y += stage;
+    let rows = lists.iter().flat_map(|l| std::iter::once((l, None)).chain(l.tiers.iter().map(move |t| (l, Some(t)))));
+    for (l, t) in rows {
+        let Some(t) = t else {
+            if title > 0 {
+                write(&mut on, &l.name, (20.0, y as f32 + 6.0), 24.0, GOLD, (wide - 40) as f32);
+                y += title;
+            }
+            continue;
+        };
         let high = tall(t.items.len());
-        fill(&mut on, (LABEL, y, WIDTH - LABEL, high), ROW);
+        fill(&mut on, (LABEL, y, wide - LABEL, high), ROW);
         let (r, g, b) = colour_of(&t.colour);
         fill(&mut on, (0, y, LABEL, high), Rgb([r, g, b]));
         let size = if width(&t.name, 34.0) <= (LABEL - 16) as f32 { 34.0 } else { 18.0 };
-        let wide = width(&t.name, size).min((LABEL - 16) as f32);
+        let long = width(&t.name, size).min((LABEL - 16) as f32);
         let ink = if dark(r, g, b) { TEXT } else { Rgb([16, 18, 22]) };
-        write(&mut on, &t.name, ((LABEL as f32 - wide) / 2.0, y as f32 + (high as f32 - size) / 2.0), size, ink, (LABEL - 16) as f32);
+        write(&mut on, &t.name, ((LABEL as f32 - long) / 2.0, y as f32 + (high as f32 - size) / 2.0), size, ink, (LABEL - 16) as f32);
         for (n, i) in t.items.iter().enumerate() {
-            let (x, top) = (LABEL + GAP + (n % per_row) as u32 * (w + GAP), y + GAP + (n / per_row) as u32 * (h + GAP));
+            let (x, top) = (LABEL + GAP + (n % per_row) as u32 * (w + GAP), y + GAP + (n / per_row) as u32 * (h + words + GAP));
             poster(&mut on, posters.get(&i.poster), &i.name, (x, top, w, h));
+            if words > 0 {
+                write(&mut on, &i.name, (x as f32, (top + h + 3) as f32), 13.0, DIM, w as f32);
+            }
             // One season of a show looks like any other without its number.
             if i.season > 0 && w >= 48 {
                 fill(&mut on, (x, top + h - 18, 30, 18), Rgb([16, 18, 22]));
@@ -147,6 +257,11 @@ fn draw(l: &List, heading: &str, by: &str, face: Option<RgbImage>, posters: &Has
         y += high + GAP;
     }
     write(&mut on, "Made with Distrakkl", (20.0, y as f32 + 6.0), 15.0, DIM, 400.0);
+    if look.kind().1 == "png" {
+        let mut out = std::io::Cursor::new(vec![]);
+        on.write_to(&mut out, image::ImageFormat::Png).map_err(undrawn)?;
+        return Ok(out.into_inner());
+    }
     jpeg(&on)
 }
 
@@ -334,18 +449,29 @@ impl App {
         posters
     }
 
-    /// The ranking as a JPEG.
-    pub async fn draw_list(&self, u: &User, board: &str, l: &List) -> Res<Vec<u8>> {
+    /// A ranking as a picture. `list` counts when the look doesn't name a tier or all of them.
+    pub async fn draw_board(&self, u: &User, b: &Board, list: i64, look: &Look) -> Res<Vec<u8>> {
+        let lists = look.pick(b, list)?;
         // Each one takes a good deal of memory for a moment, so they're made one after another.
         let _turn = self.drawing.lock().await;
-        let ranked = l.ranked();
-        let w = poster_size(ranked.len());
+        let ranked: Vec<&Item> = lists.iter().flat_map(List::ranked).collect();
+        let w = look.poster(ranked.len());
         // One that didn't arrive is drawn as its name.
-        let posters = self.fetch_posters(ranked.iter().map(|i| i.poster.as_str()), w).await;
+        let mut posters = self.fetch_posters(ranked.iter().map(|i| i.poster.as_str()), w).await;
+        if look.podium == "yes" {
+            // The same pictures, but larger, so they go under names of their own.
+            let best = self.fetch_posters(ranked.iter().take(3).map(|i| i.poster.as_str()), ON_PODIUM).await;
+            posters.extend(best.into_iter().map(|(k, v)| (format!("podium {k}"), v)));
+        }
         let face = self.face(u.picture.as_deref()).await?;
-        let heading = if board == l.name { board.to_string() } else { format!("{board}: {}", l.name) };
-        let (l, by) = (l.clone(), format!("Ranked by {}", u.name));
-        let drawn = tokio::task::spawn_blocking(move || draw(&l, &heading, &by, face, &posters, w)).await;
+        let heading = match lists.as_slice() {
+            _ if !look.title.trim().is_empty() => look.title.trim().chars().take(100).collect(),
+            [l] if l.name != b.name => format!("{}: {}", b.name, l.name),
+            _ => b.name.clone(),
+        };
+        let by = if look.by == "no" { String::new() } else { format!("Ranked by {}", u.name) };
+        let (look, face) = (look.clone(), face.filter(|_| look.by != "no"));
+        let drawn = tokio::task::spawn_blocking(move || draw(&look, &lists, &heading, &by, face, &posters, w)).await;
         drawn.map_err(undrawn)?
     }
 }
@@ -354,6 +480,10 @@ impl App {
 mod tests {
     use super::*;
     use crate::ranker::{Rules, Tier};
+
+    fn board(l: List) -> Board {
+        Board { id: 1, name: "Mine".into(), version: 1, lists: vec![l], pool: vec![] }
+    }
 
     #[test]
     fn a_ranking_is_drawn_whatever_its_names_are() {
@@ -364,9 +494,21 @@ mod tests {
             rules: Rules::default(),
             tiers: vec![tier("S"), tier("A name far too long to fit in the room there is for it"), tier("最高 🎉")],
         };
-        let i = pictures::read(&draw(&l, "Mine", "Ranked by Jo", None, &HashMap::new(), 98).unwrap()).unwrap();
-        assert_eq!(i.width(), WIDTH);
-        assert!(i.height() > 3 * 150);
+        let item = Item { name: "A show with quite a long name".into(), ..Item::default() };
+        let mut full = l.clone();
+        full.tiers[0].items = vec![item; 40];
+        for (size, format, w) in [("", "", 1_400), ("small", "png", 1_000), ("large", "", 2_000)] {
+            let yes = || "yes".to_string();
+            let look = Look { size: size.into(), format: format.into(), names: yes(), podium: yes(), ..Look::default() };
+            let i = draw(&look, &[full.clone(), l.clone()], "Mine", "Ranked by Jo", None, &HashMap::new(), look.poster(40)).unwrap();
+            let i = pictures::read(&i).unwrap();
+            assert_eq!(i.width(), w);
+            assert!(i.height() > 6 * 100);
+        }
+        full.tiers[0].items = vec![Item::default(); 2_000];
+        let long = Look { columns: Some(3), ..Look::default() };
+        assert!(draw(&long, &[full.clone()], "", "", None, &HashMap::new(), long.poster(2_000)).is_err());
+        assert_eq!(Look { top: Some(5), ..Look::default() }.pick(&board(full), 1).unwrap()[0].ranked().len(), 5);
     }
 
     #[test]

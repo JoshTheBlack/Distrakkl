@@ -2,6 +2,7 @@
 
 use crate::{
     App,
+    auth::User,
     error::{Fail, Res},
     ids::now,
     sources::{list, s},
@@ -35,6 +36,17 @@ pub struct Extras {
     pub videos: Vec<Video>,
 }
 
+/// A title found among those already here.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct Quick {
+    #[serde(flatten)]
+    pub title: Title,
+    /// The next day it's in the calendar, or else the last.
+    #[serde(serialize_with = "crate::distrakt::maybe_date")]
+    #[schema(value_type = Option<String>)]
+    pub day: Option<i64>,
+}
+
 impl App {
     async fn tmdb_number(&self, id: i64) -> Res<Option<(bool, String)>> {
         let sql = "SELECT t.movie, r.ref FROM title t JOIN title_ref r ON r.title = t.id AND r.source = 'tmdb' AND r.movie = t.movie WHERE t.id = ? ORDER BY r.ref LIMIT 1";
@@ -52,7 +64,7 @@ impl App {
             if r.int(0) > now() - 7 * 86_400 && whole {
                 return Ok(());
             }
-            let all: Vec<i64> = (0..19).collect();
+            let all: Vec<i64> = (0..crate::sources::tmdb::SEASONS as i64).collect();
             if let Some(f) = self.tmdb_title(movie, &number, (!movie).then_some(&all[..])).await? {
                 self.store(&[f], true).await?;
             }
@@ -104,6 +116,31 @@ impl App {
         });
         videos.truncate(12);
         Ok(Some(Extras { cast, videos }))
+    }
+
+    /// Titles already here whose name has these words, with where each is next in the calendar.
+    pub async fn quick(&self, u: &User, words: &str) -> Res<Vec<Quick>> {
+        let words: String = words.chars().filter(|c| !c.is_control()).take(100).collect();
+        let like = sort_key(&words).replace(['%', '_', '\\'], " ");
+        let like = like.trim();
+        if words.trim().chars().count() < 2 || like.is_empty() {
+            return Ok(vec![]);
+        }
+        // Those that start with the words first, then the better known ones.
+        let sql = format!(
+            "SELECT {TITLE} FROM title t WHERE t.sort LIKE ? OR t.sort LIKE ? ORDER BY CASE WHEN t.sort = ? THEN 0 WHEN t.sort LIKE ? THEN 1 ELSE 2 END, COALESCE(t.popularity, 0) DESC, t.id LIMIT 8"
+        );
+        let args = vals![format!("{like}%"), format!("% {like}%"), like, format!("{like}%")];
+        let found: Vec<Title> = self.db.rows(&sql, &args).await?.iter().map(title).collect();
+        let ids: Vec<i64> = found.iter().map(|t| t.id).collect();
+        // The nearest day to come, else the last there was.
+        let sql = format!(
+            "SELECT title, MIN(CASE WHEN day >= {0} THEN day END), MAX(day) FROM (SELECT title, day FROM airing WHERE season > 0 UNION ALL SELECT title, day FROM movie_release WHERE kind IN (0, 3, 4)) d WHERE title IN ({{}}) GROUP BY title",
+            u.today()
+        );
+        let days: std::collections::HashMap<i64, i64> =
+            self.about(&sql, &ids).await?.iter().filter_map(|r| Some((r.int(0), r.opt_int(1).or(r.opt_int(2))?))).collect();
+        Ok(found.into_iter().map(|t| Quick { day: days.get(&t.id).copied(), title: t }).collect())
     }
 
     /// Titles by name: TMDB's answer where it can be had, with what is already here. The second

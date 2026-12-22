@@ -22,7 +22,7 @@ use utoipa::ToSchema;
 /// The most titles on one board.
 pub const MOST: usize = 2_000;
 
-const TIERS: [(&str, &str); 6] =
+pub const TIERS: [(&str, &str); 6] =
     [("S", "#ff7f7f"), ("A", "#ffbf7f"), ("B", "#ffdf7f"), ("C", "#bfff7f"), ("D", "#7fdfff"), ("F", "#bf9fff")];
 
 /// Which titles of the pool a list offers. It never changes what is already ranked.
@@ -72,8 +72,8 @@ impl Rules {
                     language: &i.language,
                     country: &i.country,
                     network: &network,
-                    obscure: false,
                     poster: true,
+                    ..Facts::default()
                 })
                 .is_none()
             })
@@ -131,6 +131,11 @@ pub struct List {
 }
 
 impl List {
+    /// The usual tiers it doesn't have.
+    pub fn lacks(&self) -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+        TIERS.iter().filter(|t| !self.tiers.iter().any(|x| x.name.eq_ignore_ascii_case(t.0)))
+    }
+
     /// Everything ranked in this list, best first.
     pub fn ranked(&self) -> Vec<&Item> {
         self.tiers.iter().flat_map(|t| &t.items).collect()
@@ -220,6 +225,17 @@ pub struct BoardName {
 pub struct Removed {
     pub item: Item,
     pub at: i64,
+}
+
+/// A tier that was removed and can still be put back.
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct RemovedTier {
+    pub id: i64,
+    pub name: String,
+    pub list: String,
+    pub at: i64,
+    /// How many titles it held.
+    pub titles: usize,
 }
 
 /// Something someone has seen and could rank.
@@ -321,7 +337,7 @@ pub struct BackupItem {
 }
 
 /// The services whose names for titles are kept.
-fn service(name: &str) -> Option<&'static str> {
+pub fn service(name: &str) -> Option<&'static str> {
     ["tmdb", "imdb", "tvdb", "simkl", "trakt"].into_iter().find(|s| *s == name)
 }
 
@@ -349,7 +365,7 @@ impl App {
             .into_iter()
             .map(|mut r| List { id: r.int(0), name: r.take(1), rules: serde_json::from_str(r.text(2)).unwrap_or_default(), tiers: vec![] })
             .collect();
-        let sql = "SELECT t.id, t.list, t.name, t.colour FROM tier t JOIN board_list l ON l.id = t.list WHERE l.board = ? ORDER BY t.position, t.id";
+        let sql = "SELECT t.id, t.list, t.name, t.colour FROM tier t JOIN board_list l ON l.id = t.list WHERE l.board = ? AND t.removed IS NULL ORDER BY t.position, t.id";
         let mut place = HashMap::new();
         for mut r in self.db.rows(sql, &vals![id]).await? {
             if let Some(i) = lists.iter().position(|l| l.id == r.int(1)) {
@@ -371,7 +387,7 @@ impl App {
     }
 
     /// Runs a change to a board that is still as `version` says. Returns the version after it.
-    async fn change_board(&self, u: &User, board: i64, version: i64, mut steps: Vec<Stmt>) -> Res<i64> {
+    pub async fn change_board(&self, u: &User, board: i64, version: i64, mut steps: Vec<Stmt>) -> Res<i64> {
         let sql = "UPDATE board SET version = version + 1 WHERE id = ? AND person = ? AND version = ?";
         steps.insert(0, Stmt::new(sql, vals![board, u.id, version]).expect(1));
         self.db.batch(&steps).await?;
@@ -388,8 +404,11 @@ impl App {
         )
     }
 
-    fn tier_row(id: i64, list: i64, label: &str, colour: &str, position: i64) -> Stmt {
-        Stmt::new("INSERT INTO tier (id, list, name, colour, position) VALUES (?, ?, ?, ?, ?)", vals![id, list, label, colour, position])
+    pub fn tier_row(id: i64, list: i64, label: &str, colour: &str, position: i64) -> Stmt {
+        Stmt::new(
+            "INSERT INTO tier (id, list, name, colour, position, removed, held) VALUES (?, ?, ?, ?, ?, NULL, '')",
+            vals![id, list, label, colour, position],
+        )
     }
 
     fn usual_tiers(list: i64) -> impl Iterator<Item = Stmt> {
@@ -453,10 +472,7 @@ impl App {
 
     pub async fn back_up(&self, b: &Board) -> Res<Backup> {
         let all: Vec<i64> = b.items().map(|i| i.title).collect::<HashSet<_>>().into_iter().collect();
-        let mut ids: HashMap<i64, BTreeMap<String, String>> = HashMap::new();
-        for mut r in self.about("SELECT title, source, ref FROM title_ref WHERE title IN ({})", &all).await? {
-            ids.entry(r.int(0)).or_default().insert(r.take(1), r.take(2));
-        }
+        let ids = self.ids_of(&all).await?;
         let item = |i: &Item| BackupItem {
             name: i.name.clone(),
             movie: i.movie,
@@ -483,14 +499,14 @@ impl App {
         if all.len() > MOST || file.lists.len() > 30 || file.lists.iter().any(|l| l.tiers.len() > 50) {
             return Err(Fail::bad(format!("That board is too big. The most is {MOST} titles, 30 lists and 50 tiers in each.")));
         }
-        let refs = |i: &BackupItem| i.ids.iter().filter_map(|(s, r)| Some((service(s)?, i.movie, r.clone()))).collect::<Vec<_>>();
-        let known = self.known(&all.iter().flat_map(|i| refs(i)).collect()).await?;
+        let mut found = self.recognise(&all.iter().map(|i| (i.movie, &i.ids)).collect::<Vec<_>>()).await?.into_iter();
         let (mut used, mut lost) = (HashSet::new(), 0);
+        // Asked in the same order as they were looked up: tier by tier, and then the pool.
         let mut find = |list: &[BackupItem]| {
             let mut out = vec![];
             for i in list {
-                match refs(i).into_iter().find_map(|(s, m, r)| known.get(&(s.to_string(), m, r))) {
-                    Some(&t) if i.season >= 0 => {
+                match found.next().flatten() {
+                    Some(t) if i.season >= 0 => {
                         if used.insert((t, i.season)) {
                             out.push(Item { title: t, season: i.season, name: i.name.clone(), movie: i.movie, ..Item::default() });
                         }
@@ -600,11 +616,53 @@ impl App {
 
     /// Its titles go back to the pool.
     pub async fn remove_tier(&self, u: &User, b: &Board, tier: i64) -> Res<i64> {
-        b.tier(tier)?;
+        let held: Vec<(i64, i64)> = b.tier(tier)?.1.items.iter().map(|i| (i.title, i.season)).collect();
+        let held = serde_json::to_string(&held).unwrap_or_default();
         let steps = vec![
             Stmt::new("UPDATE board_item SET list = NULL, tier = NULL, position = 0 WHERE board = ? AND tier = ?", vals![b.id, tier]),
-            Stmt::new("DELETE FROM tier WHERE id = ?", vals![tier]),
+            Stmt::new("UPDATE tier SET removed = ?, held = ? WHERE id = ?", vals![now(), held, tier]),
         ];
+        self.change_board(u, b.id, b.version, steps).await
+    }
+
+    /// Tiers that were removed and can still be put back.
+    pub async fn removed_tiers(&self, u: &User, board: i64) -> Res<Vec<RemovedTier>> {
+        let sql = "SELECT t.id, t.name, l.name, t.removed, t.held FROM tier t JOIN board_list l ON l.id = t.list JOIN board b ON b.id = l.board WHERE b.id = ? AND b.person = ? AND t.removed IS NOT NULL ORDER BY t.removed DESC";
+        let rows = self.db.rows(sql, &vals![board, u.id]).await?;
+        Ok(rows
+            .into_iter()
+            .map(|mut r| {
+                let titles = serde_json::from_str::<Vec<(i64, i64)>>(r.text(4)).map_or(0, |h| h.len());
+                RemovedTier { id: r.int(0), name: r.take(1), list: r.take(2), at: r.int(3), titles }
+            })
+            .collect())
+    }
+
+    /// Puts a tier back where it was, with those of its titles that are still in the pool.
+    pub async fn restore_tier(&self, u: &User, b: &Board, tier: i64) -> Res<i64> {
+        let sql = "SELECT t.list, t.held, t.position FROM tier t JOIN board_list l ON l.id = t.list WHERE t.id = ? AND l.board = ? AND t.removed IS NOT NULL";
+        let r = self.db.row(sql, &vals![tier, b.id]).await?.ok_or_else(|| Fail::missing("tier"))?;
+        let l = b.lists.iter().find(|l| l.id == r.int(0)).ok_or_else(|| Fail::missing("list"))?;
+        if l.tiers.len() >= 50 {
+            return Err(Fail::bad("A list can have up to 50 tiers."));
+        }
+        let held: Vec<(i64, i64)> = serde_json::from_str(r.text(1)).unwrap_or_default();
+        let mut steps = vec![Stmt::new("UPDATE tier SET removed = NULL, held = '' WHERE id = ?", vals![tier])];
+        let ids = l.tiers.iter().map(|t| t.id).chain([tier]).collect();
+        steps.extend(Self::reorder("tier", ids, tier, r.int(2).max(0) as usize));
+        let sql = "UPDATE board_item SET list = ?, tier = ?, position = ? WHERE board = ? AND title = ? AND season = ? AND tier IS NULL";
+        steps.extend(held.iter().enumerate().map(|(n, k)| Stmt::new(sql, vals![l.id, tier, n as i64, b.id, k.0, k.1])));
+        self.change_board(u, b.id, b.version, steps).await
+    }
+
+    /// Adds those of the usual tiers a list doesn't have.
+    pub async fn add_usual_tiers(&self, u: &User, b: &Board, list: i64) -> Res<i64> {
+        let l = b.lists.iter().find(|l| l.id == list).ok_or_else(|| Fail::missing("list"))?;
+        let new: Vec<_> = l.lacks().collect();
+        if l.tiers.len() + new.len() > 50 {
+            return Err(Fail::bad("A list can have up to 50 tiers."));
+        }
+        let steps = new.iter().enumerate().map(|(i, t)| Self::tier_row(ids::next(), list, t.0, t.1, (l.tiers.len() + i) as i64)).collect();
         self.change_board(u, b.id, b.version, steps).await
     }
 
@@ -640,6 +698,51 @@ impl App {
         self.change_board(u, b.id, b.version, steps).await
     }
 
+    /// Puts several titles at the end of a tier in the order they have now, or back in the pool.
+    pub async fn place_all(&self, u: &User, b: &Board, which: &HashSet<(i64, i64)>, tier: Option<i64>) -> Res<i64> {
+        let all: Vec<(i64, i64)> = b.items().map(|i| (i.title, i.season)).filter(|k| which.contains(k)).collect();
+        if all.len() < which.len() {
+            return Err(Fail::missing("title on this board"));
+        }
+        let to = tier.map(|t| b.tier(t)).transpose()?;
+        let last = to.and_then(|(_, t)| t.items.iter().rfind(|i| !which.contains(&(i.title, i.season)))).map_or(0, |i| i.position + 1);
+        let sql = "UPDATE board_item SET list = ?, tier = ?, position = ? WHERE board = ? AND title = ? AND season = ?";
+        let step = |(n, k): (usize, &(i64, i64))| {
+            let at = if tier.is_some() { last + n as i64 } else { 0 };
+            Stmt::new(sql, vals![to.map(|t| t.0.id), tier, at, b.id, k.0, k.1])
+        };
+        self.change_board(u, b.id, b.version, all.iter().enumerate().map(step).collect()).await
+    }
+
+    /// Takes several titles off. They can be put back for 30 days.
+    pub async fn remove_items(&self, u: &User, b: &Board, which: &HashSet<(i64, i64)>) -> Res<i64> {
+        let sql = "UPDATE board_item SET removed = ? WHERE board = ? AND title = ? AND season = ? AND removed IS NULL";
+        let steps = which.iter().map(|k| Stmt::new(sql, vals![now(), b.id, k.0, k.1]).expect(1)).collect();
+        self.change_board(u, b.id, b.version, steps).await
+    }
+
+    /// Ranks one season instead of the whole show, or the other way round, in the same place.
+    pub async fn rank_as(&self, u: &User, b: &Board, title: i64, season: i64, to: i64) -> Res<i64> {
+        let i = b.item(title, season).ok_or_else(|| Fail::missing("title on this board"))?;
+        let real = "SELECT COUNT(*) FROM season WHERE title = ? AND number = ?";
+        if i.movie || to < 0 || (to > 0 && self.db.count(real, &vals![title, to]).await? == 0) {
+            return Err(Fail::missing("season"));
+        }
+        if to == season {
+            return Ok(b.version);
+        }
+        if b.item(title, to).is_some() {
+            return Err(Fail::bad("That is on the board already."));
+        }
+        let steps = vec![
+            // One that was taken off would be in the way.
+            Stmt::new("DELETE FROM board_item WHERE board = ? AND title = ? AND season = ?", vals![b.id, title, to]),
+            Stmt::new("UPDATE board_item SET season = ? WHERE board = ? AND title = ? AND season = ?", vals![to, b.id, title, season])
+                .expect(1),
+        ];
+        self.change_board(u, b.id, b.version, steps).await
+    }
+
     /// Adds titles to the pool. Returns how many were new.
     pub async fn add_items(&self, u: &User, b: &Board, wanted: &[(i64, i64)]) -> Res<usize> {
         let mut new: Vec<(i64, i64)> = wanted.iter().filter(|(t, s)| b.item(*t, *s).is_none() && *s >= 0).copied().collect();
@@ -671,7 +774,7 @@ impl App {
     pub async fn restore_item(&self, u: &User, b: &Board, title: i64, season: i64) -> Res<i64> {
         // Back where it was if that tier still exists. The pool otherwise.
         let sql = "UPDATE board_item SET removed = NULL WHERE board = ? AND title = ? AND season = ? AND removed IS NOT NULL";
-        let lost = "UPDATE board_item SET list = NULL, tier = NULL WHERE board = ? AND title = ? AND season = ? AND tier NOT IN (SELECT id FROM tier)";
+        let lost = "UPDATE board_item SET list = NULL, tier = NULL WHERE board = ? AND title = ? AND season = ? AND tier NOT IN (SELECT id FROM tier WHERE removed IS NULL)";
         let args = vals![b.id, title, season];
         self.change_board(u, b.id, b.version, vec![Stmt::new(sql, args.clone()).expect(1), Stmt::new(lost, args)]).await
     }

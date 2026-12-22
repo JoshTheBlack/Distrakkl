@@ -7,9 +7,12 @@
 //! a later start empties the tables and begins again, so a half-finished import is never used.
 
 use crate::{
+    calendar::Kind,
     crypto::Vault,
     facts::{home_zone, only_a_day, source, status},
     ids, passkey,
+    shares::Page,
+    web::names,
 };
 use aws_lc_rs::{
     cipher::{AES_128, DecryptionContext, PaddedBlockDecryptingKey, UnboundCipherKey},
@@ -127,6 +130,21 @@ fn each(c: &Connection, sql: &str, mut f: impl FnMut(&Row) -> Res<()>) -> Res<()
     Ok(())
 }
 
+/// A name for a title nobody described: what its web address says, else its number.
+fn stand_in(ids: &Value, key: &str) -> (String, Option<i64>) {
+    let slug = ["trakt_slug", "simkl_slug"].iter().find_map(|s| ids[s].as_str()).unwrap_or_default();
+    let (words, year) = match slug.rsplit_once('-') {
+        Some((w, y)) if y.len() == 4 && (y.starts_with("19") || y.starts_with("20")) => (w, y.parse().ok()),
+        _ => (slug, None),
+    };
+    let name: Vec<String> = words
+        .split('-')
+        .filter(|w| !w.is_empty())
+        .map(|w| w[..w.ceil_char_boundary(1)].to_uppercase() + &w[w.ceil_char_boundary(1)..])
+        .collect();
+    if name.is_empty() { (format!("Untitled ({})", key.rsplit(':').next().unwrap_or_default()), None) } else { (name.join(" "), year) }
+}
+
 /// Finds a title by any name the old database used for it.
 #[derive(Default)]
 struct Names {
@@ -194,6 +212,7 @@ pub async fn pictures(old: &Path, files: &dyn crate::storage::Files, db: &Db) {
 
 fn read(c: &Connection, vault: &Vault, keys: &OldKeys) -> Res<(Batch, Report)> {
     let (mut b, mut report) = (Batch::default(), Report::default());
+    logos(c, &mut b)?;
     let zones = titles(c, &mut b)?;
     let (names, countries) = zones;
     airings(c, &mut b, &names, &countries)?;
@@ -207,6 +226,17 @@ fn read(c: &Connection, vault: &Vault, keys: &OldKeys) -> Res<(Batch, Report)> {
         report.moved.insert(table, rows.len());
     }
     Ok((b, report))
+}
+
+fn logos(c: &Connection, b: &mut Batch) -> Res<()> {
+    let mut seen = HashSet::new();
+    each(c, "SELECT network, logo_path FROM network_logos WHERE logo_path <> ''", |r| {
+        let name: String = s(r, "network").chars().take(191).collect();
+        if !name.is_empty() && seen.insert(name.clone()) {
+            b.add("logo", vals![name, s(r, "logo_path")]);
+        }
+        Ok(())
+    })
 }
 
 fn titles(c: &Connection, b: &mut Batch) -> Res<(Names, HashMap<i64, String>)> {
@@ -230,9 +260,29 @@ fn titles(c: &Connection, b: &mut Batch) -> Res<(Names, HashMap<i64, String>)> {
         } else {
             source::SIMKL
         };
-        let name = words(r, "title");
-        let network = words(r, "network");
         let year = best(|p| n(r, &format!("{p}_year")));
+        // Some were only ever seen in someone's history, and get their real name within minutes.
+        let (name, year) = match words(r, "title") {
+            name if name.is_empty() => stand_in(&j(r, "ids_json"), &key),
+            name => (name, year),
+        };
+        let network = words(r, "network");
+        let rated = |c: String| names::AGES.iter().any(|a| a.0 == c).then_some(c);
+        let age = best(|p| rated(s(r, &format!("{p}_certification")).to_lowercase())).unwrap_or_default();
+        let words_for: Vec<String> = j(r, "tmdb_keywords_json")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|k| Some(k.as_str()?.to_lowercase().replace(['|', ','], " ")))
+            .collect();
+        let services = ["tmdb", "simkl", "trakt"]
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !s(r, &format!("{p}_title")).is_empty())
+            .map(|(i, _)| 1 << i)
+            .sum::<i64>();
+        // Some facts are newer than some of the old descriptions, so those titles are described again.
+        let whole = !movie && n(r, "tmdb_facts_known") == Some(1);
         b.add(
             "title",
             vals![
@@ -251,9 +301,13 @@ fn titles(c: &Connection, b: &mut Batch) -> Res<(Names, HashMap<i64, String>)> {
                 best(|p| n(r, &format!("{p}_runtime"))),
                 rating,
                 None::<i64>,
+                age,
+                s(r, "tmdb_show_type"),
+                if words_for.is_empty() { String::new() } else { format!("|{}|", words_for.join("|")) },
+                j(r, "simkl_ratings_json")["imdb"].as_f64().map(|v| (v * 10.0).round() as i64),
+                services,
                 who,
-                // How well known a film is wasn't kept, so those are described again.
-                if movie { described.min(1) } else { described },
+                if whole { described } else { described.min(1) },
             ],
         );
         countries.insert(id, country);
@@ -354,7 +408,19 @@ fn airings(c: &Connection, b: &mut Batch, names: &Names, countries: &HashMap<i64
         let name = words(r, "title");
         b.add(
             "airing",
-            vals![id, season, number, on, at.map(|a| a.0), finale, name, best(|p| n(r, &format!("{p}_runtime"))), from, listed],
+            vals![
+                id,
+                season,
+                number,
+                on,
+                at.map(|a| a.0),
+                finale,
+                name,
+                best(|p| n(r, &format!("{p}_runtime"))),
+                None::<i64>,
+                from,
+                listed
+            ],
         );
         Ok(())
     })
@@ -375,7 +441,7 @@ fn seasons(c: &Connection, b: &mut Batch, names: &Names) -> Res<()> {
         let name = best(|p| Some(s(r, &format!("{p}_name"))).filter(|v| !v.is_empty())).unwrap_or_default();
         let checked = n(r, &format!("{p}_fetched_at")).unwrap_or(0);
         let weekday = shape.weekday.map(|d| d as i64);
-        b.add("season", vals![id, number, shape.episodes, shape.first, shape.last, weekday, name, s(r, "tmdb_poster"), checked]);
+        b.add("season", vals![id, number, shape.episodes, shape.first, shape.last, weekday, name, s(r, "tmdb_poster"), "", checked]);
         Ok(())
     })
 }
@@ -390,7 +456,7 @@ fn people(c: &Connection, b: &mut Batch, report: &mut Report, vault: &Vault, key
         linked.insert(n(r, "user_id"));
         Ok(())
     })?;
-    let sql = "SELECT u.*, p.endpoint, p.tv_genres, p.tv_languages, p.tv_countries, p.tv_missing, p.network_filter_json, d.network_emojis_json, d.default_network_emoji,
+    let sql = "SELECT u.*, p.*, u.id AS id, EXISTS (SELECT 1 FROM distrakt_months m WHERE m.user_id = u.id) AS tracks, u.created_at AS created_at, d.network_emojis_json, d.default_network_emoji,
         CASE COALESCE(l.post_link_kind, l.preferred_kind) WHEN 'token' THEN 's/' || l.token WHEN 'username' THEN 'u/' || lower(u.username) WHEN 'slug' THEN 'c/' || lower(l.custom_slug) END AS post_link
         FROM users u LEFT JOIN share_links l ON l.user_id = u.id LEFT JOIN user_prefs p ON p.user_id = u.id LEFT JOIN distrakt_prefs d ON d.user_id = u.id";
     each(c, sql, |r| {
@@ -399,23 +465,60 @@ fn people(c: &Connection, b: &mut Batch, report: &mut Report, vault: &Vault, key
         let handle = if handle.is_empty() { format!("person-{}", id.unwrap_or(0)) } else { handle };
         let name = Some(s(r, "display_name")).filter(|v| !v.is_empty()).unwrap_or_else(|| handle.clone());
         // The old filters used the same minus sign for "never", so they carry over as written.
-        let networks: Vec<String> =
-            j(r, "network_filter_json").as_array().into_iter().flatten().filter_map(|v| Some(v.as_str()?.to_lowercase())).collect();
-        let mut filter: BTreeMap<&str, String> = [
-            ("genre", list(s(r, "tv_genres"))),
-            ("language", list(s(r, "tv_languages"))),
-            ("country", list(s(r, "tv_countries"))),
-            ("network", networks.join(",")),
-        ]
-        .into();
-        filter.retain(|_, v| !v.is_empty());
-        // The previous version couldn't leave these out, and they were most of what it showed.
-        filter.insert("known", "yes".into());
-        if s(r, "tv_missing").contains("poster") {
-            filter.insert("poster", "yes".into());
+        let filter = |media: &str| {
+            let each = |c: &str| {
+                j(r, c).as_array().into_iter().flatten().filter_map(|v| Some(v.as_str()?.to_lowercase())).collect::<Vec<_>>().join(",")
+            };
+            let get = |c: &str| list(s(r, &format!("{media}_{c}")));
+            let (tv, missing) = (media == "tv", get("missing"));
+            // One fact it had to be without, or several with a plus between them.
+            let without = |what: &str| missing.split(',').any(|m| m == what);
+            let ages = list(s(r, if tv { "show_certifications" } else { "movie_certifications" })).replace("nr", "unknown");
+            let how = get("release_types")
+                .split(',')
+                .map(|t| t.replace('2', "limited").replace('3', "cinema").replace('4', "digital").replace('5', "disc").replace('6', "tv"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let yes = |on: bool| if on { "yes".to_string() } else { String::new() };
+            let nowhere = |what: &str, had: String| if without(what) { format!("{had},-unknown") } else { had };
+            let mut f: BTreeMap<&str, String> = [
+                ("genre", get("genres")),
+                ("language", nowhere("language", get("languages"))),
+                ("country", nowhere("country", get("countries"))),
+                ("network", if tv { each("network_filter_json") } else { String::new() }),
+                ("age", ages),
+                ("form", if tv { get("show_types") } else { String::new() }),
+                ("keyword", each(&format!("{media}_keywords_json"))),
+                ("market", if tv { String::new() } else { get("release_countries") }),
+                ("release", if tv { String::new() } else { how }),
+                ("poster", yes(without("poster"))),
+                ("whole", yes(missing.contains('+'))),
+                ("shared", yes(n(r, &format!("{media}_single_service")) == Some(1))),
+                ("placed", yes(tv && n(r, "tv_sparse_no_network") == Some(1))),
+                // The previous version couldn't leave these out, and they were most of what it showed.
+                ("known", yes(true)),
+            ]
+            .into();
+            f.retain(|_, v| !v.is_empty());
+            f
+        };
+        let start = kind_of(&s(r, "endpoint")).filter(|k| *k != Kind::Premieres).map_or("", Kind::slug);
+        let (shows, films) = (filter("tv"), filter("movie"));
+        // An introduction to something they were using already would only be in the way.
+        let mut told = vec![];
+        if shows.len() > 1 || films.len() > 1 {
+            told.push("calendar");
+        }
+        if n(r, "tracks") == Some(1) {
+            told.push("distrakt");
         }
         let prefs = json!({
-            "filter": filter,
+            "filter": shows,
+            "films": films,
+            "seen": told,
+            "paused": n(r, "filters_paused") == Some(1),
+            "posters": s(r, "card_style") == "poster",
+            "start": start,
             "emoji": j(r, "network_emojis_json"),
             "default_emoji": Some(s(r, "default_network_emoji")).filter(|v| !v.is_empty()).unwrap_or(":tv:".into()),
             "link": s(r, "post_link"),
@@ -487,6 +590,10 @@ fn people(c: &Connection, b: &mut Batch, report: &mut Report, vault: &Vault, key
         ("radarr_quality_profile_id", "radarr_profile"),
         ("radarr_root_folder", "radarr_folder"),
         ("seer_url", "seer_url"),
+        ("radarr_minimum_availability", "radarr_available"),
+        ("tmdb_language", "tmdb_language"),
+        ("tmdb_region", "region"),
+        ("timezone", "zone"),
     ];
     let mut keep = |name: &str, value: String| {
         if let Some((_, now)) = plain.iter().find(|p| p.0 == name)
@@ -519,9 +626,21 @@ fn people(c: &Connection, b: &mut Batch, report: &mut Report, vault: &Vault, key
     })
 }
 
-/// Addresses people have already given out keep working.
+/// What the previous version called each calendar.
+fn kind_of(endpoint: &str) -> Option<Kind> {
+    Some(match endpoint {
+        "shows/premieres" => Kind::Premieres,
+        "shows/new" => Kind::Series,
+        "shows/finales" => Kind::Finales,
+        "shows" => Kind::All,
+        "movies" => Kind::Movies,
+        _ => return None,
+    })
+}
+
+/// Addresses people have already given out keep working, and ones they gave up stay out of reach.
 fn shares(c: &Connection, b: &mut Batch, names: &Names) -> Res<()> {
-    let sql = "SELECT l.*, lower(u.username) AS handle FROM share_links l JOIN users u ON u.id = l.user_id";
+    let sql = "SELECT l.*, lower(u.username) AS handle, p.share_watch_history FROM share_links l JOIN users u ON u.id = l.user_id LEFT JOIN user_prefs p ON p.user_id = l.user_id";
     let (mut seen, mut pages) = (HashSet::new(), vec![]);
     each(c, sql, |r| {
         let person = n(r, "user_id");
@@ -532,8 +651,27 @@ fn shares(c: &Connection, b: &mut Batch, names: &Names) -> Res<()> {
             if n(r, on) == Some(1) && !name.is_empty() && seen.insert(path.clone()) {
                 let id = ids::next();
                 pages.push((person, id));
-                b.add("share", vals![id, path, person, "", "", n(r, "created_at").unwrap_or(0)]);
+                let page = Page {
+                    kind: kind_of(&s(r, "endpoint")).unwrap_or(Kind::Premieres),
+                    posters: s(r, "card_style") == "poster",
+                    zone: s(r, "timezone"),
+                    opens: String::new(),
+                    seen: n(r, "share_watch_history") == Some(1),
+                };
+                b.add("share", vals![id, path, person, page.write(), n(r, "created_at").unwrap_or(0)]);
             }
+        }
+        Ok(())
+    })?;
+    each(c, "SELECT * FROM retired_identifiers", |r| {
+        let (kind, name) = (s(r, "kind"), s(r, "value"));
+        let path = match kind.as_str() {
+            "token" => format!("s/{name}"),
+            "username" => format!("u/{}", name.to_lowercase()),
+            _ => format!("c/{}", name.to_lowercase()),
+        };
+        if path.len() <= 191 && seen.insert(path.clone()) {
+            b.add("retired", vals![path, n(r, "user_id").unwrap_or(0), n(r, "retired_at").unwrap_or(0)]);
         }
         Ok(())
     })?;
@@ -615,6 +753,11 @@ fn tracker(c: &Connection, b: &mut Batch, report: &mut Report, names: &Names) ->
         }
         Ok(())
     })?;
+    let mut closed = HashSet::new();
+    each(c, "SELECT user_id, month FROM distrakt_months WHERE closed = 1", |r| {
+        closed.insert((n(r, "user_id"), s(r, "month")));
+        Ok(())
+    })?;
     let mut seen = HashSet::new();
     each(c, "SELECT * FROM distrakt_month_records", |r| {
         let (Some(t), Some(month)) =
@@ -633,10 +776,11 @@ fn tracker(c: &Connection, b: &mut Batch, report: &mut Report, names: &Names) ->
         if seen.insert((person, month, t, season, kind)) {
             // The old form came wrapped in the backticks that the layout now supplies.
             let note = s(r, "abandoned_form").trim_matches('`').to_string();
-            b.add(
-                "month_line",
-                vals![person, month, t, season, kind, n(r, "watched"), n(r, "total"), note, n(r, "created_at").unwrap_or(0)],
-            );
+            // Counts of premieres were only filled in when a month ended. Before that they were 0,
+            // which would otherwise be taken for the final count.
+            let counted = !["new", "returning"].contains(&kind) || closed.contains(&(person, s(r, "month"))) && n(r, "total") > Some(0);
+            let (watched, total) = if counted { (n(r, "watched"), n(r, "total")) } else { (None, None) };
+            b.add("month_line", vals![person, month, t, season, kind, watched, total, note, n(r, "created_at").unwrap_or(0)]);
         }
         Ok(())
     })?;
@@ -676,7 +820,7 @@ fn boards(c: &Connection, b: &mut Batch, report: &mut Report, names: &Names) -> 
         };
         let at = place.entry((list, 0)).and_modify(|p| *p += 1).or_insert(0);
         let id = ids::next();
-        b.add("tier", vals![id, list, label, s(r, "colour"), *at]);
+        b.add("tier", vals![id, list, label, s(r, "colour"), *at, None::<i64>, ""]);
         tiers.insert(n(r, "id"), (list, id));
         Ok(())
     })?;
@@ -725,5 +869,12 @@ mod tests {
     fn names_from_web_addresses_are_unescaped() {
         assert_eq!(unescape("esc%C3%A0ndalo"), "escàndalo");
         assert_eq!(unescape("100%"), "100%");
+    }
+
+    #[test]
+    fn titles_without_a_name_get_one_from_their_address() {
+        assert_eq!(stand_in(&json!({"trakt_slug": "drop-dead-fred-1991"}), ""), ("Drop Dead Fred".into(), Some(1991)));
+        assert_eq!(stand_in(&json!({"simkl_slug": "élite"}), ""), ("Élite".into(), None));
+        assert_eq!(stand_in(&json!({}), "movie:tmdb:12"), ("Untitled (12)".into(), None));
     }
 }

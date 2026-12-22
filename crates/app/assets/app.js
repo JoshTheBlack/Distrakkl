@@ -57,6 +57,9 @@
         copy.textContent = 'Copied';
       } catch { from.select?.(); say('Copying isn’t allowed here. Select the text and copy it yourself.', true); }
     }
+    // Only the browser knows which time zone this device keeps.
+    const here = e.target.closest('[data-here]');
+    if (here) here.closest('form').elements[here.dataset.here].value = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const key = e.target.closest('[data-passkey]');
     if (key) { e.preventDefault(); passkey(key); }
   });

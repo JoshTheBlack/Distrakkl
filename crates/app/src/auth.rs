@@ -543,7 +543,8 @@ impl App {
         let base: String = if handle.trim().is_empty() { &name } else { handle }.trim().to_lowercase().chars().take(80).collect();
         let taken = self.db.count("SELECT COUNT(*) FROM person WHERE handle = ?", &vals![&base]).await? > 0;
         let handle = if taken { format!("{base}-{}", id % 100_000) } else { base };
-        let zone = if jiff::tz::TimeZone::get(zone).is_ok() { zone } else { "UTC" };
+        let usual = self.setting("zone");
+        let zone = if jiff::tz::TimeZone::get(zone).is_ok() { zone } else { usual.as_deref().unwrap_or("UTC") };
         let prefs = serde_json::to_string(&Prefs::fresh()).unwrap_or_default();
         Ok((
             id,
@@ -719,6 +720,22 @@ impl Posted {
 }
 
 // ---- Pages ----
+
+/// Reads a form with a file in it. The usual check can't read that kind, so it's done here.
+/// Returns the other fields and the file.
+pub async fn upload(app: &App, headers: &HeaderMap, u: &User, mut form: axum::extract::Multipart) -> Res<(Fields, Vec<u8>)> {
+    let bad = |e: axum::extract::multipart::MultipartError| Fail::bad("The file didn't arrive whole. It can be up to 20 MB.").detail(e);
+    let (mut fields, mut file) = (vec![], vec![]);
+    while let Some(f) = form.next_field().await.map_err(bad)? {
+        match (f.name().unwrap_or("").to_string(), f.file_name().is_some()) {
+            (_, true) => file = f.bytes().await.map_err(bad)?.to_vec(),
+            (name, false) => fields.push((name, f.text().await.map_err(bad)?)),
+        }
+    }
+    let fields = Fields(fields);
+    check_csrf(app, headers, u, fields.get("csrf"))?;
+    Ok((fields, file))
+}
 
 #[derive(Deserialize)]
 pub struct Next {

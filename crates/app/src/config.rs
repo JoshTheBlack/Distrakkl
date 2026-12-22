@@ -11,7 +11,10 @@ use url::Url;
 pub struct Config {
     pub app_url: Url,
     pub app_key: String,
+    /// What the previous version sealed its secrets with.
     pub old_keys: Vec<String>,
+    /// Earlier values of APP_KEY, while saved secrets move to the present one.
+    pub past_keys: Vec<String>,
     pub port: u16,
     pub data_dir: String,
     pub database_url: String,
@@ -105,6 +108,10 @@ impl Config {
             .flatten()
             .flat_map(|k| k.split(',').map(String::from).collect::<Vec<_>>())
             .collect();
+        let past_keys: Vec<String> = var("APP_KEY_PREVIOUS")?.iter().flat_map(|k| k.split(',')).map(|k| k.trim().to_string()).collect();
+        if past_keys.iter().any(|k| k.len() < 32) {
+            return Err("APP_KEY_PREVIOUS must be the whole of the earlier key.".into());
+        }
         let s3 = match var("S3_URL")? {
             Some(u) => Some(S3 {
                 bucket: address("S3_URL", &u)?,
@@ -122,6 +129,7 @@ impl Config {
             invites: if oidc.is_some() { invites(https)? } else { None },
             rehearsal: var("REHEARSAL")?.as_deref() == Some("true"),
             old_keys: old,
+            past_keys,
             app_url,
             app_key,
             oidc,

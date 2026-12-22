@@ -41,7 +41,8 @@ fn facts(m: &Value) -> Facts {
         poster: poster(&m["poster"]),
         runtime: s(&m["runtime"]).trim_end_matches('m').parse().ok(),
         rating: ["simkl", "imdb", "mal"].iter().find_map(|k| m["ratings"][k]["rating"].as_f64()).map(|r| (r * 10.0) as i64),
-        popularity: None,
+        imdb: m["ratings"]["imdb"]["rating"].as_f64().map(|r| (r * 10.0).round() as i64).filter(|r| *r > 0),
+        ..Facts::default()
     }
 }
 
@@ -91,6 +92,7 @@ pub fn read(file: &Value, anime: bool, films: bool) -> Vec<Found> {
             },
             name: Some(s(&ep["title"])).filter(|t| !t.starts_with("Episode ")).unwrap_or_default(),
             runtime: n(&ep["runtime"]),
+            rating: None,
         });
     }
     out

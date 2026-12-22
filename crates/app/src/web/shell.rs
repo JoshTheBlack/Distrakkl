@@ -7,6 +7,8 @@ use maud::{DOCTYPE, Html, html};
 /// htmx with every option that could run code from a page, or leave copies behind, switched off.
 const HTMX: &str = r#"{"allowEval":false,"allowScriptTags":false,"selfRequestsOnly":true,"historyCacheSize":0,"refreshOnHistoryMiss":true,"includeIndicatorStyles":false,"scrollBehavior":"auto"}"#;
 
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Which part of the app a page belongs to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum At {
@@ -52,13 +54,17 @@ pub fn page(app: &App, u: &User, title: &str, at: At, width: &str, body: Html) -
                     a href="/ranker" aria-current=[here(At::Ranker)] { "Ranker" }
                 }
                 div.end {
-                    form action="/search" role="search" { input type="search" name="q" placeholder="Find a title" aria-label="Find a title" maxlength="100"; }
+                    form.search action="/search" role="search" {
+                        input type="search" name="q" placeholder="Find a title" aria-label="Find a title" maxlength="100" autocomplete="off" hx-get="/search/quick" hx-trigger="input changed delay:200ms" hx-target="next .lines" hx-sync="this:replace";
+                        ul.lines tabindex="-1" {}
+                    }
                     details.menu {
-                        summary aria-label="Your menu" { (avatar(u.picture.as_deref(), &u.name)) }
+                        summary aria-label="Your menu" .unread[u.prefs.news != VERSION] { (avatar(u.picture.as_deref(), &u.name)) }
                         div {
                             span.faint { (u.name) }
                             a href="/account" { "Your account" }
                             @if u.admin { a href="/admin" { "Administration" } }
+                            a href="/news" { "What's new" @if u.prefs.news != VERSION { " " span.tag.gold { "New" } } }
                             a href="/api/docs" { "API" }
                             form method="post" action="/logout" { (csrf(u)) button { "Sign out" } }
                         }
@@ -93,7 +99,7 @@ fn credits() -> Html {
 }
 
 /// A page for someone who isn't signed in.
-fn outside(title: &str, body: Html) -> Html {
+pub fn outside(title: &str, body: Html) -> Html {
     document(
         title,
         "",
@@ -147,6 +153,11 @@ pub fn avatar(picture: Option<&str>, name: &str) -> Html {
             None => span.avatar aria-hidden="true" { (name.chars().next().unwrap_or('?').to_uppercase()) },
         }
     }
+}
+
+/// Every time zone, for the fields that ask for one.
+pub fn zones() -> Html {
+    html! { datalist id="zones" { @for z in jiff::tz::db().available() { option value=(z) {} } } }
 }
 
 /// A form that is one button.

@@ -70,7 +70,7 @@ impl App {
         let u = self.user(r.int(1)).await?.ok_or_else(|| Fail::missing("person"))?;
         let (kind, filter) = parse_query(r.text(3))?;
         // A little of the past stays, so that yesterday evening doesn't vanish overnight.
-        let q = Ask { kind, from: u.today() - 30, to: u.today() + if kind == Kind::All { 30 } else { 180 }, filter, hidden: false };
+        let q = Ask::new(kind, u.today() - 30, u.today() + if kind == Kind::All { 30 } else { 180 }, filter);
         let mut found = self.calendar(&u, &q).await?;
         found.cards.truncate(MOST);
         let entries: Vec<ics::Entry> = found

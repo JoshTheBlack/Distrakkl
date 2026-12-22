@@ -1,0 +1,33 @@
+# What's new
+
+## 2.0.0
+
+Distrakkl has been rewritten from the ground up. Your shows, history, rankings, shared pages and settings come along; the README says how to move.
+
+### Signing in
+- **No more passwords.** You sign in with a passkey, or through your own sign-in provider if your administrator has set one up. An old password works once, to set up the new way.
+- **Invitations** are made from inside the app.
+
+### Calendar
+- **Filter by anything:** genre, language, country, network, age rating, status, kind of show, rating, keyword and service. The page says how many titles each choice leaves out.
+- **Watching and Hide** on every title. Watching puts it on your Distrakt, and films on Intend to watch.
+- **See what changed** since you last looked, month by month.
+- **Subscribe** to any calendar from Google Calendar, Apple Calendar or Outlook.
+
+### Distrakt
+- **Write posts your way.** Choose what goes in each post and how a line looks, and share that layout with others.
+- **Long posts are split** to fit Discord's limit.
+- **Your watchlist** at Trakt, Simkl or TMDB can follow what you mark as watching.
+
+### Ranker
+- **Several lists on a board,** each with tiers of its own that you drag into order.
+- **Help me rank** finds a title's place with a few questions.
+- **Start from your ratings** at Trakt, Simkl or TMDB.
+
+### Emails
+- **Ask for your week or your posts by email,** if your administrator has set up email.
+
+### For those who run it
+- **Smaller and faster:** a 20 MB image that needs about 15 MB of memory.
+- **PostgreSQL, MySQL and MariaDB** work as well as SQLite, and uploads can go to S3 storage.
+- **An API** that can do everything the pages can.

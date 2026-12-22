@@ -77,14 +77,23 @@ impl Db {
     /// limit on values allows, and each group is its own batch: this is for refillable data,
     /// not for changes that must land together.
     pub async fn upsert_many(&self, table: &str, keys: &[&str], columns: &[&str], rows: Vec<Vec<Val>>) -> Result<(), Error> {
+        for step in self.upserts(table, keys, columns, rows) {
+            self.run(step).await?;
+        }
+        Ok(())
+    }
+
+    /// The same as statements, for putting in a batch of your own. No two rows may have one key.
+    pub fn upserts(&self, table: &str, keys: &[&str], columns: &[&str], rows: Vec<Vec<Val>>) -> Vec<Stmt> {
         let per = (self.max_values() / columns.len()).clamp(1, 500);
         let mut rows = rows.into_iter().peekable();
+        let mut out = vec![];
         while rows.peek().is_some() {
             let group: Vec<_> = rows.by_ref().take(per).collect();
             let sql = self.dialect().upsert(table, keys, columns, group.len());
-            self.run(Stmt::new(sql, group.into_iter().flatten().collect::<Vec<_>>())).await?;
+            out.push(Stmt::new(sql, group.into_iter().flatten().collect::<Vec<_>>()));
         }
-        Ok(())
+        out
     }
 
     /// Creates any missing tables and indexes.

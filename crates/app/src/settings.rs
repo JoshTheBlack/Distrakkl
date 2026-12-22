@@ -8,7 +8,7 @@ use crate::{
     error::{Fail, Res},
     net::Names,
 };
-use distrakkl_store::vals;
+use distrakkl_store::{Stmt, Val, vals};
 use serde::Serialize;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -101,8 +101,29 @@ pub const SETTINGS: &[Setting] = &[
         "Country for film dates",
         "Two letters, such as US. Films show this country's cinema date where one is known.",
     )),
+    rare(s(
+        "titles",
+        "tmdb_language",
+        Kind::Text,
+        "Language of names and descriptions",
+        "As TMDB writes it, such as en-US, de-DE or pt-BR. English when it's empty. Titles take a few days to change.",
+    )),
+    rare(s(
+        "titles",
+        "no_simkl_calendar",
+        Kind::Switch,
+        "Don't use Simkl's calendar",
+        "What it already told the app stays until it's out of date.",
+    )),
+    rare(s("titles", "zone", Kind::Text, "Time zone for new people", "Such as Europe/London. Used until someone picks their own.")),
     s("content", "never_genres", Kind::List, "Genres", "Such as: news, talk-show, soap."),
-    s("content", "never_languages", Kind::List, "Languages", "Two-letter codes, such as: hi, zh, ru."),
+    s(
+        "content",
+        "never_languages",
+        Kind::List,
+        "Languages",
+        "Two-letter codes, such as: hi, zh, ru. Write unknown for titles that don't say.",
+    ),
     s(
         "content",
         "only_languages",
@@ -110,7 +131,13 @@ pub const SETTINGS: &[Setting] = &[
         "Only these languages",
         "When this is filled in, titles in every other language are left out.",
     ),
-    s("content", "never_countries", Kind::List, "Countries", "Two-letter codes, such as: in, cn, tr."),
+    s(
+        "content",
+        "never_countries",
+        Kind::List,
+        "Countries",
+        "Two-letter codes, such as: in, cn, tr. Write unknown for titles that don't say.",
+    ),
     s(
         "content",
         "never_without_poster",
@@ -118,6 +145,30 @@ pub const SETTINGS: &[Setting] = &[
         "Leave out titles without a poster",
         "They are nearly always obscure or incomplete. One that gains a poster is picked up later.",
     ),
+    s("content", "never_ages", Kind::List, "Age ratings", "American ones, such as: tv-y, tv-y7, nc-17. Write unknown for unrated titles."),
+    s("content", "never_forms", Kind::List, "Kinds of show", "Of: scripted, miniseries, documentary, reality, talk-show, news, video."),
+    s("content", "never_keywords", Kind::List, "Keywords", "TMDB's, such as: christmas, wrestling."),
+    s(
+        "content",
+        "never_incomplete",
+        Kind::Switch,
+        "Leave out titles that hardly say anything",
+        "Those missing at least two of country, language and poster.",
+    ),
+    rare(s(
+        "content",
+        "never_single",
+        Kind::Switch,
+        "Leave out titles only one service lists",
+        "Useful with Trakt set up as well. With fewer services this leaves out much more.",
+    )),
+    rare(s(
+        "content",
+        "never_without_network",
+        Kind::Switch,
+        "Leave out shows that only TMDB lists, without a network",
+        "Mostly web series that people added themselves.",
+    )),
     s("libraries", "sonarr_url", Kind::Address, "Sonarr address", "Such as http://192.168.1.10:8989."),
     s("libraries", "sonarr_api_key", Kind::Secret, "Sonarr key", "In Sonarr, under Settings, General."),
     s("libraries", "sonarr_profile", Kind::Text, "Sonarr quality profile", "Its name. Leave it empty for the first one."),
@@ -126,6 +177,13 @@ pub const SETTINGS: &[Setting] = &[
     s("libraries", "radarr_api_key", Kind::Secret, "Radarr key", "In Radarr, under Settings, General."),
     s("libraries", "radarr_profile", Kind::Text, "Radarr quality profile", "Its name. Leave it empty for the first one."),
     s("libraries", "radarr_folder", Kind::Text, "Radarr folder", "The root folder new films go to. Leave it empty for the first one."),
+    s(
+        "libraries",
+        "radarr_available",
+        Kind::Text,
+        "When Radarr may look for a film",
+        "One of: released, inCinemas, announced. Leave it empty for released.",
+    ),
     s("libraries", "seer_url", Kind::Address, "Seerr address", "Such as http://192.168.1.10:5055."),
     s("libraries", "seer_api_key", Kind::Secret, "Seerr key", "In Seerr, under Settings, General."),
     s("email", "smtp_host", Kind::Text, "Mail server", "Such as smtp.mailgun.org. Leave it empty to send no email at all."),
@@ -155,7 +213,7 @@ pub fn find(name: &str) -> Option<&'static Setting> {
     SETTINGS.iter().find(|s| s.name == name)
 }
 
-fn purpose(name: &str) -> String {
+pub fn purpose(name: &str) -> String {
     format!("setting/{name}")
 }
 
@@ -172,6 +230,14 @@ fn check(s: &Setting, value: &str) -> Res<String> {
     }
     if v.is_empty() {
         return Ok(String::new());
+    }
+    match s.name {
+        "radarr_available" if !crate::libraries::AVAILABLE.iter().any(|a| a.0 == v) => {
+            return no("write released, inCinemas or announced.");
+        }
+        "zone" if jiff::tz::TimeZone::get(v).is_err() => return no("that isn't a time zone the app knows, such as Europe/London."),
+        "tmdb_language" if !(v.len() <= 10 && v.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')) => return no("write it as en-US."),
+        _ => {}
     }
     match s.kind {
         Kind::Address => match url::Url::parse(v) {
@@ -201,6 +267,38 @@ impl App {
 
     pub fn setting(&self, name: &str) -> Option<String> {
         self.settings().get(name).cloned()
+    }
+
+    /// Seals everything again that was sealed with an earlier key, so that key is no longer needed.
+    pub async fn renew_secrets(&self) -> Res<usize> {
+        let mut steps = vec![];
+        let mut renew = |purpose: &str, sealed: &str, sql: &'static str, key: &[Val]| {
+            if let Some(new) = self.vault.renew(purpose, sealed) {
+                steps.push(Stmt::new(sql, [vec![new.into()], key.to_vec()].concat()));
+            }
+        };
+        for r in self.db.rows("SELECT name, value FROM setting", &[]).await? {
+            if find(r.text(0)).is_some_and(|s| s.kind == Kind::Secret) {
+                renew(&purpose(r.text(0)), r.text(1), "UPDATE setting SET value = ? WHERE name = ?", &vals![r.text(0)]);
+            }
+        }
+        for r in self.db.rows("SELECT person, service, secret FROM link WHERE secret <> ''", &[]).await? {
+            let key = vals![r.int(0), r.text(1)];
+            // A service people watch on, or a server of their own: the two are named differently.
+            for what in ["link", "library"] {
+                let purpose = format!("{what}/{}/{}", r.int(0), r.text(1));
+                renew(&purpose, r.text(2), "UPDATE link SET secret = ? WHERE person = ? AND service = ?", &key);
+            }
+        }
+        for r in self.db.rows("SELECT hash, tokens FROM session", &[]).await? {
+            renew("session", r.text(1), "UPDATE session SET tokens = ? WHERE hash = ?", &vals![r.text(0)]);
+        }
+        for r in self.db.rows("SELECT id, body FROM mail", &[]).await? {
+            renew("mail", r.text(1), "UPDATE mail SET body = ? WHERE id = ?", &vals![r.int(0)]);
+        }
+        let n = steps.len();
+        self.db.batch(&steps).await?;
+        Ok(n)
     }
 
     pub async fn load_settings(&self) -> Res<()> {
@@ -292,6 +390,7 @@ const FEEDS: &[(&[&str], &[&str])] = &[
         &["region", "never_genres", "never_languages", "only_languages", "never_countries", "never_without_poster"],
         &["Simkl calendar", "Trakt calendar", "TMDB calendar"],
     ),
+    (&["no_simkl_calendar"], &["Simkl calendar"]),
 ];
 
 #[cfg(test)]
@@ -308,6 +407,8 @@ mod tests {
         assert!(f("mail_from", "a@b.test\nBcc: x@y.test").is_err());
         assert_eq!(f("never_without_poster", "on").as_deref(), Ok("yes"));
         assert!(f("smtp_port", "99999").is_err());
+        assert!(f("zone", "Mars/Base").is_err() && f("zone", "Europe/London").is_ok());
+        assert!(f("tmdb_language", "en&x=1").is_err());
     }
 
     #[test]

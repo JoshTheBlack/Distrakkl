@@ -2,4 +2,5 @@
 *
 !Cargo.toml
 !Cargo.lock
+!CHANGELOG.md
 !crates

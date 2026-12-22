@@ -31,7 +31,8 @@ pub fn facts(t: &Value) -> Facts {
         poster: if image.is_empty() || image.starts_with("http") { image } else { format!("https://{image}") },
         runtime: n(&t["runtime"]),
         rating: t["rating"].as_f64().filter(|_| n(&t["votes"]).unwrap_or(0) > 4).map(|r| (r * 10.0).round() as i64),
-        popularity: None,
+        age: Some(s(&t["certification"]).to_lowercase()).filter(|a| a != "nr").unwrap_or_default(),
+        ..Facts::default()
     }
 }
 
@@ -63,6 +64,7 @@ fn read(items: &[Value]) -> Vec<Found> {
             },
             name: Some(s(&ep["title"])).filter(|t| !t.starts_with("Episode ")).unwrap_or_default(),
             runtime: n(&ep["runtime"]),
+            rating: None,
         });
     }
     out

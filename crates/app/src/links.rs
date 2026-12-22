@@ -111,6 +111,14 @@ fn purpose(person: i64, service: Service) -> String {
     format!("link/{person}/{}", service.name())
 }
 
+/// The address of a picture, if the service keeps it itself. Either may name any address at all,
+/// such as at whoever someone signed up with, and those aren't fetched.
+fn own_picture(service: Service, address: &str) -> Option<url::Url> {
+    let host = if service == Service::Trakt { "media.trakt.tv" } else { "simkl.in" };
+    let url = url::Url::parse(address).ok()?;
+    (url.scheme() == "https" && url.host_str() == Some(host) && url.port().is_none()).then_some(url)
+}
+
 impl App {
     fn client(&self, service: Service) -> Res<(String, String)> {
         let get = |what: &str| self.setting(&format!("{}_client_{what}", service.name()));
@@ -286,6 +294,31 @@ impl App {
         Ok((id, name))
     }
 
+    /// Takes over someone's picture from a service they've linked.
+    pub async fn picture_from(&self, u: &User, service: Service) -> Res<()> {
+        if self.cfg.rehearsal {
+            return Err(Fail::bad("Linked accounts aren't used on a rehearsal copy."));
+        }
+        let login = self.login_for(u.id, service).await?;
+        let v: Value = match service {
+            Service::Trakt => crate::sources::json(self.trakt("users/settings", &[], Some(&login)).await?, "Trakt").await?,
+            Service::Simkl => self.simkl("users/settings", &[], &login).await?,
+            Service::Tmdb => return Err(Fail::bad("TMDB doesn't share pictures.")),
+        };
+        let at = if service == Service::Trakt { &v["user"]["images"]["avatar"]["full"] } else { &v["user"]["avatar"] };
+        let none = || Fail::bad(format!("{} has no picture of yours that can be used here. You can upload one instead.", service.label()));
+        let url = own_picture(service, &s(at)).ok_or_else(none)?;
+        let mut r = self.net.trusted().get(url).send().await.map_err(|e| none().detail(e.without_url()))?;
+        let mut body = vec![];
+        while let Some(part) = r.chunk().await.map_err(|e| none().detail(e.without_url()))? {
+            body.extend_from_slice(&part);
+            if body.len() > 5 << 20 {
+                return Err(none());
+            }
+        }
+        self.set_picture(u, body).await
+    }
+
     /// A login that works right now, renewed first if it is about to end.
     pub async fn login_for(&self, person: i64, service: Service) -> Res<String> {
         // One at a time: a service may accept each renewal only once, and renewing twice at the
@@ -370,5 +403,25 @@ impl App {
         }
         self.record(&u.name, &format!("unlinked {}", service.label())).await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pictures_are_only_fetched_from_the_service_itself() {
+        assert!(own_picture(Service::Trakt, "https://media.trakt.tv/a.png").is_some());
+        assert!(own_picture(Service::Simkl, "https://simkl.in/avatars/1.jpg").is_some());
+        for bad in [
+            "http://media.trakt.tv/a.png",
+            "https://media.trakt.tv@evil.test/a.png",
+            "https://media.trakt.tv:8443/a",
+            "https://simkl.in/a",
+            "",
+        ] {
+            assert!(own_picture(Service::Trakt, bad).is_none(), "{bad}");
+        }
     }
 }

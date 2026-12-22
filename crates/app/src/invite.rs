@@ -172,7 +172,7 @@ impl App {
                 self.cfg.link("/"),
                 i.days
             );
-            return self.queue_mail(&Mail { to: email.into(), subject: "Your invitation to Distrakkl".into(), body }).await;
+            return self.queue_mail(&Mail { to: email.into(), subject: "Your invitation to Distrakkl".into(), body, stop: None }).await;
         }
         if i.provider != Provider::Authentik {
             return Err(Fail::bad("Set up email in the settings first."));

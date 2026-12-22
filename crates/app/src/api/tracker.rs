@@ -4,6 +4,7 @@ use super::{Answer, Asked, Body, DONE, Done, month_of};
 use crate::{
     App,
     auth::KeyUser,
+    backup::Tracker,
     distrakt::{Month, Written},
     error::Fail,
 };
@@ -24,6 +25,8 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(posts))
         .routes(routes!(change))
         .routes(routes!(drop_line))
+        .routes(routes!(fill))
+        .routes(routes!(back_up, restore))
         .routes(routes!(layout, save_layout, usual_layout))
 }
 
@@ -71,8 +74,12 @@ enum What {
     Resume,
     /// File a finished season under the month it was finished in, although that has no record.
     File,
-    /// Mark the next episode as seen. Only without linked accounts.
+    /// Mark the next episode as seen.
     SawNext,
+    /// Leave the question about it for next month.
+    NotNow,
+    /// Write it down as finished in `month`, which has to be over.
+    FinishedIn,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -81,8 +88,12 @@ struct Change {
     what: What,
     title: i64,
     season: i64,
-    /// Only for resume: the month you gave up on it in. This month when left out.
+    /// For resume, the month you gave up on it in: this month when left out. For finished-in, the
+    /// month to write it under.
     month: Option<String>,
+    /// Only for watch-again: the day you started, such as 2026-12-01. When left out, what you saw
+    /// since you finished it counts.
+    since: Option<String>,
 }
 
 /// Do something with a season on your list.
@@ -92,13 +103,25 @@ async fn change(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Body(c): Body<
     match c.what {
         What::Track => app.watch(&u, t, Some(s), true).await?,
         What::Drop => app.drop_season(&u, t, s).await?,
-        What::WatchAgain => app.watch_again(&u, t, s, None).await?,
+        What::WatchAgain => {
+            let since = c.since.as_deref().map(super::day_of).transpose()?.map(|d| day::begins(d, &u.zone));
+            app.watch_again(&u, t, s, since).await?
+        }
         What::Abandon => app.abandon(&u, t, s).await?,
         What::Resume => app.resume(&u, c.month.as_deref().map_or(Ok(day::month_of(u.today())), month_of)?, t, s).await?,
         What::File => app.file(&u, t, s).await?,
         What::SawNext => app.saw_next(&u, t, s).await?,
+        What::NotNow => app.not_now(&u, t, s).await?,
+        What::FinishedIn => app.file_in(&u, t, s, month_of(c.month.as_deref().unwrap_or(""))?).await?,
     }
     DONE
+}
+
+/// Add to a month that is over what your watch history says you finished and started in it. The
+/// answer is how many lines that made.
+#[utoipa::path(post, path = "/api/v1/months/{month}/fill", tag = "Distrakt", responses((status = 200, body = usize)))]
+async fn fill(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(m): Path<String>) -> Answer<usize> {
+    Ok(Json(app.fill(&u, month_of(&m)?).await?))
 }
 
 /// Remove one line from a month's record. `part` is new, returning, completed, abandoned or movies.
@@ -115,6 +138,19 @@ async fn drop_line(
     DONE
 }
 
+/// Your list, every month's record, what you've watched and hidden, and how your posts look.
+#[utoipa::path(get, path = "/api/v1/tracker/backup", tag = "Distrakt", responses((status = 200, body = Tracker)))]
+async fn back_up(State(app): State<Arc<App>>, KeyUser(u): KeyUser) -> Answer<Tracker> {
+    Ok(Json(app.back_up_tracker(&u).await?))
+}
+
+/// Replace all of that by a backup. What is read from linked accounts stays. The answer names
+/// titles that couldn't be found.
+#[utoipa::path(put, path = "/api/v1/tracker/backup", tag = "Distrakt", request_body = Tracker, responses((status = 200, body = Vec<String>)))]
+async fn restore(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Body(t): Body<Tracker>) -> Answer<Vec<String>> {
+    Ok(Json(app.restore_tracker(&u, &t).await?))
+}
+
 /// How your posts are written.
 #[utoipa::path(get, path = "/api/v1/layout", tag = "Distrakt", responses((status = 200, body = Object)))]
 async fn layout(KeyUser(u): KeyUser) -> Json<Layout> {
@@ -124,18 +160,13 @@ async fn layout(KeyUser(u): KeyUser) -> Json<Layout> {
 /// Change how your posts are written: send back what reading it gives, with your changes.
 #[utoipa::path(put, path = "/api/v1/layout", tag = "Distrakt", request_body = Object, responses((status = 204)))]
 async fn save_layout(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Body(l): Body<Layout>) -> Done {
-    l.check().map_err(Fail::bad)?;
-    let mut p = u.prefs.clone();
-    p.layout = Some(l).filter(|l| *l != Layout::default());
-    app.save_prefs(&u, &p).await?;
+    app.save_layout(&u, l).await?;
     DONE
 }
 
 /// Write your posts the usual way again.
 #[utoipa::path(delete, path = "/api/v1/layout", tag = "Distrakt", responses((status = 204)))]
 async fn usual_layout(State(app): State<Arc<App>>, KeyUser(u): KeyUser) -> Done {
-    let mut p = u.prefs.clone();
-    p.layout = None;
-    app.save_prefs(&u, &p).await?;
+    app.save_layout(&u, Layout::default()).await?;
     DONE
 }

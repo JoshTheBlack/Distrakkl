@@ -4,19 +4,21 @@ use super::{Address, Answer, Asked, Body, DONE, Done, Made, Said, day_of, month_
 use crate::{
     App,
     auth::KeyUser,
-    calendar::{Ask, Found, Mark, View, parse_query},
+    calendar::{Ask, Found, Kind, Mark, Tally, View, parse_query},
     distrakt::Details,
+    distrakt::Viewing,
     error::{ApiFail, Fail},
     feeds::Feed,
-    libraries::{Kind as Library, Standing},
-    lookup::Extras,
-    shares::{Feature, Share},
+    libraries::{Kind as Library, Sent, Standing},
+    lookup::{Extras, Quick},
+    shares::{Feature, Page, Share},
     titles::Title,
 };
 use axum::{
     Json,
     extract::{Path, RawQuery, State},
 };
+use distrakkl_rules::day;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use utoipa::{IntoParams, ToSchema};
@@ -26,12 +28,14 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
     OpenApiRouter::new()
         .routes(routes!(calendar))
         .routes(routes!(networks))
+        .routes(routes!(counts))
         .routes(routes!(views, save_view))
         .routes(routes!(remove_view))
         .routes(routes!(feeds, make_feed))
         .routes(routes!(remove_feed))
         .routes(routes!(shares, make_share))
-        .routes(routes!(remove_share))
+        .routes(routes!(change_share, remove_share))
+        .routes(routes!(move_share))
         .routes(routes!(could_feature, feature))
         .routes(routes!(share_in_posts, share_not_in_posts))
         .routes(routes!(search))
@@ -40,8 +44,11 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(fetch_season))
         .routes(routes!(mark))
         .routes(routes!(saw, unsaw))
+        .routes(routes!(viewings))
+        .routes(routes!(quick))
         .routes(routes!(standings))
         .routes(routes!(send_to))
+        .routes(routes!(send_all))
 }
 
 /// Values can be several with commas between them. One with a minus in front is left out instead.
@@ -61,6 +68,30 @@ struct CalendarQuery {
     /// Such as `us,gb`.
     country: Option<String>,
     network: Option<String>,
+    /// Such as `returning,-ended`.
+    status: Option<String>,
+    /// American age ratings, such as `-tv-y,-g`. Unrated titles are `unknown`.
+    age: Option<String>,
+    /// What kind of show: scripted, miniseries, documentary, reality, talk-show, news or video.
+    form: Option<String>,
+    /// TMDB's keywords.
+    keyword: Option<String>,
+    /// Which of tmdb, simkl and trakt list it.
+    service: Option<String>,
+    /// For films: the countries whose release dates count, such as `us,gb`.
+    market: Option<String>,
+    /// For films: limited, cinema, digital, disc or tv.
+    release: Option<String>,
+    /// `yes` leaves out titles missing two of country, language and poster.
+    whole: Option<String>,
+    /// `yes` leaves out titles only one service lists.
+    shared: Option<String>,
+    /// `yes` leaves out shows that only TMDB lists and that have no network.
+    placed: Option<String>,
+    /// `yes` gives only what you're watching.
+    mine: Option<String>,
+    /// A moment. What was first listed after it is marked as new.
+    since: Option<i64>,
     /// `yes` leaves out titles without a poster.
     poster: Option<String>,
     /// `yes` leaves out films hardly anyone has heard of.
@@ -79,14 +110,21 @@ async fn calendar(State(app): State<Arc<App>>, KeyUser(u): KeyUser, RawQuery(raw
     let get = |name: &str| url::form_urlencoded::parse(raw.as_bytes()).find(|p| p.0 == name).map(|p| p.1.into_owned());
     let yes = |name: &str| get(name).is_some_and(|v| v == "yes");
     if yes("usual") {
-        filter = u.prefs.filter();
+        filter = u.prefs.usual(kind == Kind::Movies);
     }
     let from = get("from").map_or(Ok(u.today()), |d| day_of(&d))?;
     let to = get("to").map_or(Ok(from + 6), |d| day_of(&d))?;
     if to < from || to - from > 92 {
         return Err(ApiFail(Fail::bad("Ask for up to 93 days at once, the first one first.")));
     }
-    Ok(Json(app.calendar(&u, &Ask { kind, from, to, filter, hidden: yes("hidden") }).await?))
+    let since = get("since").and_then(|s| s.parse().ok());
+    Ok(Json(app.calendar(&u, &Ask { hidden: yes("hidden"), mine: yes("mine"), since, ..Ask::new(kind, from, to, filter) }).await?))
+}
+
+/// How many titles a month of one of your calendars had, on the days you looked at it.
+#[utoipa::path(get, path = "/api/v1/calendar/{kind}/{month}/counts", tag = "Calendar", params(("kind" = Kind, Path), ("month" = String, Path)), responses((status = 200, body = Vec<Tally>)))]
+async fn counts(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path((kind, month)): Path<(Kind, String)>) -> Answer<Vec<Tally>> {
+    Ok(Json(app.tallies(&u, kind, month_of(&month)?).await?))
 }
 
 /// The networks with the most on these weeks, for filtering by.
@@ -159,22 +197,39 @@ async fn shares(State(app): State<Arc<App>>, KeyUser(u): KeyUser) -> Answer<Vec<
 }
 
 #[derive(Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 struct NewShare {
-    /// What it shows, such as `kind=premieres&genre=-news`.
-    query: String,
     /// The end of its address. Without one it gets an address nobody can guess.
     #[serde(default)]
     ending: String,
-    /// Show only what you're watching.
     #[serde(default)]
-    only_mine: bool,
+    page: Page,
 }
 
-/// Share a page of your calendar with anyone who has its address.
+/// Share what you're watching with anyone who has the page's address.
 #[utoipa::path(post, path = "/api/v1/shares", tag = "Calendar", request_body = NewShare, responses((status = 200, body = Address)))]
 async fn make_share(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Body(s): Body<NewShare>) -> Answer<Address> {
-    Ok(Json(Address { address: app.make_share(&u, &s.query, &s.ending, s.only_mine).await? }))
+    Ok(Json(Address { address: app.make_share(&u, &s.page, &s.ending).await? }))
+}
+
+/// Change what a page shows. What you leave out goes back to how a new page starts.
+#[utoipa::path(put, path = "/api/v1/shares/{id}", tag = "Calendar", request_body = Page, responses((status = 204)))]
+async fn change_share(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(id): Path<i64>, Body(p): Body<Page>) -> Done {
+    app.change_share(&u, id, &p).await?;
+    DONE
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct Ending {
+    /// Without one it gets an address nobody can guess.
+    #[serde(default)]
+    ending: String,
+}
+
+/// Give a page another address. The old one stops working, and nobody else can take it.
+#[utoipa::path(put, path = "/api/v1/shares/{id}/address", tag = "Calendar", request_body = Ending, responses((status = 200, body = Address)))]
+async fn move_share(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(id): Path<i64>, Body(e): Body<Ending>) -> Answer<Address> {
+    Ok(Json(Address { address: app.move_share(&u, id, &e.ending).await? }))
 }
 
 /// Stop sharing a page.
@@ -243,6 +298,12 @@ async fn search(State(app): State<Arc<App>>, KeyUser(_u): KeyUser, Asked(w): Ask
     Ok(Json(Results { titles, note }))
 }
 
+/// Titles already here with these words in their name, at most 8, for suggestions while typing.
+#[utoipa::path(get, path = "/api/v1/search/quick", tag = "Titles", params(Words), responses((status = 200, body = Vec<Quick>)))]
+async fn quick(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Asked(w): Asked<Words>) -> Answer<Vec<Quick>> {
+    Ok(Json(app.quick(&u, &w.q).await?))
+}
+
 /// Everything about a title, with what you've seen of it.
 #[utoipa::path(get, path = "/api/v1/titles/{id}", tag = "Titles", responses((status = 200, body = Details)))]
 async fn details(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(id): Path<i64>) -> Answer<Details> {
@@ -296,15 +357,18 @@ struct Seen {
     /// Also every earlier episode of the season.
     #[serde(default)]
     up_to: bool,
-    /// The day you saw it. Now when left out.
+    /// The day you saw it. Now when both this and `at` are left out.
     on: Option<String>,
+    /// The moment you saw it, in seconds since 1970.
+    at: Option<i64>,
 }
 
-/// Mark something as seen here. Only for people who haven't linked Trakt or Simkl.
+/// Mark something as seen here. Linked accounts aren't told.
 #[utoipa::path(post, path = "/api/v1/titles/{id}/seen", tag = "Titles", request_body = Seen, responses((status = 204)))]
 async fn saw(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(id): Path<i64>, Body(s): Body<Seen>) -> Done {
-    let on = s.on.as_deref().map(day_of).transpose()?;
-    app.saw(&u, id, s.season, s.episode, s.up_to, on).await?;
+    // Noon, for a day without a time.
+    let on = s.on.as_deref().map(day_of).transpose()?.map(|d| day::begins(d, &u.zone) + 43_200);
+    app.saw(&u, id, s.season, s.episode, s.up_to, s.at.or(on)).await?;
     DONE
 }
 
@@ -313,14 +377,31 @@ async fn saw(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(id): Path<i6
 struct Which {
     #[serde(default)]
     season: i64,
+    /// All marks of the season when left out.
+    episode: Option<i64>,
+    /// Only the mark for this moment.
+    at: Option<i64>,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+struct What {
+    #[serde(default)]
+    season: i64,
     #[serde(default)]
     episode: i64,
 }
 
-/// Take such a mark back.
+/// Every time you saw an episode or film, latest first.
+#[utoipa::path(get, path = "/api/v1/titles/{id}/viewings", tag = "Titles", params(("id" = i64, Path), What), responses((status = 200, body = Vec<Viewing>)))]
+async fn viewings(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(id): Path<i64>, Asked(w): Asked<What>) -> Answer<Vec<Viewing>> {
+    Ok(Json(app.viewings(&u, id, w.season, w.episode).await?))
+}
+
+/// Take back marks made here.
 #[utoipa::path(delete, path = "/api/v1/titles/{id}/seen", tag = "Titles", params(Which), responses((status = 204)))]
 async fn unsaw(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(id): Path<i64>, Asked(w): Asked<Which>) -> Done {
-    app.unsaw(&u, id, w.season, w.episode).await?;
+    app.unsaw(&u, id, w.season, w.episode, w.at).await?;
     DONE
 }
 
@@ -334,4 +415,22 @@ async fn standings(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(id): P
 #[utoipa::path(post, path = "/api/v1/titles/{id}/servers/{kind}", tag = "Titles", params(("id" = i64, Path), ("kind" = Library, Path)), responses((status = 200, body = Said)))]
 async fn send_to(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path((id, kind)): Path<(i64, Library)>) -> Answer<Said> {
     Ok(Json(Said { said: app.send_to(&u, kind, id).await? }))
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct Several {
+    /// At most 300.
+    titles: Vec<i64>,
+}
+
+/// Send several titles to Sonarr, Radarr or Seerr. What it has already is left alone.
+#[utoipa::path(post, path = "/api/v1/servers/{kind}/titles", tag = "Titles", params(("kind" = Library, Path)), request_body = Several, responses((status = 200, body = Vec<Sent>)))]
+async fn send_all(
+    State(app): State<Arc<App>>,
+    KeyUser(u): KeyUser,
+    Path(kind): Path<Library>,
+    Body(s): Body<Several>,
+) -> Answer<Vec<Sent>> {
+    Ok(Json(app.send_all(&u, kind, &s.titles).await?))
 }

@@ -1,5 +1,6 @@
 mod api;
 mod auth;
+mod backup;
 mod calendar;
 mod config;
 mod crypto;
@@ -14,6 +15,7 @@ mod images;
 mod import;
 mod invite;
 mod jobs;
+mod letters;
 mod libraries;
 mod links;
 mod lookup;
@@ -23,6 +25,7 @@ mod passkey;
 mod people;
 mod pictures;
 mod ranker;
+mod ratings;
 mod settings;
 mod shares;
 mod sources;
@@ -85,6 +88,10 @@ pub struct App {
     usage: SyncMutex<HashMap<i64, (i64, u32)>>,
     /// The networks offered in the calendar's filter, and when they were counted.
     networks: SyncMutex<(i64, Arc<Vec<String>>)>,
+    /// Their logos, and when they were read.
+    logos: SyncMutex<(i64, Arc<HashMap<String, String>>)>,
+    /// Goes up whenever facts about titles are written.
+    pub written: AtomicI64,
 }
 
 /// Attached to a response whose page needs a browser rule loosened.
@@ -195,7 +202,7 @@ fn files(cfg: &Config) -> Result<Box<dyn storage::Files>, String> {
 
 async fn run() -> Result<(), String> {
     let cfg = Config::load()?;
-    let vault = Vault::new(&cfg.app_key);
+    let vault = Vault::new(&cfg.app_key).with_previous(&cfg.past_keys);
     let db = open(&cfg).await?;
     let port = cfg.port;
     let app = Arc::new(App {
@@ -222,8 +229,14 @@ async fn run() -> Result<(), String> {
         guesses: Default::default(),
         usage: Default::default(),
         networks: Default::default(),
+        logos: Default::default(),
+        written: AtomicI64::new(ids::now()),
     });
     let say = |f: error::Fail| format!("{} ({})", f.message, f.detail);
+    if app.vault.has_previous() {
+        let n = app.renew_secrets().await.map_err(say)?;
+        tracing::info!("{n} saved secrets moved to the new APP_KEY; APP_KEY_PREVIOUS can be removed");
+    }
     app.load_settings().await.map_err(say)?;
     app.first_run().await.map_err(say)?;
     if app.cfg.rehearsal {

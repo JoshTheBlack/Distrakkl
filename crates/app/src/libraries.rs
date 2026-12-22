@@ -15,7 +15,8 @@ use distrakkl_store::{Stmt, vals};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
+use tokio::task::JoinSet;
 use url::Url;
 use utoipa::ToSchema;
 
@@ -51,7 +52,7 @@ impl Kind {
         }
     }
 
-    fn takes(self, movie: bool) -> bool {
+    pub fn takes(self, movie: bool) -> bool {
         match self {
             Kind::Sonarr => !movie,
             Kind::Radarr => movie,
@@ -70,7 +71,17 @@ pub struct Server {
     pub profile: String,
     #[serde(default)]
     pub folder: String,
+    /// Only for Radarr: when a film may be fetched. `announced`, `inCinemas` or `released`.
+    #[serde(default)]
+    pub available: String,
 }
+
+/// What Radarr calls the moments from which it may look for a film.
+pub const AVAILABLE: &[(&str, &str)] = &[
+    ("released", "Once it's out digitally or on disc"),
+    ("inCinemas", "Once it's in cinemas"),
+    ("announced", "As soon as it's announced"),
+];
 
 struct Reach {
     kind: Kind,
@@ -92,6 +103,15 @@ pub struct Own {
     pub url: String,
     pub profile: String,
     pub folder: String,
+    pub available: String,
+}
+
+/// What became of a title that was sent along with others.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct Sent {
+    pub title: i64,
+    pub done: bool,
+    pub said: String,
 }
 
 /// Whether a server has a title.
@@ -169,6 +189,7 @@ impl App {
             key: get("api_key")?,
             profile: get("profile").unwrap_or_default(),
             folder: get("folder").unwrap_or_default(),
+            available: get("available").unwrap_or_default(),
         };
         Some(Reach { kind, server, trust: Trust::Admin })
     }
@@ -191,8 +212,43 @@ impl App {
         let mut out = vec![];
         for kind in Kind::ALL {
             if let Some(Reach { server, .. }) = self.own_server(u.id, kind).await? {
-                out.push(Own { kind, url: server.url, profile: server.profile, folder: server.folder });
+                out.push(Own { kind, url: server.url, profile: server.profile, folder: server.folder, available: server.available });
             }
+        }
+        Ok(out)
+    }
+
+    /// The kinds of server someone can send titles to.
+    pub async fn servers_of(&self, u: &User) -> Res<Vec<Kind>> {
+        let mut out = vec![];
+        for kind in Kind::ALL {
+            if self.server(u, kind).await?.is_some() {
+                out.push(kind);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Sends several titles, and says of each what became of it. One that fails doesn't stop the rest.
+    pub async fn send_all(self: &Arc<Self>, u: &User, kind: Kind, titles: &[i64]) -> Res<Vec<Sent>> {
+        if titles.len() > 300 {
+            return Err(Fail::bad("That's more than 300 titles at once."));
+        }
+        let mut out = vec![];
+        // A few at a time: the server looks each one up elsewhere, and is often a small machine.
+        for part in titles.chunks(4) {
+            let mut work = JoinSet::new();
+            for (i, title) in part.iter().copied().enumerate() {
+                let (app, u) = (self.clone(), u.clone());
+                work.spawn(async move { (i, title, app.send_to(&u, kind, title).await) });
+            }
+            let mut some = vec![];
+            while let Some(Ok((i, title, r))) = work.join_next().await {
+                let (done, said) = r.map_or_else(|f| (false, f.message), |s| (true, s));
+                some.push((i, Sent { title, done, said }));
+            }
+            some.sort_by_key(|s| s.0);
+            out.extend(some.into_iter().map(|s| s.1));
         }
         Ok(out)
     }
@@ -231,6 +287,9 @@ impl App {
             if v.len() > 500 || v.contains(char::is_control) {
                 return Err(Fail::bad("One of those is too long, or has a line break in it."));
             }
+        }
+        if !server.available.is_empty() && !AVAILABLE.iter().any(|a| a.0 == server.available) {
+            return Err(Fail::bad("Films can be fetched once they are announced, inCinemas or released."));
         }
         if server.key.is_empty() {
             // Only for the same address: a key must never follow to another one.
@@ -334,7 +393,8 @@ impl App {
         add["rootFolderPath"] = folder["path"].clone();
         add["monitored"] = json!(true);
         if movie {
-            add["minimumAvailability"] = json!("released");
+            let when = r.server.available.as_str();
+            add["minimumAvailability"] = json!(if when.is_empty() { "released" } else { when });
             add["addOptions"] = json!({"searchForMovie": true});
         } else {
             add["seasonFolder"] = json!(true);

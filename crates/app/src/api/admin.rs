@@ -6,9 +6,10 @@ use crate::{
     auth::KeyAdmin,
     error::Fail,
     invite::Invited,
-    people::Person,
+    people::{Open, Person},
     settings::{Kind, SETTINGS, Setting},
-    web::admin::{Attention, Tried},
+    shares::Retired,
+    web::admin::{Attention, Tried, Upgrade},
 };
 use axum::{
     Json,
@@ -27,6 +28,14 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(run_job))
         .routes(routes!(people))
         .routes(routes!(change_person, delete_person))
+        .routes(routes!(sign_out))
+        .routes(routes!(forget_sign_in))
+        .routes(routes!(empty_person))
+        .routes(routes!(open_links))
+        .routes(routes!(cancel_link))
+        .routes(routes!(retired))
+        .routes(routes!(release))
+        .routes(routes!(upgrade))
         .routes(routes!(new_link))
         .routes(routes!(link))
         .routes(routes!(mail_link))
@@ -119,6 +128,66 @@ async fn change_person(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Path(
 async fn delete_person(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Path(id): Path<i64>) -> Done {
     app.delete_person(&u, id).await?;
     DONE
+}
+
+/// Sign someone out everywhere.
+#[utoipa::path(delete, path = "/api/v1/admin/people/{id}/sessions", tag = "Administration", responses((status = 204)))]
+async fn sign_out(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Path(id): Path<i64>) -> Done {
+    app.sign_out(&u, id).await?;
+    DONE
+}
+
+/// Remove every way someone has of signing in, API keys included. What is theirs stays.
+#[utoipa::path(delete, path = "/api/v1/admin/people/{id}/sign-in", tag = "Administration", responses((status = 204)))]
+async fn forget_sign_in(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Path(id): Path<i64>) -> Done {
+    app.forget_sign_in(&u, id).await?;
+    DONE
+}
+
+/// Delete everything of someone's but the account itself. This can't be undone.
+#[utoipa::path(delete, path = "/api/v1/admin/people/{id}/data", tag = "Administration", responses((status = 204)))]
+async fn empty_person(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Path(id): Path<i64>) -> Done {
+    app.empty_person(&u, id).await?;
+    DONE
+}
+
+/// One-time links nobody has used yet.
+#[utoipa::path(get, path = "/api/v1/admin/links", tag = "Administration", responses((status = 200, body = Vec<Open>)))]
+async fn open_links(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin) -> Answer<Vec<Open>> {
+    Ok(Json(app.open_links(&u).await?))
+}
+
+/// Cancel a one-time link.
+#[utoipa::path(delete, path = "/api/v1/admin/links/{id}", tag = "Administration", responses((status = 204)))]
+async fn cancel_link(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Path(id): Path<String>) -> Done {
+    app.cancel_link(&u, &id).await?;
+    DONE
+}
+
+/// Addresses of shared pages that are kept from being used by anyone but their old owner.
+#[utoipa::path(get, path = "/api/v1/admin/addresses", tag = "Administration", responses((status = 200, body = Vec<Retired>)))]
+async fn retired(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin) -> Answer<Vec<Retired>> {
+    Ok(Json(app.retired(&u).await?))
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct Release {
+    /// The end of the address, such as c/films.
+    path: String,
+}
+
+/// Let anyone use such an address again.
+#[utoipa::path(post, path = "/api/v1/admin/addresses/release", tag = "Administration", request_body = Release, responses((status = 204)))]
+async fn release(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Body(r): Body<Release>) -> Done {
+    app.release(&u, &r.path).await?;
+    DONE
+}
+
+/// What came along from the previous version, and what didn't.
+#[utoipa::path(get, path = "/api/v1/admin/upgrade", tag = "Administration", responses((status = 200, body = Upgrade)))]
+async fn upgrade(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin) -> Answer<Upgrade> {
+    Ok(Json(app.upgrade(&u).await?))
 }
 
 #[derive(Deserialize, ToSchema)]

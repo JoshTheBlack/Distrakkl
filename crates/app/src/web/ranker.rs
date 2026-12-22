@@ -9,9 +9,10 @@ use super::{
 };
 use crate::{
     App, OwnColours,
-    auth::{Fields, Posted, User, check_csrf, encode},
-    drawing::dark,
+    auth::{Fields, Posted, User, encode, upload},
+    drawing::{Look, dark},
     error::{Fail, Res},
+    links::Service,
     ranker::{Backup, Board, Item, List, Rules, colour_of},
 };
 use axum::{
@@ -24,7 +25,7 @@ use axum::{
 use distrakkl_rules::place::{Answer, Range};
 use maud::{Html, html};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -33,6 +34,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/ranker", get(boards).post(make))
         .route("/ranker/start", get(start).post(started))
         .route("/ranker/restore", post(restore))
+        .route("/ranker/backup.json", get(backup_all))
         .route("/ranker/{id}", get(show))
         .route("/ranker/{id}/do", post(change))
         .route("/ranker/{id}/sort", post(sort))
@@ -40,7 +42,9 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/ranker/{id}/settings", get(settings))
         .route("/ranker/{id}/add", get(add).post(added))
         .route("/ranker/{id}/help", get(help).post(answer))
-        .route("/ranker/{id}/picture.jpg", get(picture))
+        .route("/ranker/{id}/ratings", get(ratings).post(seeded))
+        .route("/ranker/{id}/share", get(share))
+        .route("/ranker/{id}/picture", get(picture))
         .route("/ranker/{id}/ranking.md", get(markdown))
         .route("/ranker/{id}/backup.json", get(backup))
 }
@@ -51,6 +55,8 @@ struct View {
     list: i64,
     rules: Rules,
     small: bool,
+    /// Whether several titles can be picked at once.
+    many: bool,
     raw: Fields,
 }
 
@@ -59,7 +65,7 @@ impl View {
         let raw = raw.unwrap_or_default();
         let raw = Fields(url::form_urlencoded::parse(raw.as_bytes()).into_owned().take(500).collect());
         let list = raw.get("list").parse().unwrap_or(0);
-        Self { list, rules: rules(&raw), small: raw.get("size") == "small", raw }
+        Self { list, rules: rules(&raw), small: raw.get("size") == "small", many: raw.has("many"), raw }
     }
 
     /// The same view in an address.
@@ -69,8 +75,10 @@ impl View {
         q.append_pair("list", &self.list.to_string());
         let kind = r.movie.map_or("", |m| if m { "films" } else { "shows" });
         let (from, to) = (r.from_year.map_or(String::new(), |y| y.to_string()), r.to_year.map_or(String::new(), |y| y.to_string()));
-        let size = if self.small { "small" } else { "" };
-        for (k, v) in [("kind", kind), ("genre", &r.genre), ("from", &from), ("to", &to), ("words", &r.words), ("size", size)] {
+        let (size, many) = (if self.small { "small" } else { "" }, if self.many { "yes" } else { "" });
+        for (k, v) in
+            [("kind", kind), ("genre", &r.genre), ("from", &from), ("to", &to), ("words", &r.words), ("size", size), ("many", many)]
+        {
             if !v.is_empty() {
                 q.append_pair(k, v);
             }
@@ -141,11 +149,12 @@ async fn boards(State(app): State<Arc<App>>, u: User) -> Res<Response> {
                 }
             } }
         }
+        @if !all.is_empty() { p { a.btn.small href="/ranker/backup.json" { "Save all of them to a file" } } }
         details.panel {
             summary { "Start from a saved file" }
             form.stack method="post" action="/ranker/restore" enctype="multipart/form-data" {
                 (csrf(&u))
-                label { "A board saved from its settings page" input type="file" name="file" accept="application/json,.json" required; }
+                label { "A board, or all your boards, saved before" input type="file" name="file" accept="application/json,.json" required; }
                 p { button { "Read it" } }
             }
         }
@@ -205,19 +214,26 @@ async fn started(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
     Ok(Redirect::to(&format!("/ranker/{id}{}", if from == "nothing" { "/add" } else { "" })).into_response())
 }
 
-/// Files come in a kind of form the usual check can't read, so it's done here.
-async fn restore(State(app): State<Arc<App>>, u: User, headers: HeaderMap, mut form: Multipart) -> Res<Response> {
-    let bad = |e: axum::extract::multipart::MultipartError| Fail::bad("The file didn't arrive whole.").detail(e);
-    let (mut sent, mut body) = (String::new(), vec![]);
-    while let Some(f) = form.next_field().await.map_err(bad)? {
-        match f.name() {
-            Some("csrf") => sent = f.text().await.map_err(bad)?,
-            Some("file") => body = f.bytes().await.map_err(bad)?.to_vec(),
-            _ => {}
+/// One board, or all of them together.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Saved {
+    One(Box<Backup>),
+    All(Vec<Backup>),
+}
+
+async fn restore(State(app): State<Arc<App>>, u: User, headers: HeaderMap, form: Multipart) -> Res<Response> {
+    let (_, body) = upload(&app, &headers, &u, form).await?;
+    let file: Saved = serde_json::from_slice(&body).map_err(|_| Fail::bad("That isn't a board saved by Distrakkl."))?;
+    let file = match file {
+        Saved::One(b) => *b,
+        Saved::All(all) => {
+            for b in &all {
+                app.restore(&u, b).await?;
+            }
+            return Ok(Redirect::to("/ranker").into_response());
         }
-    }
-    check_csrf(&app, &headers, &u, &sent)?;
-    let file: Backup = serde_json::from_slice(&body).map_err(|_| Fail::bad("That isn't a board saved by Distrakkl."))?;
+    };
     let (id, lost) = app.restore(&u, &file).await?;
     if lost == 0 {
         return Ok(Redirect::to(&format!("/ranker/{id}")).into_response());
@@ -236,14 +252,14 @@ async fn show(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQuer
     app.watch_proxy();
     let b = app.board(&u, id).await?;
     let v = View::parse(raw);
-    Ok(coloured(page(&app, &u, &b.name, At::Ranker, "", board(&app, &u, &b, &v, None))))
+    Ok(coloured(page(&app, &u, &b.name, At::Ranker, "", board(&app, &u, &b, &v, &HashSet::new()))))
 }
 
-fn tile(app: &App, i: &Item, chosen: bool) -> Html {
+fn tile(app: &App, i: &Item, chosen: bool, many: bool) -> Html {
     let name = i.dated();
     html! {
         label.tile data-id={ (i.title) ":" (i.season) } title=(name) {
-            input.sr type="radio" name="item" form="place" value={ (i.title) ":" (i.season) } aria-label=(name) checked[chosen];
+            input.sr type=(if many { "checkbox" } else { "radio" }) name="item" form="place" value={ (i.title) ":" (i.season) } aria-label=(name) checked[chosen];
             (poster(app.poster(&i.poster, 116).as_deref(), &i.name))
             @if i.season > 0 { b { "S" (i.season) } }
         }
@@ -251,22 +267,26 @@ fn tile(app: &App, i: &Item, chosen: bool) -> Html {
 }
 
 /// A board, which is also what comes back after something on it changed.
-fn board(app: &App, u: &User, b: &Board, v: &View, chosen: Option<(i64, i64)>) -> Html {
+fn board(app: &App, u: &User, b: &Board, v: &View, chosen: &HashSet<(i64, i64)>) -> Html {
     let Some(l) = b.list(v.list) else { return html! { p { "This board has no list." } } };
-    let v = View { list: l.id, rules: v.rules.clone(), small: v.small, raw: Fields::default() };
+    let v = View { list: l.id, rules: v.rules.clone(), small: v.small, many: v.many, raw: Fields::default() };
     let (view, pool) = (v.write(), v.pool(b, l));
     let (to, sort) = (format!("/ranker/{}/do?{view}", b.id), format!("/ranker/{}/sort", b.id));
-    let on = |i: &Item| chosen == Some((i.title, i.season));
+    let on = |i: &Item| chosen.contains(&(i.title, i.season));
+    let other = |small: bool, many: bool| {
+        let v = View { small, many, list: l.id, rules: v.rules.clone(), raw: Fields::default() };
+        format!("/ranker/{}?{}", b.id, v.write())
+    };
     let years: BTreeSet<i64> = b.pool.iter().filter_map(|i| i.year).collect();
     html! {
-        div id="board" data-version=(b.version) class=(if v.small { "small" } else { "" }) {
+        div id="board" data-version=(b.version) .small[v.small] .many[v.many] {
             div.row.moves {
                 h1 { (b.name) }
                 @if b.lists.len() > 1 { nav.row aria-label="Lists" { @for x in &b.lists { a.btn.small.on[x.id == l.id] href={ "/ranker/" (b.id) "?list=" (x.id) } { (x.name) " " span.faint { (x.ranked().len()) } } } } }
                 span.grow {}
                 @if !pool.is_empty() { a.btn.small.main href={ "/ranker/" (b.id) "/help?" (view) } { "Help me rank" } }
                 a.btn.small href={ "/ranker/" (b.id) "/add" } { "Add titles" }
-                a.btn.small href={ "/ranker/" (b.id) "/picture.jpg?list=" (l.id) } target="_blank" { "Picture" }
+                a.btn.small href={ "/ranker/" (b.id) "/share?list=" (l.id) } { "Share" }
                 a.btn.small href={ "/ranker/" (b.id) "/settings" } { "Settings" }
             }
             form.placing id="place" method="post" action=(to) hx-post=(to) hx-target="#board" hx-swap="outerHTML" {
@@ -276,10 +296,15 @@ fn board(app: &App, u: &User, b: &Board, v: &View, chosen: Option<(i64, i64)>) -
                     @let (r, g, bl) = colour_of(&t.colour);
                     button.small.colour.light[dark(r, g, bl)] name="to" value=(t.id) style={ "background:" (hex(&t.colour)) } { (t.name) }
                 } }
-                button.small name="do" value="details" { "Details" }
-                button.small name="do" value="earlier" title="One place better" { "‹ Better" }
-                button.small name="do" value="later" title="One place worse" { "Worse ›" }
-                button.small name="do" value="ask" { "Help me rank it" }
+                @if v.many {
+                    button.small name="do" value="choose" { "Pick everything in the pool" }
+                    a.btn.small href=(other(v.small, false)) { "Stop picking several" }
+                } @else {
+                    button.small name="do" value="details" { "Details" }
+                    button.small name="do" value="earlier" title="One place better" { "‹ Better" }
+                    button.small name="do" value="later" title="One place worse" { "Worse ›" }
+                    button.small name="do" value="ask" { "Help me rank it" }
+                }
                 button.small name="do" value="pool" { "Back to the pool" }
                 button.small.risky name="do" value="remove" { "Take it off" }
             }
@@ -292,7 +317,7 @@ fn board(app: &App, u: &User, b: &Board, v: &View, chosen: Option<(i64, i64)>) -
                                 header.light[dark(r, g, bl)] style={ "background:" (hex(&t.colour)) } {
                                     div { span { (t.name) } a href={ "/ranker/" (b.id) "/tier/" (t.id) "?" (view) } hx-get={ "/ranker/" (b.id) "/tier/" (t.id) "?" (view) } hx-target="#panel" aria-label={ "Change the tier " (t.name) } { "Edit" } }
                                 }
-                                div.tiles data-sort=(t.id) data-group="tiles" data-url=(sort) { @for i in &t.items { (tile(app, i, on(i))) } }
+                                div.tiles data-sort=(t.id) data-group="tiles" data-url=(sort) { @for i in &t.items { (tile(app, i, on(i), v.many)) } }
                             }
                         }
                     }
@@ -301,7 +326,14 @@ fn board(app: &App, u: &User, b: &Board, v: &View, chosen: Option<(i64, i64)>) -
                         input type="hidden" name="version" value=(b.version);
                         input.short name="name" maxlength="80" placeholder="New tier" aria-label="Name of a new tier" required;
                         button.small name="do" value="add-tier" { "Add a tier" }
-                        a.btn.small href={ "/ranker/" (b.id) "?" (View { small: !v.small, list: l.id, rules: v.rules.clone(), raw: Fields::default() }.write()) } { @if v.small { "Bigger posters" } @else { "Smaller posters" } }
+                    }
+                    div.row {
+                        @if l.lacks().next().is_some() {
+                            form method="post" action=(to) hx-post=(to) hx-target="#board" hx-swap="outerHTML" { (csrf(u)) input type="hidden" name="version" value=(b.version); button.small name="do" value="usual-tiers" { "Add the tiers S to F" } }
+                        }
+                        a.btn.small href={ "/ranker/" (b.id) "/ratings?list=" (l.id) } { "Fill from my ratings" }
+                        a.btn.small href=(other(!v.small, v.many)) { @if v.small { "Bigger posters" } @else { "Smaller posters" } }
+                        @if !v.many { a.btn.small href=(other(v.small, true)) { "Pick several" } }
                     }
                 }
                 aside.panel.pool {
@@ -309,6 +341,7 @@ fn board(app: &App, u: &User, b: &Board, v: &View, chosen: Option<(i64, i64)>) -
                     form.stack.tight method="get" action={ "/ranker/" (b.id) } hx-get={ "/ranker/" (b.id) } hx-trigger="change, submit" hx-target="#board" hx-select="#board" hx-swap="outerHTML" hx-push-url="true" {
                         input type="hidden" name="list" value=(l.id);
                         @if v.small { input type="hidden" name="size" value="small"; }
+                        @if v.many { input type="hidden" name="many" value="yes"; }
                         input type="search" name="words" value=(v.rules.words) placeholder="Find in the pool" aria-label="Find in the pool" maxlength="100";
                         div.row.halves {
                             select name="kind" aria-label="Shows or films" {
@@ -325,7 +358,7 @@ fn board(app: &App, u: &User, b: &Board, v: &View, chosen: Option<(i64, i64)>) -
                         }
                         noscript { button.small { "Show" } }
                     }
-                    div.tiles data-sort="pool" data-group="tiles" data-url=(sort) { @for i in &pool { (tile(app, i, on(i))) } }
+                    div.tiles data-sort="pool" data-group="tiles" data-url=(sort) { @for i in &pool { (tile(app, i, on(i), v.many)) } }
                     @if pool.is_empty() { p.dim { @if b.pool.is_empty() { "Everything here has a place." } @else { "Nothing left that fits this list and these filters." } } }
                 }
             }
@@ -362,6 +395,10 @@ async fn change(State(app): State<Arc<App>>, Path(id): Path<i64>, RawQuery(raw):
     let mut v = View::parse(raw);
     let (tier, list) = (|| f.number("tier"), || f.number("list"));
     let item = || item_id(f.get("item"));
+    let picked = || -> Res<HashSet<(i64, i64)>> {
+        let all = f.all("item").map(item_id).collect::<Res<HashSet<_>>>()?;
+        if all.is_empty() { Err(Fail::bad("Choose a title first.")) } else { Ok(all) }
+    };
     // Moves one place within what's ranked, on to the next tier at the edge of one.
     let nudge = |up: bool| -> Res<(i64, i64, i64, usize)> {
         let (t, s) = item()?;
@@ -380,36 +417,55 @@ async fn change(State(app): State<Arc<App>>, Path(id): Path<i64>, RawQuery(raw):
             _ => (t, s, l.tiers[n].id, at),
         })
     };
-    let mut chosen = None;
+    let mut chosen = HashSet::new();
     match f.get("do") {
         // A button of a tier says only where to.
         "" => {
-            let (t, s) = item()?;
-            app.place(u, &b, t, s, Some(f.number("to")?), None).await?;
+            app.place_all(u, &b, &picked()?, Some(f.number("to")?)).await?;
         }
         what @ ("earlier" | "later") => {
             let (t, s, tier, at) = nudge(what == "earlier")?;
             app.place(u, &b, t, s, Some(tier), Some(at)).await?;
-            chosen = Some((t, s));
+            chosen.insert((t, s));
         }
         "pool" => {
-            let (t, s) = item()?;
-            app.place(u, &b, t, s, None, None).await?;
+            app.place_all(u, &b, &picked()?, None).await?;
         }
         "remove" => {
+            app.remove_items(u, &b, &picked()?).await?;
+        }
+        "choose" => {
+            let l = b.list(v.list).ok_or_else(|| Fail::missing("list"))?;
+            chosen = v.pool(&b, l).iter().map(|i| (i.title, i.season)).collect();
+        }
+        "usual-tiers" => {
+            let l = b.list(v.list).ok_or_else(|| Fail::missing("list"))?;
+            app.add_usual_tiers(u, &b, l.id).await?;
+        }
+        "restore-tier" => {
+            app.restore_tier(u, &b, tier()?).await?;
+        }
+        "as" => {
             let (t, s) = item()?;
-            app.remove_item(u, &b, t, s).await?;
+            app.rank_as(u, &b, t, s, f.number("season")?).await?;
+        }
+        "collection" => {
+            let all: Vec<_> = app.collection(item()?.0).await?.into_iter().map(|t| (t, 0)).collect();
+            if app.add_items(u, &b, &all).await? == 0 {
+                return Err(Fail::bad("All of its collection is on this board already."));
+            }
         }
         "restore" => {
             let (t, s) = item()?;
             app.restore_item(u, &b, t, s).await?;
         }
         "details" => {
-            let (t, _) = item()?;
+            let (t, s) = item()?;
             if !p.part {
                 return Ok(Redirect::to(&format!("/title/{t}")).into_response());
             }
-            let d = title::panel(u, &app.details(u, t).await?, true, true);
+            let d = app.details(u, t).await?;
+            let d = html! { (about(u, &b, &d, s)) (title::panel(u, &d, true, true, (s > 0).then_some(s))) };
             return Ok(([("hx-retarget", "#panel"), ("hx-reswap", "innerHTML")], d).into_response());
         }
         "ask" => {
@@ -451,7 +507,30 @@ async fn change(State(app): State<Arc<App>>, Path(id): Path<i64>, RawQuery(raw):
     if !p.part {
         return Ok(p.done());
     }
-    Ok(coloured(board(&app, u, &app.board(u, id).await?, &v, chosen)))
+    Ok(coloured(board(&app, u, &app.board(u, id).await?, &v, &chosen)))
+}
+
+/// What a board has to say about one of its titles, above its details.
+fn about(u: &User, b: &Board, d: &crate::distrakt::Details, season: i64) -> Html {
+    let t = &d.title;
+    let form = |inner: Html| {
+        html! { form.row method="post" action=(to_plain(b.id)) { (csrf(u)) input type="hidden" name="version" value=(b.version); input type="hidden" name="item" value={ (t.id) ":" (season) }; (inner) } }
+    };
+    html! {
+        div.row.between {
+            @if let Some((n, tier)) = b.standing(t.id, season) { span { "Number " (n) ", in " b { (tier.name) } } } @else { span.dim { "Still to rank" } }
+            @if t.movie { (form(html! { button.small name="do" value="collection" { "Add the rest of its collection" } })) }
+            @else {
+                (form(html! {
+                    select.short name="season" aria-label="What to rank" {
+                        option value="0" { "The whole show" }
+                        @for s in d.seasons.iter().filter(|s| s.number > 0) { option value=(s.number) selected[s.number == season] { "Season " (s.number) } }
+                    }
+                    button.small name="do" value="as" { "Rank this instead" }
+                }))
+            }
+        }
+    }
 }
 
 async fn one_tier(
@@ -498,7 +577,7 @@ fn to_plain(id: i64) -> String {
 
 async fn settings(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>) -> Res<Response> {
     let b = app.board(&u, id).await?;
-    let removed = app.removed_items(&u, id).await?;
+    let (removed, tiers) = (app.removed_items(&u, id).await?, app.removed_tiers(&u, id).await?);
     let to = to_plain(id);
     let version = b.version.to_string();
     let networks: BTreeSet<String> = b.items().map(|i| i.network.to_lowercase()).filter(|n| !n.is_empty()).collect();
@@ -512,15 +591,18 @@ async fn settings(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>) -> 
                 form.row method="post" action=(to) { (csrf(&u)) input type="hidden" name="version" value=(version); input.grow name="name" value=(b.name) maxlength="80" aria-label="Name" required; button name="do" value="rename" { "Rename" } }
                 form.row method="post" action=(to) { (csrf(&u)) input type="hidden" name="version" value=(version); input.grow name="name" value={ "Copy of " (b.name) } maxlength="80" aria-label="Name of the copy" required; button name="do" value="copy" { "Make a copy" } }
                 div.row {
-                    a.btn.small href={ "/ranker/" (id) "/ranking.md" } { "Save as text" }
+                    a.btn.small href={ "/ranker/" (id) "/share" } { "Share as a picture or text" }
                     a.btn.small href={ "/ranker/" (id) "/backup.json" } { "Save a backup" }
                     (ask(&u, &to, &[("do", "delete"), ("version", &version)], "Delete", "The board and its ranking are gone for good.", "Delete it"))
                 }
             }
-            @if !removed.is_empty() {
+            @if !removed.is_empty() || !tiers.is_empty() {
                 section.panel.stack {
                     h2 { "Taken off" }
                     p.dim { "Kept for 30 days." }
+                    ul.lines { @for t in &tiers {
+                        li { span.grow { "The tier " b { (t.name) } @if b.lists.len() > 1 { " of " (t.list) } br; span.faint { (when(&u, t.at)) ", with " (count(t.titles, "title")) } } (act(&u, &to, &[("do", "restore-tier"), ("version", &version), ("tier", &t.id.to_string())], "small", "Put back")) }
+                    } }
                     ul.lines { @for r in &removed {
                         li { span.grow { (r.item.dated()) br; span.faint { (when(&u, r.at)) } } (act(&u, &to, &[("do", "restore"), ("version", &version), ("item", &format!("{}:{}", r.item.title, r.item.season))], "small", "Put back")) }
                     } }
@@ -799,16 +881,117 @@ fn file(name: &str, ending: &str) -> String {
     format!("filename=\"{}.{ending}\"", if plain.is_empty() { "ranking" } else { &plain })
 }
 
-async fn picture(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQuery(raw): RawQuery) -> Res<Response> {
+async fn picture(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQuery(raw): RawQuery, headers: HeaderMap) -> Res<Response> {
     app.watch_proxy();
     let b = app.board(&u, id).await?;
-    let l = b.list(View::parse(raw).list).ok_or_else(|| Fail::missing("list"))?;
-    let body = app.draw_list(&u, &b.name, l).await?;
-    Ok((
-        [(header::CONTENT_TYPE, "image/jpeg".to_string()), (header::CONTENT_DISPOSITION, format!("inline; {}", file(&b.name, "jpg")))],
-        body,
-    )
+    let look = look(raw.as_deref().unwrap_or(""))?;
+    let body = app.draw_board(&u, &b, View::parse(raw).list, &look).await?;
+    let (kind, ending) = look.kind();
+    // In the page it is looked at; a link to it saves it.
+    let how = if headers.get("sec-fetch-dest").is_some_and(|d| d == "image") { "inline" } else { "attachment" };
+    Ok(([(header::CONTENT_TYPE, kind.to_string()), (header::CONTENT_DISPOSITION, format!("{how}; {}", file(&b.name, ending)))], body)
         .into_response())
+}
+
+/// Empty fields of a form count as left out.
+fn look(raw: &str) -> Res<Look> {
+    let some: Vec<(String, String)> = url::form_urlencoded::parse(raw.as_bytes()).into_owned().filter(|p| !p.1.is_empty()).collect();
+    let plain = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(some).finish();
+    let address = format!("/?{plain}").parse().map_err(|_| Fail::missing("such picture"))?;
+    let look = axum::extract::Query::try_from_uri(&address).map_err(|_| Fail::bad("Write whole numbers for the top and the columns."))?;
+    Ok(look.0)
+}
+
+/// Making a picture or a text of a ranking.
+async fn share(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQuery(raw): RawQuery) -> Res<Html> {
+    app.watch_proxy();
+    let b = app.board(&u, id).await?;
+    let raw = raw.unwrap_or_default();
+    let (l, look) = (b.list(View::parse(Some(raw.clone())).list).ok_or_else(|| Fail::missing("list"))?, look(&raw)?);
+    let to = format!("/ranker/{id}/picture?{raw}");
+    let choice = |name: &str, label: &str, now: &str, all: &[(&str, &str)]| html! { label { (label) select name=(name) { @for (v, text) in all { option value=(v) selected[*v == now] { (text) } } } } };
+    let body = html! {
+        p { a href={ "/ranker/" (id) "?list=" (l.id) } { "‹ " (b.name) } }
+        h1 { "Share this ranking" }
+        div.cols {
+            form.panel.stack method="get" action={ "/ranker/" (id) "/share" } {
+                h2 { "As a picture" }
+                @if b.lists.len() > 1 { label { "List" select name="list" { @for x in &b.lists { option value=(x.id) selected[x.id == l.id] { (x.name) } } } } }
+                label { "Heading" input name="title" value=(look.title) maxlength="100" placeholder=(b.name); }
+                div.row {
+                    (choice("scope", "What", &look.scope, &[("", "This list"), ("all", "All lists")]))
+                    label { "Only the tier" select name="tier" { option value="" { "All tiers" } @for t in &l.tiers { option value=(t.id) selected[look.tier == Some(t.id)] { (t.name) } } } }
+                    label { "Only the top" input type="number" name="top" min="1" max="2000" value=[look.top] placeholder="All"; }
+                }
+                div.row {
+                    label { "Side by side" input type="number" name="columns" min="3" max="40" value=[look.columns] placeholder="Fitting"; }
+                    (choice("size", "Size", &look.size, &[("small", "Small"), ("", "Normal"), ("large", "Large")]))
+                    (choice("format", "File", &look.format, &[("", "JPEG"), ("png", "PNG, sharper and larger")]))
+                }
+                (shell::check("names", "yes", look.names == "yes", shell::text("Write the names under the posters")))
+                (shell::check("podium", "yes", look.podium == "yes", shell::text("Put the best three on a podium")))
+                (shell::check("by", "no", look.by == "no", shell::text("Leave out my name and picture")))
+                div.row { button { "Show it" } a.btn.main href=(to) { "Save the picture" } }
+            }
+            div.stack { h2 { "How it will look" } a href=(to) { img.shown src=(to) alt="The ranking as a picture"; } }
+        }
+        section.panel.stack {
+            h2 { "As text" }
+            p.dim { "With Markdown, which Discord, Reddit and GitHub show as headings and lists." }
+            textarea.code id="text" rows="10" readonly aria-label="The ranking as text" { (b.markdown()) }
+            div.row { button.main data-copy="#text" { "Copy" } a.btn href={ "/ranker/" (id) "/ranking.md" } { "Save it" } }
+        }
+    };
+    Ok(page(&app, &u, "Share a ranking", At::Ranker, "stack", body))
+}
+
+// ---- Starting from ratings ----
+
+async fn ratings(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQuery(raw): RawQuery) -> Res<Html> {
+    let b = app.board(&u, id).await?;
+    let v = View::parse(raw);
+    let l = b.list(v.list).ok_or_else(|| Fail::missing("list"))?;
+    let services = app.rating_services(&u).await?;
+    let from = Service::parse(v.raw.get("from")).filter(|s| services.contains(s));
+    let would = match from {
+        Some(s) => Some((s, app.seed(&u, &b, l.id, s, false).await?)),
+        None => None,
+    };
+    let body = html! {
+        p { a href={ "/ranker/" (id) "?list=" (l.id) } { "‹ " (b.name) } }
+        h1 { "Fill it from your ratings" }
+        p { "Titles you rated go in the tiers of " b { (l.name) } ": a 10 in S, a 9 in A, an 8 in B, a 7 in C, a 6 in D, and the rest in F. What you ranked already stays where it is, and you can move everything afterwards." }
+        @if services.is_empty() { div.panel.stack { p { "Link Trakt, Simkl or TMDB first, so that your ratings can be read." } p { a.btn.main href="/account/links" { "Linked accounts" } } } }
+        @else {
+            div.row { span.dim { "Ratings from" } @for s in &services { a.btn.on[from == Some(*s)] href={ "/ranker/" (id) "/ratings?list=" (l.id) "&from=" (s.name()) } { (s.label()) } } }
+        }
+        @if let Some((s, w)) = &would {
+            section.panel.stack {
+                @if w.placed() == 0 { p { @if w.rated == 0 { "You haven't rated anything at " (s.label()) "." } @else { "Everything you rated at " (s.label()) " is ranked here already." } } }
+                @else {
+                    h2 { (count(w.placed(), "title")) " to put in place" }
+                    ul.lines { @for (t, n) in &w.tiers { li { b.grow { (t) } (number(*n)) } } }
+                    p.dim { (count(w.added, "title")) " of these would be new on this board. " @if w.left > 0 { (number(w.left)) " are ranked or were taken off already, and are left alone." } }
+                    form method="post" action={ "/ranker/" (id) "/ratings" } {
+                        (csrf(&u))
+                        input type="hidden" name="version" value=(b.version);
+                        input type="hidden" name="list" value=(l.id);
+                        input type="hidden" name="from" value=(s.name());
+                        button.main { "Put them in place" }
+                    }
+                }
+            }
+        }
+    };
+    Ok(page(&app, &u, "From your ratings", At::Ranker, "narrow stack", body))
+}
+
+async fn seeded(State(app): State<Arc<App>>, Path(id): Path<i64>, p: Posted) -> Res<Response> {
+    let b = same(&app, &p.user, id, &p.form).await?;
+    let from = Service::parse(p.form.get("from")).ok_or_else(|| Fail::missing("service"))?;
+    let list = p.form.number("list")?;
+    app.seed(&p.user, &b, list, from, true).await?;
+    Ok(Redirect::to(&format!("/ranker/{id}?list={list}")).into_response())
 }
 
 async fn markdown(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>) -> Res<Response> {
@@ -816,6 +999,10 @@ async fn markdown(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>) -> 
     let kind = "text/markdown; charset=utf-8".to_string();
     Ok(([(header::CONTENT_TYPE, kind), (header::CONTENT_DISPOSITION, format!("attachment; {}", file(&b.name, "md")))], b.markdown())
         .into_response())
+}
+
+async fn backup_all(State(app): State<Arc<App>>, u: User) -> Res<Response> {
+    super::account::save("distrakkl-rankings.json", &app.back_up_boards(&u).await?)
 }
 
 async fn backup(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>) -> Res<Response> {

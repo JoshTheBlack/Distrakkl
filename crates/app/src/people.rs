@@ -19,6 +19,14 @@ use utoipa::ToSchema;
 pub struct Prefs {
     /// Their usual calendar filter, as it would be written in a page's address.
     pub filter: BTreeMap<String, String>,
+    /// The one for films. None means the same one.
+    pub films: Option<BTreeMap<String, String>>,
+    /// Their usual filters are kept, but not used for now.
+    pub paused: bool,
+    /// Posters only, instead of a poster with the facts beside it.
+    pub posters: bool,
+    /// The calendar they see first, by its name in an address. Empty for all premieres.
+    pub start: String,
     /// The Discord emoji for each network, and the one for networks not listed.
     pub emoji: BTreeMap<String, String>,
     pub default_emoji: String,
@@ -32,20 +40,33 @@ pub struct Prefs {
     pub seen: BTreeSet<String>,
     /// Emails they've asked for.
     pub mail: BTreeSet<String>,
+    /// The version whose news they've read.
+    pub news: String,
 }
 
 impl Prefs {
     /// What a new person starts with.
     pub fn fresh() -> Self {
-        Self { default_emoji: ":tv:".into(), ..Self::default() }.with_filter(&Filter::starting())
+        Self { default_emoji: ":tv:".into(), news: env!("CARGO_PKG_VERSION").into(), ..Self::default() }.with_filter(&Filter::starting())
     }
 
-    pub fn filter(&self) -> Filter {
-        Filter::parse(self.filter.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+    /// What their calendar of shows, or of films, usually leaves out.
+    pub fn usual(&self, films: bool) -> Filter {
+        if self.paused { Filter::default() } else { self.kept(films) }
+    }
+
+    /// The same, also when it isn't in use.
+    pub fn kept(&self, films: bool) -> Filter {
+        read_filter(self.films.as_ref().filter(|_| films).unwrap_or(&self.filter))
     }
 
     pub fn with_filter(mut self, f: &Filter) -> Self {
         self.filter = f.pairs().into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        self
+    }
+
+    pub fn with_films(mut self, f: Option<&Filter>) -> Self {
+        self.films = f.map(|f| f.pairs().into_iter().map(|(k, v)| (k.to_string(), v)).collect());
         self
     }
 
@@ -67,6 +88,10 @@ impl Prefs {
         let usual = if self.default_emoji.is_empty() { ":tv:" } else { &self.default_emoji };
         self.emoji.get(network).filter(|e| !e.is_empty()).map_or(usual, |e| e).to_string()
     }
+}
+
+pub fn read_filter(f: &BTreeMap<String, String>) -> Filter {
+    Filter::parse(f.iter().map(|(k, v)| (k.as_str(), v.as_str())))
 }
 
 #[derive(Serialize, ToSchema)]
@@ -138,14 +163,29 @@ const THEIRS: &[&str] = &[
     "listed",
     "hidden",
     "view",
+    "tally",
     "share",
     "featured",
+    "letter",
     "play",
     "tracked",
     "to_watch",
     "month_line",
     "board",
 ];
+
+/// Of those, the ones that are about getting in. They stay when only someone's data goes.
+const ACCESS: &[&str] = &["identity", "passkey", "session", "api_key", "ticket"];
+
+/// A one-time link nobody has used yet.
+#[derive(Serialize, ToSchema)]
+pub struct Open {
+    /// Not the link itself, which isn't kept.
+    pub id: String,
+    /// Whose account it opens, or the name of someone new.
+    pub name: String,
+    pub expires: i64,
+}
 
 impl App {
     /// The log is a convenience, so failing to write it never fails what was being logged.
@@ -237,13 +277,7 @@ impl App {
         let name = self.person_name(id).await?;
         let picture =
             self.db.row("SELECT picture FROM person WHERE id = ?", &vals![id]).await?.and_then(|r| r.opt_text(0).map(String::from));
-        let boards = "SELECT id FROM board WHERE person = ?";
-        let mut steps = vec![
-            Stmt::new(format!("DELETE FROM tier WHERE list IN (SELECT id FROM board_list WHERE board IN ({boards}))"), vals![id]),
-            Stmt::new(format!("DELETE FROM board_list WHERE board IN ({boards})"), vals![id]),
-            Stmt::new(format!("DELETE FROM board_item WHERE board IN ({boards})"), vals![id]),
-        ];
-        steps.extend(THEIRS.iter().map(|t| Stmt::new(format!("DELETE FROM {t} WHERE person = ?"), vals![id])));
+        let mut steps = Self::without(id, |_| true);
         steps.push(Stmt::new("DELETE FROM person WHERE id = ?", vals![id]));
         self.keep_someone(&steps).await?;
         if let Some(p) = picture {
@@ -254,6 +288,75 @@ impl App {
             &if by.id == id { "Deleted their own account".into() } else { format!("Deleted {name} and everything of theirs") },
         )
         .await;
+        Ok(())
+    }
+
+    /// The statements that delete someone's rows from the tables chosen.
+    fn without(id: i64, which: impl Fn(&str) -> bool) -> Vec<Stmt> {
+        let boards = "SELECT id FROM board WHERE person = ?";
+        let mut steps = vec![
+            crate::shares::retire_all(id),
+            Stmt::new(format!("DELETE FROM tier WHERE list IN (SELECT id FROM board_list WHERE board IN ({boards}))"), vals![id]),
+            Stmt::new(format!("DELETE FROM board_list WHERE board IN ({boards})"), vals![id]),
+            Stmt::new(format!("DELETE FROM board_item WHERE board IN ({boards})"), vals![id]),
+        ];
+        steps.extend(THEIRS.iter().filter(|t| which(t)).map(|t| Stmt::new(format!("DELETE FROM {t} WHERE person = ?"), vals![id])));
+        steps
+    }
+
+    /// Empties someone's account: everything they made or read in goes, and they can still sign in.
+    pub async fn empty_person(&self, by: &User, id: i64) -> Res<()> {
+        by.needs_admin()?;
+        let name = self.person_name(id).await?;
+        self.db.batch(&Self::without(id, |t| !ACCESS.contains(&t))).await?;
+        self.record(&by.name, &format!("Emptied {name}'s account")).await;
+        Ok(())
+    }
+
+    /// Signs someone out everywhere, such as when a device of theirs was lost.
+    pub async fn sign_out(&self, by: &User, id: i64) -> Res<()> {
+        by.needs_admin()?;
+        let name = self.person_name(id).await?;
+        self.db.run(Stmt::new("DELETE FROM session WHERE person = ?", vals![id])).await?;
+        self.record(&by.name, &format!("Signed {name} out everywhere")).await;
+        Ok(())
+    }
+
+    /// Takes away every way someone has of getting in, keys for programs included. What is theirs
+    /// stays, and a one-time link lets them in again.
+    pub async fn forget_sign_in(&self, by: &User, id: i64) -> Res<()> {
+        by.needs_admin()?;
+        if by.id == id {
+            return Err(Fail::bad("That would lock you out yourself."));
+        }
+        let name = self.person_name(id).await?;
+        let mut steps: Vec<_> = ACCESS.iter().map(|t| Stmt::new(format!("DELETE FROM {t} WHERE person = ?"), vals![id])).collect();
+        steps.push(Stmt::new("UPDATE person SET old_password = NULL WHERE id = ?", vals![id]));
+        self.db.batch(&steps).await?;
+        self.record(&by.name, &format!("Removed every way {name} could sign in")).await;
+        Ok(())
+    }
+
+    /// One-time links that still work.
+    pub async fn open_links(&self, by: &User) -> Res<Vec<Open>> {
+        by.needs_admin()?;
+        let sql = "SELECT t.hash, p.name, t.data, t.expires FROM ticket t LEFT JOIN person p ON p.id = t.person WHERE t.kind = 'join' AND t.expires > ? ORDER BY t.expires";
+        let rows = self.db.rows(sql, &vals![now()]).await?;
+        Ok(rows
+            .into_iter()
+            .map(|mut r| {
+                let named = || serde_json::from_str::<Ticket>(r.text(2)).map(|t| t.name).unwrap_or_default();
+                Open { name: r.opt_text(1).map_or_else(named, String::from), expires: r.int(3), id: r.take(0) }
+            })
+            .collect())
+    }
+
+    pub async fn cancel_link(&self, by: &User, id: &str) -> Res<()> {
+        by.needs_admin()?;
+        if self.db.run(Stmt::new("DELETE FROM ticket WHERE hash = ? AND kind = 'join'", vals![id])).await? == 0 {
+            return Err(Fail::missing("link"));
+        }
+        self.record(&by.name, "Cancelled a one-time link").await;
         Ok(())
     }
 
@@ -358,6 +461,19 @@ impl App {
             return Err(Fail::bad("That's your only passkey. Add another before removing it, or you couldn't sign in again."));
         }
         self.record(&u.name, "Removed a passkey").await;
+        Ok(())
+    }
+
+    pub async fn rename_passkey(&self, u: &User, id: &str, name: &str) -> Res<()> {
+        let name = tidy(name, 60);
+        if name.is_empty() {
+            return Err(Fail::bad("Enter a name."));
+        }
+        // MySQL counts only rows that really changed, so whether it exists is asked separately.
+        if self.db.count("SELECT COUNT(*) FROM passkey WHERE id = ? AND person = ?", &vals![id, u.id]).await? == 0 {
+            return Err(Fail::missing("passkey"));
+        }
+        self.db.run(Stmt::new("UPDATE passkey SET name = ? WHERE id = ? AND person = ?", vals![name, id, u.id])).await?;
         Ok(())
     }
 

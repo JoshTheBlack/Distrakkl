@@ -3,9 +3,10 @@
 use super::shell::{self, At, act, ask, csrf, page};
 use crate::{
     App,
-    auth::{Posted, User, check_csrf, cookie},
+    auth::{Posted, User, cookie},
     error::{Fail, Res},
-    libraries::{Kind, Server},
+    letters::Letter,
+    libraries::{AVAILABLE, Kind, Server},
     links::Service,
 };
 use axum::{
@@ -28,9 +29,18 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/account/picture/remove", post(remove_picture))
         .route("/account/keys", post(make_key))
         .route("/account/keys/remove", post(remove_key))
+        .route("/account/picture/from", post(picture_from))
+        .route("/account/passkeys/rename", post(rename_passkey))
         .route("/account/passkeys/remove", post(remove_passkey))
+        .route("/account/email", post(offer_email))
+        .route("/account/email/{token}", get(confirm_email))
+        .route("/account/letters", post(letters))
+        .route("/mail/stop/{token}", get(ask_stop).post(stop))
         .route("/account/sessions/end", post(end_sessions))
         .route("/account/delete", post(delete))
+        .route("/account/data", get(data))
+        .route("/account/data/tracker.json", get(save_tracker))
+        .route("/account/data/restore", post(restore_tracker))
         .route("/account/links", get(links))
         .route("/account/links/start", get(start_link))
         .route("/account/links/do", post(change_link))
@@ -63,6 +73,8 @@ pub fn once(what: &str, value: &str, note: &str) -> Html {
 async fn show(State(app): State<Arc<App>>, u: User) -> Res<Html> {
     let keys = app.keys(&u).await?;
     let passkeys = if app.cfg.oidc.is_none() { app.passkeys(&u).await? } else { vec![] };
+    let linked: Vec<_> = app.links(u.id).await?.into_iter().filter(|l| l.linked && l.service != Service::Tmdb).collect();
+    let email = app.own_email(&u).await?;
     let body = html! {
         h1 { "Your account" }
         div.cols {
@@ -72,7 +84,8 @@ async fn show(State(app): State<Arc<App>>, u: User) -> Res<Html> {
                     (csrf(&u))
                     label { "Name" input name="name" value=(u.name) maxlength="100" required; }
                     label { "Time zone" input name="zone" value=(u.zone_name) data-zone list="zones" required; }
-                    datalist id="zones" { @for z in jiff::tz::db().available() { option value=(z) {} } }
+                    p { button.small type="button" data-here="zone" { "Use this device's time zone" } }
+                    (shell::zones())
                     p { button.main { "Save" } }
                 }
                 form.stack method="post" action="/account/picture" enctype="multipart/form-data" {
@@ -81,7 +94,10 @@ async fn show(State(app): State<Arc<App>>, u: User) -> Res<Html> {
                     div.row { (shell::avatar(u.picture.as_deref(), &u.name)) button { "Upload" } }
                     p.faint { "Also shown on ranking pictures you export." }
                 }
-                @if u.picture.is_some() { (act(&u, "/account/picture/remove", &[], "small", "Remove picture")) }
+                div.row {
+                    @for l in &linked { (act(&u, "/account/picture/from", &[("service", l.service.name())], "small", &format!("Use my {} picture", l.service.label()))) }
+                    @if u.picture.is_some() { (act(&u, "/account/picture/remove", &[], "small", "Remove picture")) }
+                }
             }
             section.panel.stack {
                 h2 { "Signing in" }
@@ -92,6 +108,10 @@ async fn show(State(app): State<Arc<App>>, u: User) -> Res<Html> {
                         @for k in &passkeys {
                             li {
                                 span.grow { b { (k.name) } br; span.faint { "Added " (when(&u, k.created)) ", last used " (when(&u, k.last_used)) } }
+                                details.menu {
+                                    summary.btn.small { "Rename" }
+                                    form.row method="post" action="/account/passkeys/rename" { (csrf(&u)) input type="hidden" name="id" value=(k.id); input.grow name="name" value=(k.name) maxlength="60" required aria-label="New name"; button { "Save" } }
+                                }
                                 @if passkeys.len() > 1 { (act(&u, "/account/passkeys/remove", &[("id", &k.id)], "small risky", "Remove")) }
                             }
                         }
@@ -99,6 +119,24 @@ async fn show(State(app): State<Arc<App>>, u: User) -> Res<Html> {
                     div.row { input.grow name="label" placeholder="What to call it, such as Phone" maxlength="60" aria-label="Name for the passkey"; button data-passkey="create" { "Add a passkey" } }
                 }
                 (act(&u, "/account/sessions/end", &[], "small", "Sign out everywhere else"))
+            }
+            @if app.sends_mail() {
+                section.panel.stack #email {
+                    h2 { "Emails" }
+                    form.stack method="post" action="/account/email" {
+                        (csrf(&u))
+                        label { "Your address" input type="email" name="email" value=[email.as_deref()] maxlength="190"; }
+                        p.faint { "A new address gets an email with a link to confirm it." }
+                        p { button { "Save" } }
+                    }
+                    @if email.is_some() {
+                        form.stack method="post" action="/account/letters" {
+                            (csrf(&u))
+                            @for l in Letter::ALL { (shell::check("which", l.name(), u.prefs.mail.contains(l.name()), shell::text(l.label()))) }
+                            div.row { button.main { "Save" } @for (l, label) in [(Letter::Week, "Send me the week now"), (Letter::Posts, "Send me my posts now")] { button.small name="now" value=(l.name()) { (label) } } }
+                        }
+                    }
+                }
             }
             section.panel.stack {
                 h2 { "Your other accounts" }
@@ -131,6 +169,11 @@ async fn show(State(app): State<Arc<App>>, u: User) -> Res<Html> {
                 }
             }
             section.panel.stack {
+                h2 { "Your data" }
+                p.dim { "Save your Distrakt and your rankings as files, and put them back." }
+                p { a.btn href="/account/data" { "Back up or restore" } }
+            }
+            section.panel.stack {
                 h2 { "Leaving" }
                 p.dim { "Deletes your account, watch history, tracker and rankings from here. Nothing at Trakt, Simkl or anywhere else is touched." }
                 (ask(&u, "/account/delete", &[], "Delete my account", "This can't be undone.", "Delete everything"))
@@ -140,25 +183,126 @@ async fn show(State(app): State<Arc<App>>, u: User) -> Res<Html> {
     Ok(page(&app, &u, "Your account", At::Account, "", body))
 }
 
+/// Something as a file to keep.
+pub fn save(name: &str, what: &impl serde::Serialize) -> Res<Response> {
+    let body = serde_json::to_vec(what).map_err(|e| Fail::new(500, "The file couldn't be written.").detail(e))?;
+    let about =
+        [(header::CONTENT_TYPE, "application/json".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\""))];
+    Ok((about, body).into_response())
+}
+
+async fn data(State(app): State<Arc<App>>, u: User) -> Res<Html> {
+    let body = html! {
+        h1 { "Your data" }
+        section.panel.stack {
+            h2 { "Distrakt" }
+            p { "Your list, every month's record, what you've watched, what you've hidden, and how your posts look." }
+            p { a.btn.main href="/account/data/tracker.json" { "Save it to a file" } }
+            details {
+                summary { "Put it back from a file" }
+                form.stack method="post" action="/account/data/restore" enctype="multipart/form-data" {
+                    (csrf(&u))
+                    p { "This replaces everything Distrakt has for you now, except what is read from your linked accounts." }
+                    label { "The file" input type="file" name="file" accept="application/json,.json" required; }
+                    label { "Write REPLACE to go ahead" input.short name="sure" autocomplete="off" required; }
+                    p { button.risky { "Replace my Distrakt" } }
+                }
+            }
+        }
+        section.panel.stack {
+            h2 { "Rankings" }
+            p { "All your boards in one file. Putting them back adds them beside the ones you have." }
+            div.row { a.btn.main href="/ranker/backup.json" { "Save them to a file" } a.btn href="/ranker" { "Put them back" } }
+        }
+    };
+    Ok(page(&app, &u, "Your data", At::Account, "mid stack", body))
+}
+
+async fn save_tracker(State(app): State<Arc<App>>, u: User) -> Res<Response> {
+    save("distrakkl-distrakt.json", &app.back_up_tracker(&u).await?)
+}
+
+async fn restore_tracker(State(app): State<Arc<App>>, u: User, headers: HeaderMap, form: Multipart) -> Res<Response> {
+    let (fields, body) = crate::auth::upload(&app, &headers, &u, form).await?;
+    if fields.get("sure").trim() != "REPLACE" {
+        return Err(Fail::bad("Write REPLACE to go ahead. Nothing was changed."));
+    }
+    let file = serde_json::from_slice(&body).map_err(|_| Fail::bad("That isn't a Distrakt backup."))?;
+    let lost = app.restore_tracker(&u, &file).await?;
+    if lost.is_empty() {
+        return Ok(Redirect::to("/distrakt").into_response());
+    }
+    let body = html! {
+        h1 { "Your Distrakt is back" }
+        p { "These titles couldn't be found, so what the file says about them was left out:" }
+        ul.lines.panel { @for l in &lost { li { (l) } } }
+        p { a.btn.main href="/distrakt" { "Go to Distrakt" } }
+    };
+    Ok(page(&app, &u, "Restored", At::Account, "narrow stack", body).into_response())
+}
+
 async fn profile(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
     app.save_profile(&p.user, p.form.get("name"), p.form.get("zone")).await?;
     Ok(p.done())
 }
 
-/// Pictures come in a kind of form the usual check can't read, so it's done here.
-async fn picture(State(app): State<Arc<App>>, u: User, headers: HeaderMap, mut form: Multipart) -> Res<Response> {
-    let bad = |e: axum::extract::multipart::MultipartError| Fail::bad("The picture didn't arrive whole. It can be up to 5 MB.").detail(e);
-    let (mut sent, mut body) = (String::new(), vec![]);
-    while let Some(f) = form.next_field().await.map_err(bad)? {
-        match f.name() {
-            Some("csrf") => sent = f.text().await.map_err(bad)?,
-            Some("picture") => body = f.bytes().await.map_err(bad)?.to_vec(),
-            _ => {}
-        }
-    }
-    check_csrf(&app, &headers, &u, &sent)?;
+async fn picture(State(app): State<Arc<App>>, u: User, headers: HeaderMap, form: Multipart) -> Res<Response> {
+    let (_, body) = crate::auth::upload(&app, &headers, &u, form).await?;
     app.set_picture(&u, body).await?;
     Ok(Redirect::to("/account").into_response())
+}
+
+async fn picture_from(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
+    app.picture_from(&p.user, service(p.form.get("service"))?).await?;
+    Ok(p.done())
+}
+
+async fn offer_email(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
+    let to = p.form.get("email").trim();
+    app.offer_email(&p.user, to).await?;
+    if to.is_empty() {
+        return Ok(p.done());
+    }
+    let body = html! { h1 { "Check your email" } p { "A link is on its way to " (to) ". Open it in this browser to finish." } p { a.btn href="/account" { "Back to your account" } } };
+    Ok(page(&app, &p.user, "Check your email", At::Account, "narrow stack", body).into_response())
+}
+
+async fn confirm_email(State(app): State<Arc<App>>, u: User, Path(token): Path<String>) -> Res<Response> {
+    app.confirm_email(&u, &token).await?;
+    Ok(Redirect::to("/account#email").into_response())
+}
+
+async fn letters(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
+    if p.form.has("now") {
+        let sent = app.send_letter(&p.user, Letter::parse(p.form.get("now"))?).await?;
+        let body = html! { h1 { "Email" } p { @if sent { "It's on its way." } @else { "There's nothing to write about just now." } } p { a.btn href="/account" { "Back to your account" } } };
+        return Ok(page(&app, &p.user, "Email", At::Account, "narrow stack", body).into_response());
+    }
+    let which = p.form.all("which").map(Letter::parse).collect::<Res<Vec<_>>>()?;
+    app.choose_letters(&p.user, &which).await?;
+    Ok(p.done())
+}
+
+/// Asks first, because some mail programs open every link in a message to look for harm.
+async fn ask_stop(State(app): State<Arc<App>>, Path(token): Path<String>) -> Res<Html> {
+    let (_, l) = app.letter_of(&token)?;
+    let body = html! {
+        h1 { "Stop this email?" }
+        p { (l.label()) "." }
+        form method="post" { button.main { "Stop it" } }
+    };
+    Ok(shell::outside("Emails", body))
+}
+
+/// The link itself is the permission: it was only ever sent to that person, and can do nothing else.
+async fn stop(State(app): State<Arc<App>>, Path(token): Path<String>) -> Res<Html> {
+    app.stop_letter(&token).await?;
+    Ok(shell::message("Done", "You won't get this email any more. You can ask for it again on your account page."))
+}
+
+async fn rename_passkey(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
+    app.rename_passkey(&p.user, p.form.get("id"), p.form.get("name")).await?;
+    Ok(p.done())
 }
 
 async fn remove_picture(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
@@ -329,6 +473,11 @@ async fn servers(State(app): State<Arc<App>>, u: User) -> Res<Html> {
                             label.grow { "Quality profile" input name="profile" value=[now.map(|o| &o.profile)] placeholder="The first one"; }
                             label.grow { "Folder" input name="folder" value=[now.map(|o| &o.folder)] placeholder="The first one"; }
                         }
+                        @if kind == Kind::Radarr {
+                            label { "When it may look for a film" select name="available" {
+                                @for (v, label) in AVAILABLE { option value=(v) selected[now.is_some_and(|o| o.available == *v)] { (label) } }
+                            } }
+                        }
                     }
                     p { button.main { @if now.is_some() { "Save" } @else { "Connect" } } }
                 }
@@ -346,7 +495,12 @@ async fn change_server(State(app): State<Arc<App>>, p: Posted) -> Res<Response> 
         app.remove_server(&p.user, kind).await?;
     } else {
         let get = |n: &str| f.get(n).to_string();
-        app.save_server(&p.user, kind, Server { url: get("url"), key: get("key"), profile: get("profile"), folder: get("folder") }).await?;
+        app.save_server(
+            &p.user,
+            kind,
+            Server { url: get("url"), key: get("key"), profile: get("profile"), folder: get("folder"), available: get("available") },
+        )
+        .await?;
     }
     Ok(p.done())
 }

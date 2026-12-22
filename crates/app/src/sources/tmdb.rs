@@ -11,6 +11,8 @@ use distrakkl_rules::{day, text};
 use serde_json::Value;
 
 const API: &str = "https://api.themoviedb.org/3";
+/// How many seasons fit in one request, which can have 20 parts.
+pub const SEASONS: usize = 17;
 
 fn poster(v: &Value) -> String {
     let p = s(v);
@@ -25,6 +27,11 @@ fn first(v: &Value, key: &str) -> String {
     v.get(0).map(|x| if key.is_empty() { s(x) } else { s(&x[key]) }).unwrap_or_default()
 }
 
+/// Out of 100, once enough people have voted for it to mean something.
+fn score(d: &Value) -> Option<i64> {
+    d["vote_average"].as_f64().filter(|_| n(&d["vote_count"]).unwrap_or(0) > 4).map(|r| (r * 10.0).round() as i64)
+}
+
 fn facts(d: &Value, movie: bool) -> Facts {
     let country = [first(&d["origin_country"], ""), first(&d["production_countries"], "iso_3166_1")]
         .into_iter()
@@ -37,13 +44,39 @@ fn facts(d: &Value, movie: bool) -> Facts {
         country: country.to_lowercase(),
         network: first(&d["networks"], "name"),
         status: status(&s(&d["status"])).into(),
-        genres: text::genre_list(list(&d["genres"]).filter_map(|g| g["name"].as_str())),
+        // By number where possible, because the names come in the language that was asked for.
+        genres: text::genre_list(list(&d["genres"]).filter_map(|g| n(&g["id"]).and_then(genre).or(g["name"].as_str()))),
         overview: s(&d["overview"]),
         poster: poster(&d["poster_path"]),
         runtime: n(&d["runtime"]).or_else(|| n(&d["episode_run_time"][0])),
-        rating: d["vote_average"].as_f64().filter(|_| n(&d["vote_count"]).unwrap_or(0) > 4).map(|r| (r * 10.0).round() as i64),
+        rating: score(d),
         popularity: d["popularity"].as_f64().map(|p| (p * 100.0).round() as i64),
+        age: age(d, movie),
+        form: s(&d["type"]).to_lowercase().replace(' ', "-"),
+        keywords: keywords(&d["keywords"]),
+        imdb: None,
+        logo: Some(s(&d["networks"][0]["logo_path"])).filter(|p| p.starts_with('/')).unwrap_or_default(),
     }
+}
+
+/// The American rating, which is the one people know from everywhere else. Other countries' are left out:
+/// a "16" says nothing without knowing whose it is.
+fn age(d: &Value, movie: bool) -> String {
+    let all = &d[if movie { "release_dates" } else { "content_ratings" }]["results"];
+    let Some(us) = list(all).find(|r| r["iso_3166_1"] == "US") else { return String::new() };
+    let rating =
+        if movie { list(&us["release_dates"]).map(|r| s(&r["certification"])).find(|c| !c.is_empty()) } else { Some(s(&us["rating"])) };
+    rating.map(|r| r.trim().to_lowercase()).filter(|r| r != "nr").unwrap_or_default()
+}
+
+fn keywords(k: &Value) -> String {
+    let words: Vec<String> = list(&k["results"])
+        .chain(list(&k["keywords"]))
+        .map(|w| s(&w["name"]).to_lowercase().replace(['|', ','], " ").trim().to_string())
+        .filter(|w| !w.is_empty())
+        .take(40)
+        .collect();
+    if words.is_empty() { String::new() } else { format!("|{}|", words.join("|")) }
 }
 
 fn refs(d: &Value) -> Vec<(&'static str, String)> {
@@ -68,6 +101,7 @@ fn episodes(d: &Value) -> impl Iterator<Item = Airing> + '_ {
             },
             name: Some(s(&e["name"])).filter(|t| !t.starts_with("Episode ")).unwrap_or_default(),
             runtime: n(&e["runtime"]),
+            rating: score(e),
         })
     })
 }
@@ -96,6 +130,7 @@ fn show(d: &Value) -> Found {
             number,
             name,
             poster: poster(&x["poster_path"]),
+            overview: s(&x["overview"]),
             episodes: n(&x["episode_count"]).unwrap_or(0).max(all.len() as i64),
         });
         f.airings.extend(all);
@@ -126,8 +161,10 @@ fn film(d: &Value) -> Found {
 impl App {
     pub async fn tmdb(&self, path: &str, query: &[(&str, &str)]) -> Res<Option<Value>> {
         let key = self.setting("tmdb_api_key").ok_or_else(|| Fail::new(424, "An administrator has to enter a TMDB key first."))?;
+        let language = self.setting("tmdb_language");
         let r = ask(&self.paces.tmdb, "TMDB", || {
             let r = self.net.trusted().get(format!("{API}/{path}")).query(query);
+            let r = if let Some(l) = &language { r.query(&[("language", l)]) } else { r };
             // TMDB hands out two kinds of key: a long token, and a short one that goes in the address.
             if key.len() > 60 { r.bearer_auth(&key) } else { r.query(&[("api_key", key.as_str())]) }
         })
@@ -142,11 +179,20 @@ impl App {
             return Ok(None);
         }
         if movie {
-            return Ok(self.tmdb(&format!("movie/{id}"), &[("append_to_response", "external_ids,release_dates")]).await?.map(|d| film(&d)));
+            return Ok(self
+                .tmdb(&format!("movie/{id}"), &[("append_to_response", "external_ids,release_dates,keywords")])
+                .await?
+                .map(|d| film(&d)));
         }
         let path = format!("tv/{id}");
-        let ask_for = |s: &[i64]| s.iter().map(|n| format!("season/{n}")).chain(["external_ids".into()]).collect::<Vec<_>>().join(",");
-        let guess: Vec<i64> = seasons.map_or(vec![1], |s| s.iter().copied().take(19).collect());
+        let ask_for = |s: &[i64]| {
+            s.iter()
+                .map(|n| format!("season/{n}"))
+                .chain(["external_ids".into(), "content_ratings".into(), "keywords".into()])
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let guess: Vec<i64> = seasons.map_or(vec![1], |s| s.iter().copied().take(SEASONS).collect());
         let Some(mut d) = self.tmdb(&path, &[("append_to_response", &ask_for(&guess))]).await? else { return Ok(None) };
         if seasons.is_none() {
             let mut all: Vec<i64> = list(&d["seasons"]).filter_map(|x| n(&x["season_number"])).filter(|n| *n > 0).collect();
@@ -217,7 +263,7 @@ pub fn brief(r: &Value, movie: bool) -> Found {
     let known = r["genre_ids"].as_array().map(|a| a.iter().filter_map(|g| genre(g.as_i64()?)).collect::<Vec<_>>()).unwrap_or_default();
     let facts = Facts { genres: text::genre_list(known), ..facts(r, movie) };
     // Not marked as TMDB's own description, so that a full one is still fetched.
-    Found { movie, refs: refs(r), source: source::SIMKL, facts: Some(facts), ..Default::default() }
+    Found { movie, refs: refs(r), source: source::SIMKL, lister: Some(source::TMDB), facts: Some(facts), ..Default::default() }
 }
 
 /// Lists of results give genres as numbers. These haven't changed in years.
@@ -262,6 +308,7 @@ mod tests {
     fn only_seasons_listed_in_full_are_taken_as_whole() {
         let d = json!({
             "id": 5, "name": "Show", "status": "Ended", "origin_country": ["GB"], "networks": [{"name": "BBC One"}], "external_ids": {"tvdb_id": 9, "imdb_id": null},
+            "type": "Talk Show", "keywords": {"results": [{"name": "Heist"}]}, "content_ratings": {"results": [{"iso_3166_1": "DE", "rating": "16"}, {"iso_3166_1": "US", "rating": "TV-MA"}]},
             "seasons": [{"season_number": 1, "episode_count": 6, "name": "Season 1"}, {"season_number": 2, "episode_count": 2, "name": "The End"}],
             "season/2": {"episodes": [
                 {"season_number": 2, "episode_number": 1, "air_date": "2026-10-01", "name": "Episode 1", "episode_type": "standard"},
@@ -272,7 +319,8 @@ mod tests {
         assert_eq!((f.seasons.len(), f.all_seasons, f.airings.len()), (1, false, 2));
         assert_eq!((f.airings[1].finale, f.airings[1].day, f.airings[0].name.as_str()), (3, None, ""));
         assert_eq!(f.refs, [("tmdb", "5".to_string()), ("tvdb", "9".to_string())]);
-        assert_eq!(f.facts.unwrap().country, "gb");
+        let x = f.facts.unwrap();
+        assert_eq!((x.country.as_str(), x.age.as_str(), x.form.as_str(), x.keywords.as_str()), ("gb", "tv-ma", "talk-show", "|heist|"));
     }
 
     #[test]

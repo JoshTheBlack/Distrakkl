@@ -132,6 +132,49 @@ pub const COUNTRIES: &[(&str, &str)] = &[
     ("lb", "Lebanon"),
     ("bg", "Bulgaria"),
     ("ng", "Nigeria"),
+    ("kz", "Kazakhstan"),
+    ("bd", "Bangladesh"),
+    ("uy", "Uruguay"),
+    ("np", "Nepal"),
+    ("kw", "Kuwait"),
+    ("ge", "Georgia"),
+    ("ve", "Venezuela"),
+    ("si", "Slovenia"),
+    ("ec", "Ecuador"),
+    ("ae", "United Arab Emirates"),
+    ("do", "Dominican Republic"),
+    ("sn", "Senegal"),
+    ("lk", "Sri Lanka"),
+    ("az", "Azerbaijan"),
+    ("qa", "Qatar"),
+    ("ba", "Bosnia and Herzegovina"),
+    ("tn", "Tunisia"),
+    ("cy", "Cyprus"),
+    ("pr", "Puerto Rico"),
+    ("mt", "Malta"),
+    ("am", "Armenia"),
+    ("sy", "Syria"),
+    ("xk", "Kosovo"),
+    ("ma", "Morocco"),
+    ("cr", "Costa Rica"),
+    ("ps", "Palestine"),
+    ("et", "Ethiopia"),
+    ("mk", "North Macedonia"),
+    ("dz", "Algeria"),
+    ("bh", "Bahrain"),
+    ("al", "Albania"),
+    ("uz", "Uzbekistan"),
+    ("lu", "Luxembourg"),
+    ("py", "Paraguay"),
+    ("sv", "El Salvador"),
+    ("mm", "Myanmar"),
+    ("kg", "Kyrgyzstan"),
+    ("md", "Moldova"),
+    ("jo", "Jordan"),
+    ("gt", "Guatemala"),
+    ("me", "Montenegro"),
+    ("cu", "Cuba"),
+    ("by", "Belarus"),
     (UNKNOWN, "Not known"),
 ];
 
@@ -187,4 +230,67 @@ pub fn genre(slug: &str) -> String {
     let s = slug.replace('-', " ");
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+pub const STATUSES: &[(&str, &str)] = &[
+    ("returning", "Returning"),
+    ("ended", "Ended"),
+    ("cancelled", "Cancelled"),
+    ("upcoming", "Upcoming"),
+    ("pilot", "Pilot"),
+    ("released", "Released"),
+    (UNKNOWN, "Not known"),
+];
+
+/// American age ratings: television's, then cinema's.
+pub const AGES: &[(&str, &str)] = &[
+    ("tv-y", "TV-Y"),
+    ("tv-y7", "TV-Y7"),
+    ("tv-g", "TV-G"),
+    ("tv-pg", "TV-PG"),
+    ("tv-14", "TV-14"),
+    ("tv-ma", "TV-MA"),
+    ("g", "G"),
+    ("pg", "PG"),
+    ("pg-13", "PG-13"),
+    ("r", "R"),
+    ("nc-17", "NC-17"),
+    (UNKNOWN, "Not rated"),
+];
+
+pub const FORMS: &[(&str, &str)] = &[
+    ("scripted", "Scripted"),
+    ("miniseries", "Miniseries"),
+    ("documentary", "Documentary"),
+    ("reality", "Reality"),
+    ("talk-show", "Talk show"),
+    ("news", "News"),
+    ("video", "Video"),
+    (UNKNOWN, "Not known"),
+];
+
+pub const SERVICES: &[(&str, &str)] = &[("tmdb", "TMDB"), ("simkl", "Simkl"), ("trakt", "Trakt")];
+
+pub const RELEASES: &[(&str, &str)] =
+    &[("limited", "Limited release"), ("cinema", "In cinemas"), ("digital", "Digital"), ("disc", "On disc"), ("tv", "On TV")];
+
+/// What to call something a calendar can be filtered by.
+pub fn fact(name: &str, value: &str) -> String {
+    let list = match name {
+        "language" => LANGUAGES,
+        "country" | "market" => COUNTRIES,
+        "status" => STATUSES,
+        "age" => AGES,
+        "form" => FORMS,
+        "service" => SERVICES,
+        "release" => RELEASES,
+        _ => return genre(value),
+    };
+    of(list, value).to_string()
+}
+
+/// The reason a filter left something out, by its name in the count of them.
+pub fn why(name: &str) -> &str {
+    use distrakkl_rules::filter::Why::*;
+    let all = [Genre, Language, Country, Network, Status, Age, Form, Keyword, Service, Poster, Popularity, Incomplete, Single, Unplaced];
+    all.into_iter().find(|w| format!("{w:?}").to_lowercase() == name).map_or(name, |w| w.words())
 }

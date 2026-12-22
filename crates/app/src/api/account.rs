@@ -4,11 +4,13 @@ use super::{Answer, Body, DONE, Done};
 use crate::{
     App,
     auth::KeyUser,
+    calendar::Kind as Calendar,
     error::{ApiFail, Fail},
     ids::now,
+    letters::Letter,
     libraries::{Choices, Kind, Own, Server},
     links::{Link, Service},
-    people::{Key, Passkey},
+    people::{Key, Passkey, read_filter},
 };
 use axum::{
     Json,
@@ -29,7 +31,11 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(keys, make_key))
         .routes(routes!(remove_key))
         .routes(routes!(passkeys))
-        .routes(routes!(remove_passkey))
+        .routes(routes!(remove_passkey, rename_passkey))
+        .routes(routes!(picture_from))
+        .routes(routes!(set_email))
+        .routes(routes!(send_letter))
+        .routes(routes!(news))
         .routes(routes!(end_sessions))
         .routes(routes!(links))
         .routes(routes!(unlink))
@@ -96,18 +102,39 @@ async fn remove_picture(State(app): State<Arc<App>>, KeyUser(u): KeyUser) -> Don
 struct Settings {
     /// Your usual calendar filter, by kind of fact, such as `{"genre": "-news,-soap", "language": "en"}`.
     filter: BTreeMap<String, String>,
+    /// The one for films. Nothing means the same one.
+    film_filter: Option<BTreeMap<String, String>>,
+    /// Your usual filters are kept, but not used for now.
+    filter_off: bool,
+    /// Calendars show only posters.
+    posters: bool,
+    /// The calendar that opens first, such as premieres.
+    start: String,
     /// The Discord emoji for each network.
     emoji: BTreeMap<String, String>,
     /// The one for networks not listed.
     default_emoji: String,
     nitro: bool,
+    /// The regular emails you get.
+    #[schema(value_type = Vec<Letter>)]
+    emails: std::collections::BTreeSet<String>,
 }
 
 /// Your settings.
 #[utoipa::path(get, path = "/api/v1/me/settings", tag = "Account", responses((status = 200, body = Settings)))]
 async fn settings(KeyUser(u): KeyUser) -> Json<Settings> {
     let p = u.prefs;
-    Json(Settings { filter: p.filter, emoji: p.emoji, default_emoji: p.default_emoji, nitro: p.nitro })
+    Json(Settings {
+        filter: p.filter,
+        film_filter: p.films,
+        filter_off: p.paused,
+        posters: p.posters,
+        start: p.start,
+        emoji: p.emoji,
+        default_emoji: p.default_emoji,
+        nitro: p.nitro,
+        emails: p.mail,
+    })
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -115,11 +142,18 @@ async fn settings(KeyUser(u): KeyUser) -> Json<Settings> {
 struct NewSettings {
     /// Replaces the whole filter.
     filter: Option<BTreeMap<String, String>>,
+    /// Replaces the one for films. An empty one uses the other for films too.
+    film_filter: Option<BTreeMap<String, String>>,
+    filter_off: Option<bool>,
+    posters: Option<bool>,
+    start: Option<Calendar>,
     /// Emoji to change, by network. An empty one goes back to the usual emoji.
     #[serde(default)]
     emoji: BTreeMap<String, String>,
     default_emoji: Option<String>,
     nitro: Option<bool>,
+    /// Replaces which regular emails you get.
+    emails: Option<Vec<Letter>>,
 }
 
 /// Change some of your settings. What you leave out stays as it is.
@@ -127,10 +161,19 @@ struct NewSettings {
 async fn change_settings(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Body(n): Body<NewSettings>) -> Done {
     let mut p = u.prefs.clone();
     if let Some(f) = n.filter {
-        p = p.with_filter(&distrakkl_rules::filter::Filter::parse(f.iter().map(|(k, v)| (k.as_str(), v.as_str()))));
+        p = p.with_filter(&read_filter(&f));
     }
+    if let Some(f) = n.film_filter {
+        p = p.with_films((!f.is_empty()).then(|| read_filter(&f)).as_ref());
+    }
+    p.paused = n.filter_off.unwrap_or(p.paused);
+    p.posters = n.posters.unwrap_or(p.posters);
+    p.start = n.start.map_or(p.start, |k| k.slug().into());
     p.set_emoji(n.default_emoji.as_deref(), n.emoji.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     p.nitro = n.nitro.unwrap_or(p.nitro);
+    if let Some(l) = n.emails {
+        p.mail = l.iter().map(|l| l.name().to_string()).collect();
+    }
     app.save_prefs(&u, &p).await?;
     DONE
 }
@@ -180,6 +223,58 @@ async fn remove_key(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(id): 
 #[utoipa::path(get, path = "/api/v1/passkeys", tag = "Account", responses((status = 200, body = Vec<Passkey>)))]
 async fn passkeys(State(app): State<Arc<App>>, KeyUser(u): KeyUser) -> Answer<Vec<Passkey>> {
     Ok(Json(app.passkeys(&u).await?))
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct Named {
+    name: String,
+}
+
+/// Rename a passkey.
+#[utoipa::path(patch, path = "/api/v1/passkeys/{id}", tag = "Account", request_body = Named, responses((status = 204)))]
+async fn rename_passkey(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(id): Path<String>, Body(n): Body<Named>) -> Done {
+    app.rename_passkey(&u, &id, &n.name).await?;
+    DONE
+}
+
+/// Use the picture you have at a linked service.
+#[utoipa::path(post, path = "/api/v1/me/picture/{service}", tag = "Account", params(("service" = Service, Path)), responses((status = 204)))]
+async fn picture_from(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(s): Path<Service>) -> Done {
+    app.picture_from(&u, s).await?;
+    DONE
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct Email {
+    /// An empty one removes it.
+    email: String,
+}
+
+/// Change your email address. A new one gets an email with a link that has to be opened first.
+#[utoipa::path(put, path = "/api/v1/me/email", tag = "Account", request_body = Email, responses((status = 204)))]
+async fn set_email(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Body(e): Body<Email>) -> Done {
+    app.offer_email(&u, &e.email).await?;
+    DONE
+}
+
+#[derive(Serialize, ToSchema)]
+struct Sent {
+    /// False when there was nothing to write about.
+    sent: bool,
+}
+
+/// Send yourself one of the regular emails now.
+#[utoipa::path(post, path = "/api/v1/me/emails/{kind}", tag = "Account", params(("kind" = Letter, Path)), responses((status = 200, body = Sent)))]
+async fn send_letter(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(l): Path<Letter>) -> Answer<Sent> {
+    Ok(Json(Sent { sent: app.send_letter(&u, l).await? }))
+}
+
+/// What's new in each version, as Markdown.
+#[utoipa::path(get, path = "/api/v1/news", tag = "Account", responses((status = 200, body = String)))]
+async fn news(KeyUser(_u): KeyUser) -> &'static str {
+    crate::web::news::LOG
 }
 
 /// Remove a passkey.

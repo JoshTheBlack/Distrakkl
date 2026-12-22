@@ -7,8 +7,11 @@ use super::{Answer, Asked, Body, DONE, Done, Made};
 use crate::{
     App,
     auth::{KeyUser, User},
+    drawing::Look,
     error::{ApiFail, Fail, Res},
-    ranker::{Backup, Board, BoardName, Question, Removed, Rules, Seen},
+    links::Service,
+    ranker::{Backup, Board, BoardName, Question, Removed, RemovedTier, Rules, Seen},
+    ratings::Seeded,
 };
 use axum::{
     Json,
@@ -26,6 +29,7 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
     OpenApiRouter::new()
         .routes(routes!(boards, make_board))
         .routes(routes!(restore))
+        .routes(routes!(back_up_all))
         .routes(routes!(rankable))
         .routes(routes!(board, rename_board, remove_board))
         .routes(routes!(copy_board))
@@ -38,7 +42,13 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(add_tier))
         .routes(routes!(save_tier, remove_tier))
         .routes(routes!(move_tier))
-        .routes(routes!(add_items))
+        .routes(routes!(add_items, place_all))
+        .routes(routes!(rank_as))
+        .routes(routes!(collection))
+        .routes(routes!(seed))
+        .routes(routes!(usual_tiers))
+        .routes(routes!(removed_tiers))
+        .routes(routes!(restore_tier))
         .routes(routes!(removed))
         .routes(routes!(place, remove_item))
         .routes(routes!(restore_item))
@@ -97,6 +107,12 @@ struct Restored {
     id: i64,
     /// Titles that aren't known here and were left out.
     left_out: usize,
+}
+
+/// All your boards as backups. Restore them one at a time.
+#[utoipa::path(get, path = "/api/v1/boards/backup", tag = "Ranker", responses((status = 200, body = Vec<Backup>)))]
+async fn back_up_all(State(app): State<Arc<App>>, KeyUser(u): KeyUser) -> Answer<Vec<Backup>> {
+    Ok(Json(app.back_up_boards(&u).await?))
 }
 
 /// Make a board from a backup.
@@ -171,16 +187,119 @@ async fn markdown(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(id): Pa
     Ok(([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], app.board(&u, id).await?.markdown()))
 }
 
-/// A list of the board as a JPEG picture.
-#[utoipa::path(get, path = "/api/v1/boards/{id}/lists/{list}/picture", tag = "Ranker", responses((status = 200, body = Vec<u8>, content_type = "image/jpeg")))]
+/// The ranking as a picture.
+#[utoipa::path(get, path = "/api/v1/boards/{id}/lists/{list}/picture", tag = "Ranker", params(("id" = i64, Path), ("list" = i64, Path), Look), responses((status = 200, body = Vec<u8>, content_type = "image/jpeg")))]
 async fn picture(
     State(app): State<Arc<App>>,
     KeyUser(u): KeyUser,
     Path((id, list)): Path<(i64, i64)>,
+    Asked(look): Asked<Look>,
 ) -> Result<impl IntoResponse, ApiFail> {
     let b = app.board(&u, id).await?;
-    let l = b.lists.iter().find(|l| l.id == list).ok_or_else(|| Fail::missing("list"))?;
-    Ok(([(header::CONTENT_TYPE, "image/jpeg")], app.draw_list(&u, &b.name, l).await?))
+    if !b.lists.iter().any(|l| l.id == list) {
+        return Err(Fail::missing("list").into());
+    }
+    Ok(([(header::CONTENT_TYPE, look.kind().0)], app.draw_board(&u, &b, list, &look).await?))
+}
+
+/// What ratings to use.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct Ratings {
+    service: Service,
+    /// Only say what it would do.
+    #[serde(default)]
+    try_out: bool,
+}
+
+/// Put titles in a list by the ratings you gave them at a linked service: 10 in S, 9 in A, and so
+/// on. What is ranked already never moves.
+#[utoipa::path(post, path = "/api/v1/boards/{id}/lists/{list}/ratings", tag = "Ranker", params(("id" = i64, Path), ("list" = i64, Path), At), request_body = Ratings, responses((status = 200, body = Seeded)))]
+async fn seed(
+    State(app): State<Arc<App>>,
+    KeyUser(u): KeyUser,
+    Path((id, list)): Path<(i64, i64)>,
+    Asked(v): Asked<At>,
+    Body(r): Body<Ratings>,
+) -> Answer<Seeded> {
+    Ok(Json(app.seed(&u, &at(&app, &u, id, v).await?, list, r.service, !r.try_out).await?))
+}
+
+/// Add those of the tiers S to F that a list doesn't have.
+#[utoipa::path(post, path = "/api/v1/boards/{id}/lists/{list}/usual-tiers", tag = "Ranker", params(("id" = i64, Path), ("list" = i64, Path), At), responses((status = 200, body = Changed)))]
+async fn usual_tiers(
+    State(app): State<Arc<App>>,
+    KeyUser(u): KeyUser,
+    Path((id, list)): Path<(i64, i64)>,
+    Asked(v): Asked<At>,
+) -> Answer<Changed> {
+    changed(app.add_usual_tiers(&u, &at(&app, &u, id, v).await?, list).await?)
+}
+
+/// Tiers that were removed in the last 30 days.
+#[utoipa::path(get, path = "/api/v1/boards/{id}/removed-tiers", tag = "Ranker", responses((status = 200, body = Vec<RemovedTier>)))]
+async fn removed_tiers(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(id): Path<i64>) -> Answer<Vec<RemovedTier>> {
+    Ok(Json(app.removed_tiers(&u, id).await?))
+}
+
+/// Put a removed tier back, with those of its titles that are still in the pool.
+#[utoipa::path(post, path = "/api/v1/boards/{id}/tiers/{tier}/restore", tag = "Ranker", params(("id" = i64, Path), ("tier" = i64, Path), At), responses((status = 200, body = Changed)))]
+async fn restore_tier(
+    State(app): State<Arc<App>>,
+    KeyUser(u): KeyUser,
+    Path((id, tier)): Path<(i64, i64)>,
+    Asked(v): Asked<At>,
+) -> Answer<Changed> {
+    changed(app.restore_tier(&u, &at(&app, &u, id, v).await?, tier).await?)
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct Several {
+    titles: Vec<Pick>,
+    /// Leave it out to put them back in the pool.
+    tier: Option<i64>,
+    /// Take them off the board instead.
+    #[serde(default)]
+    remove: bool,
+}
+
+/// Rank several titles at the end of a tier, put them back in the pool, or take them off.
+#[utoipa::path(put, path = "/api/v1/boards/{id}/titles", tag = "Ranker", params(("id" = i64, Path), At), request_body = Several, responses((status = 200, body = Changed)))]
+async fn place_all(
+    State(app): State<Arc<App>>,
+    KeyUser(u): KeyUser,
+    Path(id): Path<i64>,
+    Asked(v): Asked<At>,
+    Body(s): Body<Several>,
+) -> Answer<Changed> {
+    let (b, which) = (at(&app, &u, id, v).await?, s.titles.iter().map(|p| (p.title, p.season)).collect());
+    changed(if s.remove { app.remove_items(&u, &b, &which).await? } else { app.place_all(&u, &b, &which, s.tier).await? })
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct As {
+    /// The season to rank, or 0 for the whole show.
+    season: i64,
+}
+
+/// Rank one season instead of the whole show, or the other way round, in the same place.
+#[utoipa::path(put, path = "/api/v1/boards/{id}/titles/{title}/{season}/as", tag = "Ranker", params(("id" = i64, Path), ("title" = i64, Path), ("season" = i64, Path), At), request_body = As, responses((status = 200, body = Changed)))]
+async fn rank_as(
+    State(app): State<Arc<App>>,
+    KeyUser(u): KeyUser,
+    Path((id, title, season)): Path<(i64, i64, i64)>,
+    Asked(v): Asked<At>,
+    Body(a): Body<As>,
+) -> Answer<Changed> {
+    changed(app.rank_as(&u, &at(&app, &u, id, v).await?, title, season, a.season).await?)
+}
+
+/// The numbers of all films in the collection a film belongs to.
+#[utoipa::path(get, path = "/api/v1/titles/{id}/collection", tag = "Titles", responses((status = 200, body = Vec<i64>)))]
+async fn collection(State(app): State<Arc<App>>, KeyUser(_u): KeyUser, Path(id): Path<i64>) -> Answer<Vec<i64>> {
+    Ok(Json(app.collection(id).await?))
 }
 
 /// Add a list with the usual tiers.

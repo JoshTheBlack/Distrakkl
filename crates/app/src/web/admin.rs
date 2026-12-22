@@ -35,6 +35,9 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/admin/test/{page}", post(test))
         .route("/admin/switch", post(mail_unswitched))
         .route("/admin/link", post(link))
+        .route("/admin/link/cancel", post(cancel_link))
+        .route("/admin/addresses", get(addresses).post(release))
+        .route("/admin/upgrade", get(upgrade))
         .route("/admin/invite", post(invite))
         .route("/admin/invite/cancel", post(cancel_invite))
         .route("/admin/settings/{page}", get(settings).post(save_settings))
@@ -57,6 +60,7 @@ fn frame(app: &App, u: &User, here: &str, title: &str, body: Html) -> Html {
                     (link("/admin/activity", "Activity"))
                     h3 { "Manage" }
                     (link("/admin/people", "People"))
+                    (link("/admin/addresses", "Old addresses"))
                     h3 { "Change" }
                     @for (id, label, _) in PAGES { (link(&format!("/admin/settings/{id}"), label)) }
                 }
@@ -73,6 +77,34 @@ pub struct Tried {
     pub works: bool,
     pub said: String,
 }
+
+/// What came along from the previous version.
+#[derive(Serialize, ToSchema)]
+pub struct Upgrade {
+    pub at: i64,
+    pub moved: std::collections::BTreeMap<String, usize>,
+    /// What was left behind, each with the reason.
+    pub left: Vec<String>,
+}
+
+/// What each table holds, in the words people know. The rest are details of these.
+const MOVED: [(&str, &str); 15] = [
+    ("person", "People"),
+    ("passkey", "Passkeys"),
+    ("identity", "Accounts at the sign-in provider"),
+    ("link", "Linked Trakt and Simkl accounts"),
+    ("title", "Titles"),
+    ("airing", "Dates"),
+    ("hidden", "Hidden titles"),
+    ("view", "Saved calendars"),
+    ("share", "Shared pages"),
+    ("play", "Episodes and films watched"),
+    ("tracked", "Seasons on Distrakt"),
+    ("to_watch", "Films to watch"),
+    ("month_line", "Lines of monthly posts"),
+    ("board", "Ranking boards"),
+    ("board_item", "Ranked titles"),
+];
 
 /// Something an administrator should look at, and where.
 #[derive(Serialize, ToSchema)]
@@ -121,12 +153,27 @@ impl App {
         Ok(Some(out))
     }
 
+    pub async fn upgrade(&self, by: &User) -> Res<Upgrade> {
+        by.needs_admin()?;
+        let note = self.note("imported").await?.and_then(|n| serde_json::from_str::<serde_json::Value>(&n).ok());
+        let v = note.ok_or_else(|| Fail::new(404, "This wasn't upgraded from the previous version."))?;
+        let count = |t: &str| v["moved"][t].as_u64().map(|n| n as usize);
+        Ok(Upgrade {
+            at: self.note("moved").await?.and_then(|m| m.parse().ok()).unwrap_or(0),
+            moved: MOVED.iter().filter_map(|(t, label)| Some((label.to_string(), count(t)?))).collect(),
+            left: v["left"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(String::from)).collect(),
+        })
+    }
+
     pub async fn attention(&self) -> Res<Vec<Attention>> {
         let mut out = vec![];
         let mut add = |text: &str, to| out.push(Attention { text: text.into(), to });
         let set = |n: &str| self.setting(n).is_some();
         if !set("tmdb_api_key") {
             add("There is no TMDB key yet, so titles have few details and some are missing.", "/admin/settings/titles");
+        }
+        if !self.cfg.past_keys.is_empty() {
+            add("Every saved secret now uses the new APP_KEY, so APP_KEY_PREVIOUS can be removed.", "/admin");
         }
         let old = self.old_passwords().await?;
         if old > 0 {
@@ -179,6 +226,7 @@ async fn overview(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
                 }
             }
         }
+        @if app.note("imported").await?.is_some() { p { a.btn href="/admin/upgrade" { "What came along from the previous version" } } }
         p.faint { "Distrakkl " (env!("CARGO_PKG_VERSION")) " on " (format!("{:?}", app.db.dialect())) "." }
     };
     Ok(frame(&app, &u, "/admin", "Overview", body))
@@ -209,6 +257,7 @@ async fn activity(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
 
 async fn people(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
     let all = app.people().await?;
+    let open = app.open_links(&u).await?;
     let body = html! {
         div.panel.scroll {
             table.table {
@@ -240,6 +289,19 @@ async fn people(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
                 @if reachable < old.len() { p.dim { "The previous version kept no email addresses. Open each person below to fill theirs in." } }
                 @if !app.sends_mail() { p.dim { "With email set up, they can all be sent a one-time link, and reminders before the end. " a href="/admin/settings/email" { "Set up email" } } }
                 @else if reachable > 0 { (ask(&u, "/admin/switch", &[], &format!("Email a link to {reachable}"), &format!("Each gets a one-time link of their own at: {}.", old.iter().filter_map(|p| Some(format!("{} ({})", p.name, p.email.as_deref()?))).collect::<Vec<_>>().join(", ")), "Send them")) }
+            }
+        }
+        @if !open.is_empty() {
+            section.panel.stack {
+                h2 { "One-time links not used yet" }
+                ul.lines {
+                    @for l in &open {
+                        li {
+                            span.grow { b { (if l.name.is_empty() { "Someone new" } else { &l.name }) } span.faint { ", works until " (when(&u, l.expires)) } }
+                            (act(&u, "/admin/link/cancel", &[("id", &l.id)], "small", "Cancel"))
+                        }
+                    }
+                }
             }
         }
         section.panel.stack {
@@ -294,12 +356,15 @@ async fn person(State(app): State<Arc<App>>, Admin(u): Admin, Path(id): Path<i64
                 @if let Some(g) = grouped { p.faint { "Administrators are the members of the group \"" (g) "\" at the sign-in provider." } }
                 @else if p.admin { (act(&u, &to, &[("do", "demote")], "", "Stop being an administrator")) }
                 @else { (act(&u, &to, &[("do", "promote")], "", "Make an administrator")) }
+                (act(&u, &to, &[("do", "sign-out")], "", "Sign them out everywhere"))
+                @if p.can_sign_in && id != u.id { (ask(&u, &to, &[("do", "forget-sign-in")], "Remove their ways to sign in", "For a lost or stolen device: their passkeys, sign-in account and API keys stop working. Then send them a one-time link.", "Remove them")) }
                 @if app.cfg.rehearsal { (act(&u, "/view-as", &[("person", &id.to_string())], "", "Look at the app as them")) }
             }
             section.panel.stack {
                 h2 { "Leaving" }
                 @if p.disabled { (act(&u, &to, &[("do", "enable")], "", "Switch account back on")) }
                 @else { p.dim { "Switching an account off signs them out and keeps everything of theirs." } (act(&u, &to, &[("do", "disable")], "risky", "Switch account off")) }
+                (ask(&u, &to, &[("do", "empty")], "Empty the account", &format!("Deletes the history, Distrakt, rankings, shared pages, calendars and linked accounts of {}, who can still sign in. This can't be undone.", p.name), "Empty it"))
                 (ask(&u, &to, &[("do", "delete")], "Delete", &format!("Deletes {} and everything of theirs. This can't be undone.", p.name), "Delete everything"))
             }
         }
@@ -315,6 +380,9 @@ async fn change_person(State(app): State<Arc<App>>, Path(id): Path<i64>, p: Post
         "demote" => app.set_admin(&p.user, id, false).await?,
         "enable" => app.set_disabled(&p.user, id, false).await?,
         "disable" => app.set_disabled(&p.user, id, true).await?,
+        "sign-out" => app.sign_out(&p.user, id).await?,
+        "forget-sign-in" => app.forget_sign_in(&p.user, id).await?,
+        "empty" => app.empty_person(&p.user, id).await?,
         "delete" => {
             app.delete_person(&p.user, id).await?;
             return Ok(Redirect::to("/admin/people").into_response());
@@ -322,6 +390,52 @@ async fn change_person(State(app): State<Arc<App>>, Path(id): Path<i64>, p: Post
         _ => return Err(Fail::bad("Nothing was chosen.")),
     }
     Ok(p.done())
+}
+
+async fn cancel_link(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
+    app.cancel_link(&p.user, p.form.get("id")).await?;
+    Ok(p.done())
+}
+
+async fn addresses(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
+    let all = app.retired(&u).await?;
+    let body = html! {
+        p { "Addresses of shared pages that were removed or moved. Nobody but their owner can use them, because old links would then lead to a stranger's page. Release one to let anyone have it." }
+        @if all.is_empty() { p.dim { "There are none." } }
+        @else {
+            ul.lines.panel {
+                @for r in &all {
+                    li {
+                        span.grow { b { "/" (r.path) } br; span.faint { @if let Some(o) = &r.owner { "Was " (o) "'s" } @else { "Its owner is gone" } ", since " (when(&u, r.at)) } }
+                        (act(&u, "/admin/addresses", &[("path", &r.path)], "small", "Release"))
+                    }
+                }
+            }
+        }
+    };
+    Ok(frame(&app, &u, "/admin/addresses", "Old addresses", body))
+}
+
+async fn release(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
+    app.release(&p.user, p.form.get("path")).await?;
+    Ok(p.done())
+}
+
+async fn upgrade(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
+    let r = app.upgrade(&u).await?;
+    let body = html! {
+        p { "Moved on " (when(&u, r.at)) ". The old database wasn't changed, so the previous version can still be started with it." }
+        section.panel.stack {
+            h2 { "Left behind" }
+            @if r.left.is_empty() { p.good { "Nothing." } }
+            @else { ul.lines { @for l in &r.left { li { (l) } } } }
+        }
+        section.panel.stack {
+            h2 { "Brought along" }
+            table.table { tbody { @for (what, n) in &r.moved { tr { td { (what) } td.num { (super::calendar::number(*n)) } } } } }
+        }
+    };
+    Ok(frame(&app, &u, "/admin", "From the previous version", body))
 }
 
 async fn link(State(app): State<Arc<App>>, p: Posted) -> Res<Html> {

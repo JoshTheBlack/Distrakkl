@@ -2,7 +2,7 @@
 FROM rust:alpine AS build
 RUN apk add --no-cache musl-dev cmake make perl gcc g++ clang-dev linux-headers ca-certificates
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock CHANGELOG.md ./
 COPY crates crates
 ENV LIBSQLITE3_FLAGS="-DSQLITE_DEFAULT_MEMSTATUS=0"
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target \

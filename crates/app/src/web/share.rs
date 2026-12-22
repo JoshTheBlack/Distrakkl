@@ -8,19 +8,20 @@ use super::{
 use crate::{
     App,
     auth::{Posted, User},
-    calendar::{Kind, Mark, parse_query, write_query},
+    calendar::{Kind, Mark},
     drawing::Preview,
     error::{Fail, Res},
-    shares::MOST,
+    shares::{MOST, Page, Share, Shared, Visit},
 };
 use axum::{
     Router,
-    extract::{Path, Query, RawQuery, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use distrakkl_rules::day;
+use jiff::tz;
 use maud::{Html, html};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -35,48 +36,98 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/{form}/{name}/title/{id}", get(visit_title))
 }
 
-async fn list(State(app): State<Arc<App>>, u: User, RawQuery(raw): RawQuery) -> Res<Html> {
-    let chosen = parse_query(&raw.unwrap_or_default()).ok();
+/// The choices about a shared page, for a new one or one there is.
+fn fields(p: &Page, u: &User) -> Html {
+    let fixed = day::parse_month(&p.opens);
+    html! {
+        label { "What it shows" select name="kind" { @for (k, slug, label) in Kind::EVERY { option value=(slug) selected[k == p.kind] { (if k == Kind::Watching { "Everything" } else { label }) } } } }
+        div.row {
+            label.grow { "Looks like" select name="cards" { option value="" { "Posters with facts beside them" } option value="posters" selected[p.posters] { "Only posters" } } }
+            label.grow { "Opens on" select name="opens" {
+                option value="" { "This month" }
+                option value="next" selected[p.opens == "next"] { "Next month" }
+                option value="month" selected[fixed.is_some()] { "The month below" }
+            } }
+        }
+        div.row {
+            label.grow { "Month, if it opens on one" input type="month" name="month" value=(fixed.map(day::month_name).unwrap_or_default()); }
+            label.grow { "Time zone" input name="zone" list="zones" value=(p.zone) placeholder=(u.zone_name); }
+        }
+        (shell::check("seen", "yes", p.seen, shell::text("Show visitors which ones I've seen")))
+    }
+}
+
+fn read(p: &Posted) -> Page {
+    let f = &p.form;
+    Page {
+        kind: Kind::parse(f.get("kind")).unwrap_or(Kind::Premieres),
+        posters: f.get("cards") == "posters",
+        zone: f.get("zone").trim().into(),
+        opens: if f.get("opens") == "month" { f.get("month").into() } else { f.get("opens").into() },
+        seen: f.has("seen"),
+    }
+}
+
+async fn list(State(app): State<Arc<App>>, u: User, Query(q): Query<Of>) -> Res<Html> {
+    let fresh = Page { kind: Kind::parse(&q.kind).unwrap_or(Kind::Premieres), posters: u.prefs.posters, ..Page::default() };
     let all = app.shares(&u).await?;
+    let ending = html! { input name="ending" maxlength="40" pattern=r"[A-Za-z0-9\-]{3,40}" placeholder="my-calendar"; };
     let body = html! {
         h1 { "Shared calendars" }
-        p { "A shared page shows one of your calendars to anyone who has its address. They don't need an account, and can't change anything." }
+        p { "A shared page shows what you marked as watching to anyone who has its address. They don't need an account, and can't change anything." }
         section.panel.stack {
             h2 { "Share a calendar" }
             form.stack method="post" action="/shares" {
                 (csrf(&u))
-                label { "What it shows" select name="query" {
-                    @if let Some((k, f)) = &chosen { option value=(write_query(*k, f)) { "What you were just looking at: " (k.label()) } }
-                    @for (k, _, label) in Kind::EVERY.iter().filter(|k| k.0 != Kind::Watching && k.0 != Kind::All) { option value=(write_query(*k, &u.prefs.filter())) { (label) ", with your usual filter" } }
-                } }
-                (shell::check("mine", "yes", false, shell::text("Only what I'm watching")))
-                label { "Ending of the address, if you want one that's easy to remember" input name="ending" maxlength="40" pattern=r"[A-Za-z0-9\-]{3,40}" placeholder="my-calendar"; }
+                (fields(&fresh, &u))
+                label { "Ending of the address, if you want one that's easy to remember" (ending) }
                 p { button.main { "Share it" } }
             }
         }
-        @if !all.is_empty() {
-            section.panel.stack {
-                h2 { "Yours" }
-                ul.lines {
-                    @for s in &all {
-                        li {
-                            span.grow { a href=(s.address) { (s.address) } br; span.faint { (s.shows) @if s.only_mine { ", only what you're watching" } @if s.in_posts { ", written under your posts" } } }
-                            input.sr id={ "s" (s.id) } value=(s.address) readonly tabindex="-1" aria-hidden="true";
-                            button.small data-copy={ "#s" (s.id) } { "Copy" }
-                            a.btn.small href={ "/shares/" (s.id) "/picture" } { "Preview picture" }
-                            (act(&u, "/shares/do", &[("do", "post"), ("id", &if s.in_posts { 0 } else { s.id }.to_string())], "small", if s.in_posts { "Take off my posts" } else { "Put under my posts" }))
-                            (shell::ask(&u, "/shares/do", &[("do", "remove"), ("id", &s.id.to_string())], "Remove", "The address will stop working.", "Remove it"))
-                        }
-                    }
-                }
-            }
-        }
+        @for s in &all { (mine(&u, s, &ending)) }
+        (shell::zones())
     };
     Ok(page(&app, &u, "Shared calendars", At::Calendar, "mid stack", body))
 }
 
+fn mine(u: &User, s: &Share, ending: &Html) -> Html {
+    let id = s.id.to_string();
+    html! {
+        section.panel.stack {
+            div.row {
+                span.grow { a href=(s.address) { (s.address) } br; span.faint { (s.page.kind.label()) @if s.page.seen { ", with what you've seen" } @if s.in_posts { ", written under your posts" } } }
+                input.sr id={ "s" (id) } value=(s.address) readonly tabindex="-1" aria-hidden="true";
+                button.small data-copy={ "#s" (id) } { "Copy" }
+                a.btn.small href={ "/shares/" (id) "/picture" } { "Preview picture" }
+                (act(u, "/shares/do", &[("do", "post"), ("id", if s.in_posts { "0" } else { &id })], "small", if s.in_posts { "Take off my posts" } else { "Put under my posts" }))
+            }
+            details {
+                summary { "Change" }
+                div.stack {
+                    form.stack method="post" action="/shares/do" {
+                        (csrf(u))
+                        input type="hidden" name="do" value="change";
+                        input type="hidden" name="id" value=(id);
+                        (fields(&s.page, u))
+                        p { button.main { "Save" } }
+                    }
+                    form.stack method="post" action="/shares/do" {
+                        (csrf(u))
+                        input type="hidden" name="do" value="move";
+                        input type="hidden" name="id" value=(id);
+                        label { "New ending. Leave it empty for one nobody can guess" (ending) }
+                        p.faint { "The address it has now stops working, and nobody else can take it." }
+                        p { button { "Change the address" } }
+                    }
+                    (shell::ask(u, "/shares/do", &[("do", "remove"), ("id", &id)], "Remove", "The address will stop working.", "Remove it"))
+                }
+            }
+        }
+    }
+}
+
 async fn make(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
-    app.make_share(&p.user, p.form.get("query"), p.form.get("ending"), p.form.has("mine")).await?;
+    app.make_share(&p.user, &read(&p), p.form.get("ending")).await?;
     Ok(axum::response::Redirect::to("/shares").into_response())
 }
 
@@ -84,6 +135,8 @@ async fn change(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
     let id = p.form.number("id")?;
     match p.form.get("do") {
         "post" => app.share_in_posts(&p.user, id).await?,
+        "change" => app.change_share(&p.user, id, &read(&p)).await?,
+        "move" => drop(app.move_share(&p.user, id, p.form.get("ending")).await?),
         "remove" => app.remove_share(&p.user, id).await?,
         _ => return Err(Fail::bad("Say what to do with it.")),
     }
@@ -91,8 +144,9 @@ async fn change(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
 }
 
 /// Where the picture of one month of a shared page is. The address differs whenever the picture does.
-fn card_address(path: &str, month: i64, p: &Preview) -> String {
-    format!("{path}/card.jpg?month={}&v={}", day::month_name(month), p.version())
+fn card_address(path: &str, q: &Of, month: i64, p: &Preview) -> String {
+    let of = q.with(&format!("{path}/card.jpg"), "month", &day::month_name(month));
+    format!("{}&v={}", of.trim_start_matches('/'), p.version())
 }
 
 async fn choose(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, Query(q): Query<Of>) -> Res<Html> {
@@ -100,7 +154,7 @@ async fn choose(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, Query
     let at = |m: i64| format!("/shares/{id}/picture?month={}", day::month_name(m));
     // Drawn from what is stored, exactly as a visitor's would be.
     let path = c.share.address.strip_prefix(&app.cfg.link("/")).unwrap_or_default();
-    let p = app.preview(&app.shared(path, Some(c.month)).await?).await?;
+    let p = app.preview(&app.shared(path, Visit { month: Some(c.month), ..Visit::default() }).await?).await?;
     let body = html! {
         p { a href="/shares" { "‹ Shared calendars" } }
         div.row.moves {
@@ -109,7 +163,7 @@ async fn choose(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, Query
             a.btn href=(at(c.month + 1)) rel="next" aria-label="Next month" { "›" }
         }
         p { "Discord and other sites show this picture when you post " a href=(c.share.address) { (c.share.address) } "." }
-        img.preview-card src={ "/" (card_address(path, c.month, &p)) } width="1200" height="630" alt=(format!("{}, {}", day::month_label(c.month), p.count()));
+        img.preview-card src={ "/" (card_address(path, &Of::default(), c.month, &p)) } width="1200" height="630" alt=(format!("{}, {}", day::month_label(c.month), p.count()));
         @if !c.titles.is_empty() {
             form.panel.stack method="post" action={ "/shares/" (id) "/picture" } {
                 (csrf(&u))
@@ -132,10 +186,37 @@ async fn chosen(State(app): State<Arc<App>>, Path(id): Path<i64>, p: Posted) -> 
     Ok(p.done())
 }
 
-#[derive(Deserialize)]
+/// What the address of a visit says, after the question mark. Everything is optional.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
 struct Of {
-    #[serde(default)]
     month: String,
+    kind: String,
+    cards: String,
+    zone: String,
+}
+
+impl Of {
+    fn visit(&self) -> Visit {
+        Visit {
+            month: day::parse_month(&self.month),
+            kind: Kind::parse(&self.kind),
+            zone: Some(self.zone.clone()).filter(|z| tz::TimeZone::get(z).is_ok()),
+        }
+    }
+
+    /// The address of the same page with one thing different.
+    fn with(&self, path: &str, name: &str, value: &str) -> String {
+        let mut q = url::form_urlencoded::Serializer::new(String::new());
+        for (n, v) in [("kind", &self.kind), ("month", &self.month), ("cards", &self.cards), ("zone", &self.zone)] {
+            let v = if n == name { value } else { v };
+            if !v.is_empty() {
+                q.append_pair(n, v);
+            }
+        }
+        let q = q.finish();
+        if q.is_empty() { format!("/{path}") } else { format!("/{path}?{q}") }
+    }
 }
 
 /// The three forms an address can have: random, a user name from the previous version, and chosen.
@@ -149,36 +230,58 @@ fn path(form: &str, name: &str) -> Res<String> {
 async fn visit(State(app): State<Arc<App>>, Path((form, name)): Path<(String, String)>, Query(q): Query<Of>) -> Res<Html> {
     let path = path(&form, &name)?;
     app.watch_proxy();
-    let s = app.shared(&path, day::parse_month(&q.month)).await?;
+    let s = app.shared(&path, q.visit()).await?;
     let (u, today) = (&s.owner, s.owner.today());
-    let at = |m: i64| format!("/{path}?month={}", day::month_name(m));
+    let at = |m: i64| q.with(&path, "month", &day::month_name(m));
     let what = format!("{}, {}", s.kind.label(), day::month_label(s.month));
     let preview = app.preview(&s).await?;
     let about = format!("{} on {}'s calendar", preview.count(), u.name);
-    let picture = app.cfg.link(&format!("/{}", card_address(&path, s.month, &preview)));
+    let picture = app.cfg.link(&format!("/{}", card_address(&path, &q, s.month, &preview)));
+    let posters = if q.cards.is_empty() { s.page.posters } else { q.cards == "posters" };
     let body = html! {
+        nav.chips aria-label="Which calendar" {
+            @for (k, slug, label) in Kind::EVERY { a.btn.small.on[k == s.kind] href=(q.with(&path, "kind", slug)) { (if k == Kind::Watching { "Everything" } else { label }) } }
+        }
         div.row.moves {
             a.btn href=(at(s.month - 1)) rel="prev" aria-label="Previous month" { "‹" }
             h1 { (what) }
             a.btn href=(at(s.month + 1)) rel="next" aria-label="Next month" { "›" }
+            span.grow {}
+            a.btn.small href=(q.with(&path, "cards", if posters { "beside" } else { "posters" })) { (if posters { "Show facts" } else { "Only posters" }) }
         }
-        p.dim { (u.name) "'s calendar. Times are for " (u.zone_name.replace('_', " ")) "." }
-        div hx-target="#panel" hx-swap="innerHTML" {
+        div.row.between {
+            p.dim { "What " (u.name) " is watching." }
+            form.row method="get" action={ "/" (path) } {
+                @for (n, v) in [("kind", &q.kind), ("month", &q.month), ("cards", &q.cards)] { @if !v.is_empty() { input type="hidden" name=(n) value=(v); } }
+                label.row { "Times for" input.short name="zone" list="zones" value=(u.zone_name); }
+                (shell::zones())
+                button.small { "Change" }
+                button.small type="button" data-here="zone" { "Use mine" }
+            }
+        }
+        (listing(&s, &path, &q, posters, today))
+    };
+    let address = app.cfg.link(&if q.month.is_empty() { q.with(&path, "", "") } else { at(s.month) });
+    Ok(shell::public(&what, &about, Some(&picture), &address, body))
+}
+
+fn listing(s: &Shared, path: &str, q: &Of, posters: bool, today: i64) -> Html {
+    let details = q.with(path, "month", &day::month_name(s.month)).replacen(path, &format!("{path}/title/#"), 1);
+    html! {
+        div hx-boost="true" hx-push-url="false" hx-target="#panel" hx-swap="innerHTML show:none" {
             @for group in s.cards.chunk_by(|a, b| a.day == b.day) {
-                section.day.today[group[0].day == today] { h2 { (brief(group[0].day)) } div.cards { @for c in group { (card(u, c, false, &format!("/{path}/title/{}", c.title))) } } }
+                section.day.today[group[0].day == today] { h2 { (brief(group[0].day)) } div.cards.posters[posters] { @for c in group { (card(&s.owner, c, false, &details.replacen('#', &c.title.to_string(), 1))) } } }
             }
         }
         @if s.cards.is_empty() { div.panel.empty { p { "Nothing this month." } } }
-    };
-    let address = app.cfg.link(&if q.month.is_empty() { format!("/{path}") } else { at(s.month) });
-    Ok(shell::public(&what, &about, Some(&picture), &address, body))
+    }
 }
 
 /// The picture other sites show of a shared page.
 async fn visit_card(State(app): State<Arc<App>>, Path((form, name)): Path<(String, String)>, Query(q): Query<Of>) -> Res<Response> {
     let path = path(&form, &name)?;
     app.watch_proxy();
-    let p = app.preview(&app.shared(&path, day::parse_month(&q.month)).await?).await?;
+    let p = app.preview(&app.shared(&path, q.visit()).await?).await?;
     let body = app.draw_card(&p).await?;
     // The address changes with the picture, so whoever has it needn't ask again soon.
     let keep = [(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "public, max-age=3600")];
@@ -186,27 +289,30 @@ async fn visit_card(State(app): State<Arc<App>>, Path((form, name)): Path<(Strin
 }
 
 /// Details for a visitor, and only of titles the shared page itself lists.
-async fn visit_title(State(app): State<Arc<App>>, Path((form, name, id)): Path<(String, String, i64)>, headers: HeaderMap) -> Res<Html> {
+async fn visit_title(
+    State(app): State<Arc<App>>,
+    Path((form, name, id)): Path<(String, String, i64)>,
+    Query(q): Query<Of>,
+    headers: HeaderMap,
+) -> Res<Html> {
     let path = path(&form, &name)?;
-    let mut s = app.shared(&path, None).await?;
+    let s = app.shared(&path, q.visit()).await?;
     if !s.cards.iter().any(|c| c.title == id) {
-        let this = s.month;
-        // Another month of the same page, when the visitor had moved on.
-        let from = headers.get("referer").and_then(|v| v.to_str().ok()).and_then(|r| r.split("month=").nth(1)).and_then(day::parse_month);
-        s = app.shared(&path, from.or(Some(this))).await?;
-        if !s.cards.iter().any(|c| c.title == id) {
-            return Err(Fail::missing("title on this page"));
-        }
+        return Err(Fail::missing("title on this page"));
     }
     let mut d = app.details(&s.owner, id).await?;
     // What the owner has seen and marked is theirs to tell.
-    (d.mark, d.watching, d.own_history, d.last_seen) = (Mark::None, false, false, None);
-    d.seasons.iter_mut().for_each(|x| {
-        (x.watched, x.tracked) = (0, false);
-        x.episodes.iter_mut().for_each(|e| e.seen = None);
-    });
+    (d.mark, d.watching, d.own_history) = (Mark::None, false, false);
+    d.seasons.iter_mut().for_each(|x| x.tracked = false);
+    if !s.page.seen {
+        d.last_seen = None;
+        d.seasons.iter_mut().for_each(|x| {
+            x.watched = 0;
+            x.episodes.iter_mut().for_each(|e| e.seen = None);
+        });
+    }
     let over = headers.contains_key("hx-request");
-    let panel = title::panel(&s.owner, &d, over, false);
+    let panel = title::panel(&s.owner, &d, over, false, None);
     if over {
         return Ok(panel);
     }

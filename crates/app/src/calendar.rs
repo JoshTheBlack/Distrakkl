@@ -5,7 +5,7 @@ use crate::{
     auth::User,
     error::{Fail, Res},
     ids::{self, now},
-    titles::marks,
+    titles::{marks, unbar},
 };
 use distrakkl_rules::{
     day,
@@ -76,6 +76,20 @@ pub struct Ask {
     pub filter: Filter,
     /// Show what the filter or the person hid as well, marked as such.
     pub hidden: bool,
+    /// Only what the person is watching, whatever the filter says.
+    pub mine: bool,
+    /// Point out what was first listed after this moment.
+    pub since: Option<i64>,
+}
+
+impl Ask {
+    pub fn new(kind: Kind, from: i64, to: i64, filter: Filter) -> Self {
+        Self { kind, from, to, filter, hidden: false, mine: false, since: None }
+    }
+
+    fn mine(&self) -> bool {
+        self.mine || self.kind == Kind::Watching
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -88,7 +102,7 @@ pub enum Mark {
 }
 
 /// One title on one day: an episode, several of one season, or a film.
-#[derive(Clone, Debug, Serialize, ToSchema)]
+#[derive(Clone, Debug, Default, Serialize, ToSchema)]
 pub struct Card {
     pub title: i64,
     pub movie: bool,
@@ -116,12 +130,35 @@ pub struct Card {
     pub episodes: i64,
     pub episode_name: String,
     pub runtime: Option<i64>,
+    /// Such as returning or ended.
+    pub status: String,
+    /// The American age rating, such as tv-ma.
+    pub age: String,
+    /// What kind of show it is, such as scripted.
+    pub form: String,
+    /// Out of 100, at TMDB and at IMDb.
+    pub rating: Option<i64>,
+    pub imdb: Option<i64>,
     #[serde(skip)]
     pub popularity: Option<i64>,
+    #[serde(skip)]
+    pub keywords: String,
+    #[serde(skip)]
+    pub services: i64,
+    #[serde(skip)]
+    pub described: bool,
+    /// The address of the network's logo, if it has one.
+    pub logo: Option<String>,
     /// 1 mid-season finale, 2 season finale, 3 the end of the show.
     pub finale: i64,
     /// For a film: how it is released.
     pub release: &'static str,
+    /// The country of that release, when it isn't the usual one.
+    pub market: String,
+    /// Whether you've seen all of it.
+    pub seen: bool,
+    /// First listed after the moment you asked about.
+    pub new: bool,
     pub mark: Mark,
     /// Why the filter leaves it out, when it was asked to be shown anyway.
     #[schema(value_type = Option<String>)]
@@ -135,7 +172,13 @@ pub fn as_date<S: serde::Serializer>(d: &i64, s: S) -> Result<S::Ok, S::Error> {
 impl Card {
     /// Which episodes, or how a film is released.
     pub fn code(&self) -> String {
-        if self.movie { self.release.into() } else { ics::numbers(self.season, self.first, self.last, self.episodes) }
+        if self.movie && !self.market.is_empty() {
+            format!("{} {}", self.release, self.market.to_uppercase())
+        } else if self.movie {
+            self.release.into()
+        } else {
+            ics::numbers(self.season, self.first, self.last, self.episodes)
+        }
     }
 
     /// What is special about it, if anything.
@@ -160,12 +203,63 @@ pub struct Found {
     pub left_out: BTreeMap<String, usize>,
     /// How many titles you hid yourself.
     pub hidden: usize,
+    /// Changes when what is listed does, but not with your marks.
+    #[serde(skip)]
+    pub version: u64,
+}
+
+impl Found {
+    /// How many titles there are, a show with several episodes counting once.
+    pub fn titles(&self) -> usize {
+        self.cards.iter().map(|c| c.title).collect::<HashSet<_>>().len()
+    }
+}
+
+/// How many titles a month of a calendar had when its owner last looked.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct Tally {
+    /// The day they looked, such as 2026-10-05.
+    #[serde(serialize_with = "as_date")]
+    #[schema(value_type = String)]
+    pub day: i64,
+    pub titles: i64,
 }
 
 /// Films TMDB gives less attention than this, times 100, count as hardly heard of.
 const KNOWN: i64 = 200;
 
 const RELEASES: [&str; 7] = ["Release", "Premiere", "Limited release", "In cinemas", "Digital", "On disc", "On TV"];
+
+/// What a filter calls each kind of film release. The numbers are TMDB's.
+pub const RELEASE_NAMES: [&str; 7] = ["", "", "limited", "cinema", "digital", "disc", "tv"];
+
+/// What cards need to know about a title, in the order `card` reads it.
+const ABOUT: &str = "t.name, t.year, t.network, t.country, t.language, t.genres, t.poster, t.runtime, t.popularity, t.status, t.age, t.form, t.rating, t.imdb, t.services, t.described";
+
+/// A card with everything about the title filled in, from a row where `ABOUT` starts at `at`.
+fn card(r: &mut distrakkl_store::Row, at: usize) -> Card {
+    Card {
+        name: r.take(at),
+        year: r.opt_int(at + 1),
+        network: r.take(at + 2),
+        country: r.take(at + 3),
+        language: r.take(at + 4),
+        genres: unbar(r.text(at + 5)),
+        poster: r.take(at + 6),
+        runtime: r.opt_int(at + 7),
+        popularity: r.opt_int(at + 8),
+        status: r.take(at + 9),
+        age: r.take(at + 10),
+        form: r.take(at + 11),
+        rating: r.opt_int(at + 12),
+        imdb: r.opt_int(at + 13),
+        services: r.int(at + 14),
+        described: r.int(at + 15) > 1,
+        keywords: r.take(at + 16),
+        episodes: 1,
+        ..Card::default()
+    }
+}
 
 /// What a person has said about titles.
 #[derive(Default)]
@@ -218,11 +312,14 @@ impl App {
         let mut m = self.marks(u.id).await?;
         let mine: Vec<i64> = m.watching.iter().copied().collect();
         let mut out = vec![];
+        let never = self.never();
+        // Keywords are long, and hardly anyone filters by them.
+        let about = format!("{ABOUT}, {}", if q.filter.keyword.is_empty() && never.keyword.is_empty() { "''" } else { "t.keywords" });
         if q.kind != Kind::Movies {
-            out = self.episodes(u, q, &mine).await?;
+            out = self.episodes(u, q, &mine, &about).await?;
         }
         if matches!(q.kind, Kind::Movies | Kind::Watching) {
-            out.extend(self.films(q, &mine).await?);
+            out.extend(self.films(q, &mine, &about).await?);
         }
 
         let mut found = Found::default();
@@ -230,24 +327,38 @@ impl App {
         m.watched.extend(&m.watching);
         out.retain_mut(|c| {
             c.mark = m.of(c.title);
+            let genres = c.genres.join("|");
+            let network = c.network.to_lowercase();
+            let facts = Seen {
+                movie: c.movie,
+                genres: &genres,
+                language: &c.language,
+                country: &c.country,
+                network: &network,
+                status: &c.status,
+                age: &c.age,
+                form: &c.form,
+                keywords: &c.keywords,
+                services: c.services,
+                described: c.described,
+                poster: !c.poster.is_empty(),
+                obscure: c.movie && c.popularity.is_some_and(|p| p < KNOWN),
+            };
+            // Something they already watch is never hidden by a filter, only by themselves.
+            let kept = q.mine() || m.watched.contains(&c.title);
+            // What an administrator doesn't want can only be told once a title is described.
+            if !kept && never.hides(&facts).is_some() {
+                return false;
+            }
+            c.left_out = if kept { None } else { q.filter.hides(&facts) };
+            if c.left_out.is_none() {
+                // Added up, so that the order doesn't matter.
+                found.version = found.version.wrapping_add(fingerprint(c));
+            }
             if c.mark == Mark::Hidden {
                 hid.insert(c.title);
                 return q.hidden;
             }
-            // Something they already watch is never hidden by a filter, only by themselves.
-            if q.kind == Kind::Watching || m.watched.contains(&c.title) {
-                return true;
-            }
-            let genres = c.genres.join("|");
-            let facts = Seen {
-                genres: &genres,
-                language: &c.language,
-                country: &c.country,
-                network: &c.network,
-                poster: !c.poster.is_empty(),
-                obscure: c.movie && c.popularity.is_some_and(|p| p < KNOWN),
-            };
-            c.left_out = q.filter.hides(&facts);
             if let Some(why) = c.left_out {
                 left.insert(c.title, why);
             }
@@ -258,14 +369,36 @@ impl App {
             *found.left_out.entry(format!("{why:?}").to_lowercase()).or_default() += 1;
         }
         out.sort_by_cached_key(|c| (c.day, c.at.is_none(), c.at, sort_key(&c.name), c.season));
+        self.mark_seen(u.id, &m.watched, &mut out).await?;
+        let logos = self.logos().await?;
         for c in &mut out {
             c.picture = self.poster(&c.poster, 168);
+            c.logo = logos.get(&c.network).and_then(|l| self.logo(l));
         }
         found.cards = out;
         Ok(found)
     }
 
-    async fn episodes(&self, u: &User, q: &Ask, mine: &[i64]) -> Res<Vec<Card>> {
+    /// Notes which cards show only what someone has seen.
+    async fn mark_seen(&self, person: i64, watched: &HashSet<i64>, cards: &mut [Card]) -> Res<()> {
+        let mut ids: Vec<i64> = cards.iter().map(|c| c.title).filter(|t| watched.contains(t)).collect();
+        ids.sort();
+        ids.dedup();
+        let mut seen = HashSet::new();
+        for part in ids.chunks(self.db.max_values().min(900) - 1) {
+            let mut args = vals![person].to_vec();
+            args.extend(part.iter().map(|i| Val::from(*i)));
+            let sql = format!("SELECT DISTINCT title, season, number FROM play WHERE person = ? AND title IN ({})", marks(part.len()));
+            seen.extend(self.db.rows(&sql, &args).await?.iter().map(|r| (r.int(0), r.int(1), r.int(2))));
+        }
+        for c in cards {
+            c.seen =
+                !seen.is_empty() && (c.first..=c.last).filter(|n| seen.contains(&(c.title, c.season, *n))).count() as i64 >= c.episodes;
+        }
+        Ok(())
+    }
+
+    async fn episodes(&self, u: &User, q: &Ask, mine: &[i64], about: &str) -> Res<Vec<Card>> {
         let which = match q.kind {
             Kind::Series => " AND a.season = 1 AND a.number = 1",
             Kind::Premieres => " AND a.season > 0 AND a.number = 1",
@@ -274,10 +407,10 @@ impl App {
         };
         // A day either side, because someone's own day can differ from the day it airs where it airs.
         let sql = format!(
-            "SELECT a.title, a.season, a.number, a.day, a.at, a.finale, a.name, a.runtime, t.name, t.year, t.network, t.country, t.language, t.genres, t.poster, t.runtime, t.popularity FROM airing a JOIN title t ON t.id = a.title WHERE a.day BETWEEN ? AND ?{which}"
+            "SELECT a.title, a.season, a.number, a.day, a.at, a.finale, a.name, a.runtime, a.listed, {about} FROM airing a JOIN title t ON t.id = a.title WHERE a.day BETWEEN ? AND ?{which}"
         );
         let span = vals![q.from - 1, q.to + 1].to_vec();
-        let rows = if q.kind == Kind::Watching {
+        let rows = if q.mine() {
             let mut all = vec![];
             for part in mine.chunks(self.db.max_values().min(900) - 2) {
                 let mut args = span.clone();
@@ -308,71 +441,111 @@ impl App {
                 continue;
             }
             place.insert((on, title, season), out.len());
+            let whole = card(&mut r, 9);
             out.push(Card {
                 title,
-                movie: false,
-                name: r.take(8),
-                year: r.opt_int(9),
-                network: r.take(10),
-                country: r.take(11),
-                language: r.take(12),
-                genres: r.text(13).split('|').filter(|g| !g.is_empty()).map(String::from).collect(),
-                poster: r.take(14),
-                picture: None,
                 day: on,
                 at,
                 season,
                 first: number,
                 last: number,
-                episodes: 1,
                 episode_name: r.take(6),
-                runtime: r.opt_int(7).or(r.opt_int(15)),
+                runtime: r.opt_int(7).or(whole.runtime),
                 finale: r.int(5),
-                popularity: r.opt_int(16),
-                release: "",
-                mark: Mark::None,
-                left_out: None,
+                new: q.since.is_some_and(|s| r.int(8) > s),
+                ..whole
             });
         }
         Ok(out)
     }
 
-    async fn films(&self, q: &Ask, mine: &[i64]) -> Res<Vec<Card>> {
-        let region = self.region();
+    async fn films(&self, q: &Ask, mine: &[i64], about: &str) -> Res<Vec<Card>> {
+        let home = self.region();
+        let chosen = !q.filter.market.is_empty() || !q.filter.release.is_empty();
         // A date from the person's own country replaces the one that doesn't say where it applies.
-        let sql = "SELECT r.title, r.kind, r.day, t.name, t.year, t.country, t.language, t.genres, t.poster, t.runtime, t.popularity FROM movie_release r JOIN title t ON t.id = r.title
-            WHERE r.day BETWEEN ? AND ? AND (r.region = ? OR (r.region = '' AND NOT EXISTS (SELECT 1 FROM movie_release x WHERE x.title = r.title AND x.region = ?)))";
-        let rows = self.db.rows(sql, &vals![q.from, q.to, &region, &region]).await?;
+        let which = if chosen {
+            "(r.region <> '' OR NOT EXISTS (SELECT 1 FROM movie_release x WHERE x.title = r.title AND x.region <> ''))"
+        } else {
+            "(r.region = ? OR (r.region = '' AND NOT EXISTS (SELECT 1 FROM movie_release x WHERE x.title = r.title AND x.region = ?)))"
+        };
+        let sql = format!(
+            "SELECT r.title, r.kind, r.day, r.region, r.listed, {about} FROM movie_release r JOIN title t ON t.id = r.title WHERE r.day BETWEEN ? AND ? AND {which}"
+        );
+        let mut args = vals![q.from, q.to].to_vec();
+        if !chosen {
+            args.extend(vals![&home, &home].to_vec());
+        }
         let mine: HashSet<&i64> = mine.iter().collect();
-        Ok(rows
-            .into_iter()
-            .filter(|r| q.kind != Kind::Watching || mine.contains(&r.int(0)))
-            .map(|mut r| Card {
-                title: r.int(0),
+        let mut once = HashSet::new();
+        let mut out = vec![];
+        let mut rows = self.db.rows(&sql, &args).await?;
+        // The usual country first, so that it is the one named when several share a day.
+        rows.sort_by_cached_key(|r| (r.text(3) != home, r.text(3).to_string()));
+        for mut r in rows {
+            let (title, kind, on, region) = (r.int(0), r.int(1), r.int(2), r.take(3));
+            let name = RELEASE_NAMES.get(kind as usize).copied().unwrap_or("");
+            let counts = if !chosen {
+                true
+            } else if region.is_empty() {
+                // Nobody has said yet where and how it opens.
+                r.int(5 + 15) <= 1
+            } else {
+                (!q.filter.market.is_empty() || region == home) && q.filter.counts(&region, name)
+            };
+            if !counts || (q.mine() && !mine.contains(&title)) || !once.insert((title, kind, on)) {
+                continue;
+            }
+            out.push(Card {
+                title,
                 movie: true,
-                name: r.take(3),
-                year: r.opt_int(4),
-                network: String::new(),
-                country: r.take(5),
-                language: r.take(6),
-                genres: r.text(7).split('|').filter(|g| !g.is_empty()).map(String::from).collect(),
-                poster: r.take(8),
-                picture: None,
-                day: r.int(2),
-                at: None,
-                season: 0,
-                first: 0,
-                last: 0,
-                episodes: 1,
-                episode_name: String::new(),
-                runtime: r.opt_int(9),
-                finale: 0,
-                popularity: r.opt_int(10),
-                release: RELEASES.get(r.int(1) as usize).copied().unwrap_or("Release"),
-                mark: Mark::None,
-                left_out: None,
-            })
-            .collect())
+                day: on,
+                release: RELEASES.get(kind as usize).copied().unwrap_or("Release"),
+                market: if region == home { String::new() } else { region },
+                new: q.since.is_some_and(|s| r.int(4) > s),
+                ..card(&mut r, 5)
+            });
+        }
+        Ok(out)
+    }
+
+    // ---- What changed since last time ----
+
+    /// How many titles a month had on the days someone looked, the latest first.
+    pub async fn tallies(&self, u: &User, kind: Kind, month: i64) -> Res<Vec<Tally>> {
+        let sql = "SELECT day, titles FROM tally WHERE person = ? AND kind = ? AND month = ? ORDER BY day DESC LIMIT 60";
+        let rows = self.db.rows(sql, &vals![u.id, kind.slug(), month]).await?;
+        Ok(rows.iter().map(|r| Tally { day: r.int(0), titles: r.int(1) }).collect())
+    }
+
+    /// When someone last looked at their calendar before today.
+    pub async fn last_look(&self, u: &User) -> Res<Option<i64>> {
+        let r = self.db.row("SELECT MAX(at) FROM tally WHERE person = ? AND day < ?", &vals![u.id, u.today()]).await?;
+        Ok(r.and_then(|r| r.opt_int(0)))
+    }
+
+    /// Notes how many titles a month has today. `known` is what `tallies` said.
+    pub async fn note_tally(&self, u: &User, kind: Kind, month: i64, titles: i64, known: &[Tally]) -> Res<()> {
+        let same = known.first().is_some_and(|t| t.day == u.today() && t.titles == titles);
+        // An administrator looking through someone's eyes isn't them.
+        if same || u.seen_by.is_some() {
+            return Ok(());
+        }
+        let row = vals![u.id, kind.slug(), month, u.today(), titles, now()].to_vec();
+        let key = ["person", "kind", "month", "day"];
+        Ok(self.db.upsert_many("tally", &key, &["person", "kind", "month", "day", "titles", "at"], vec![row]).await?)
+    }
+
+    /// The logo of each network, as TMDB names its file.
+    pub async fn logos(&self) -> Res<Arc<HashMap<String, String>>> {
+        let known = || self.logos.lock().unwrap_or_else(|e| e.into_inner());
+        let (read, all) = known().clone();
+        if now() - read < 600 && !all.is_empty() {
+            return Ok(all);
+        }
+        let rows = self.db.rows("SELECT network, path FROM logo", &[]).await?;
+        let all: Arc<HashMap<_, _>> = Arc::new(rows.into_iter().map(|mut r| (r.take(0), r.take(1))).collect());
+        *known() = (now(), all.clone());
+        Ok(all)
     }
 
     /// Hides a title from the calendar, or stops hiding it. Changes nothing anywhere else.
@@ -421,8 +594,12 @@ impl App {
     }
 
     /// Makes the filter in use the one someone's calendar always starts with.
-    pub async fn save_filter(&self, u: &User, f: &Filter) -> Res<()> {
-        self.save_prefs(u, &u.prefs.clone().with_filter(f)).await
+    pub async fn save_filter(&self, u: &User, kind: Kind, f: &Filter) -> Res<()> {
+        let p = u.prefs.clone();
+        let mut p = if kind == Kind::Movies { p.with_films(Some(f)) } else { p.with_filter(f) };
+        // Nobody saves a filter in order not to use it.
+        p.paused = false;
+        self.save_prefs(u, &p).await
     }
 
     /// Networks to offer in the filter: those with the most to show lately.
@@ -466,6 +643,14 @@ pub fn parse_query(q: &str) -> Res<(Kind, Filter)> {
         .and_then(|p| Kind::parse(&p.1))
         .ok_or_else(|| Fail::bad("Say which calendar: series, premieres, finales, all, movies or watching."))?;
     Ok((kind, Filter::parse(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))))
+}
+
+/// The same number for the same thing at the same time.
+fn fingerprint(c: &Card) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    (c.title, c.day, c.at, c.season, c.first, c.last, c.release, &c.name).hash(&mut h);
+    h.finish()
 }
 
 #[cfg(test)]

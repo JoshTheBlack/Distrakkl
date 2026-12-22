@@ -33,6 +33,8 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/distrakt/posts", get(posts))
         .route("/distrakt/layout", get(layout).post(save_layout))
         .route("/distrakt/layout/preview", post(preview))
+        .route("/distrakt/layout/import", post(import_layout))
+        .route("/distrakt/fill", post(fill))
         .route("/distrakt/settings", get(settings).post(save_settings))
 }
 
@@ -107,6 +109,7 @@ fn month(u: &User, m: &Month, own: bool) -> Html {
                             (poster(q.line.poster.as_deref(), &q.line.name))
                             span.grow { (name(&q.line)) br; span.dim { @if q.again { "Finished before. Are you watching it again?" } @else { (q.line.watched) " of " (q.line.total) " seen" } } }
                             (button(u, m, &q.line, if q.again { "again" } else { "track" }, "small main", if q.again { "Watching again" } else { "Add to my list" }))
+                            (button(u, m, &q.line, "later", "small", "Not this month"))
                             (button(u, m, &q.line, "drop", "small", "No"))
                         }
                     }
@@ -122,6 +125,7 @@ fn month(u: &User, m: &Month, own: bool) -> Html {
                             (poster(l.poster.as_deref(), &l.name))
                             span.grow { (name(l)) br; span.dim { "Starts " (l.first.map_or("soon".into(), words)) } }
                             (button(u, m, l, "track", "small main", "Add"))
+                            (button(u, m, l, "later", "small", "Not this month"))
                             (button(u, m, l, "drop", "small", "No"))
                         }
                     }
@@ -132,8 +136,12 @@ fn month(u: &User, m: &Month, own: bool) -> Html {
             div.panel.empty {
                 h2 { "Nothing here yet" }
                 @if m.current { p { "Press Watching on a show in the calendar and it shows up here. " } a.btn.main href="/calendar?kind=premieres" { "Find a show" } }
-                @else { p { "There is no record of this month." } }
+                @else if m.number < day::month_of(u.today()) { p { "There is no record of this month. It can be made from your watch history." } (fill_form(u, m, "Fill it in")) }
+                @else { p { "Nothing starts here yet." } }
             }
+        }
+        @if !m.current && m.number < day::month_of(u.today()) && m.groups.iter().any(|g| !g.lines.is_empty()) {
+            div.row { span.dim { "Missing something?" } (fill_form(u, m, "Add what my watch history has")) span.faint { "Or open a show, and write down the month you finished a season in." } }
         }
         div.cols {
             @for g in m.groups.iter().filter(|g| wide(g.part)) {
@@ -150,6 +158,18 @@ fn month(u: &User, m: &Month, own: bool) -> Html {
             }
         }
     }
+}
+
+fn fill_form(u: &User, m: &Month, label: &str) -> Html {
+    act(u, "/distrakt/fill", &[("month", &m.month)], "small", label)
+}
+
+async fn fill(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
+    let month = day::parse_month(p.form.get("month")).ok_or_else(|| Fail::missing("month"))?;
+    if app.fill(&p.user, month).await? == 0 {
+        return Err(Fail::bad("Your watch history has nothing to add to that month."));
+    }
+    Ok(p.done())
 }
 
 fn words(d: i64) -> String {
@@ -180,6 +200,7 @@ fn line(u: &User, m: &Month, part: Part, l: &Line, own: bool) -> Html {
                     span.row.count {
                         @if l.total > 0 && !matches!(part, Part::Completed) { progress max=(l.total) value=(l.watched) {} }
                         span.dim { (l.watched) "/" (l.total) @if let Some(w) = &when { " · " (w) } }
+                        @if let Some(x) = &l.logo { img.logo src=(x) alt=(l.network) title=(l.network) loading="lazy" height="16"; }
                     }
                 }
                 @if let Some(why) = &l.unfiled { br; span.faint { (why) } }
@@ -222,10 +243,13 @@ async fn change(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
         "again" => app.watch_again(u, title, season, None).await?,
         "unwatch" => app.watch(u, title, None, false).await?,
         "drop" => app.drop_season(u, title, season).await?,
+        "later" => app.not_now(u, title, season).await?,
         "abandon" => app.abandon(u, title, season).await?,
         "resume" => app.resume(u, shown, title, season).await?,
         "file" => app.file(u, title, season).await?,
-        "saw" => app.saw(u, title, 0, 0, false, None).await?,
+        "saw" => {
+            app.saw(u, title, 0, 0, false, None).await?;
+        }
         "next" => app.saw_next(u, title, season).await?,
         _ => match what.strip_prefix("drop-") {
             Some(kind @ ("completed" | "abandoned" | "movies" | "new" | "returning")) => {
@@ -375,6 +399,20 @@ async fn layout(State(app): State<Arc<App>>, u: User) -> Res<Html> {
     let body = html! {
         h1 { "How your posts look" }
         details.panel {
+            summary { "Share this look, or use someone else's" }
+            div.stack {
+                p { "This text is the whole look. Send it to a friend, or keep it as a backup." }
+                textarea.code id="look" rows="4" readonly aria-label="This look as text" { (serde_json::to_string(&l).unwrap_or_default()) }
+                p { button.small data-copy="#look" { "Copy" } }
+                form.stack method="post" action="/distrakt/layout/import" {
+                    (csrf(&u))
+                    label { "Someone else's look" textarea.code name="look" rows="4" required placeholder="Paste it here" {} }
+                    p.faint { "It replaces yours." }
+                    p { button.small { "Use it" } }
+                }
+            }
+        }
+        details.panel {
             summary { "What you can write" }
             p { "Words in curly brackets are filled in for each show. A part in square brackets is left out when there is nothing to fill in. Everything else is written as it is, so Discord's own formatting works." }
             table.table { @for (f, what) in FIELDS { tr { td { code { "{" (f) "}" } } td { (what) } } } }
@@ -436,27 +474,37 @@ async fn preview(State(app): State<Arc<App>>, p: Posted) -> Res<Html> {
 }
 
 async fn save_layout(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
-    let mut prefs = p.user.prefs.clone();
-    prefs.layout = if p.form.has("reset") { None } else { Some(read_layout(&p)?).filter(|l| *l != Layout::default()) };
-    app.save_prefs(&p.user, &prefs).await?;
+    app.save_layout(&p.user, if p.form.has("reset") { Layout::default() } else { read_layout(&p)? }).await?;
     Ok(Redirect::to("/distrakt/posts").into_response())
 }
 
+async fn import_layout(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
+    let l: Layout =
+        serde_json::from_str(p.form.get("look").trim()).map_err(|_| Fail::bad("That isn't a whole look. Copy all of the text."))?;
+    app.save_layout(&p.user, l).await?;
+    Ok(Redirect::to("/distrakt/layout").into_response())
+}
+
 async fn settings(State(app): State<Arc<App>>, u: User) -> Res<Html> {
+    app.watch_proxy();
+    let logos = app.logos().await?;
     let mut networks = app.own_networks(u.id).await?;
     networks.extend(u.prefs.emoji.keys().filter(|k| !networks.contains(k)).cloned().collect::<Vec<_>>());
     networks.sort_by_key(|n| n.to_lowercase());
     let body = html! {
         h1 { "Distrakt settings" }
-        section.panel.stack { h2 { "Where your viewing comes from" } div.row { a.btn href="/account/links" { "Linked accounts" } a.btn href="/distrakt/layout" { "How posts look" } } }
+        section.panel.stack { h2 { "Where your viewing comes from" } div.row { a.btn href="/account/links" { "Linked accounts" } a.btn href="/distrakt/layout" { "How posts look" } a.btn href="/account/data" { "Back up or restore" } } }
         form.stack method="post" action="/distrakt/settings" {
             (csrf(&u))
             section.panel.stack {
                 h2 { "Posts" }
                 (shell::check("nitro", "yes", u.prefs.nitro, shell::text("I have Discord Nitro, so messages can be 4,000 characters long")))
                 label { "Emoji for networks without one of their own" input.short name="default" value=(u.prefs.default_emoji) maxlength="80"; }
-                p.faint { "Write an emoji the way you type it in Discord, such as :tv: or one from your own server." }
-                div.emoji { @for n in &networks { label { (n) input name={ "e:" (n) } value=(u.prefs.emoji.get(n).map_or("", |e| e)) maxlength="80"; } } }
+                p.faint { "Write an emoji the way you type it in Discord, such as :tv: or one from your own server. To make one, press a network's logo: it opens in the size Discord asks for, ready to save." }
+                div.emoji { @for n in &networks {
+                    @let logo = logos.get(n).and_then(|l| Some((app.logo(l)?, app.emoji_picture(l)?)));
+                    label { span { (n) @if let Some((small, large)) = &logo { " " a href=(large) target="_blank" rel="noreferrer" { img.logo src=(small) alt={ "Logo of " (n) } loading="lazy" height="16"; } } } input name={ "e:" (n) } value=(u.prefs.emoji.get(n).map_or("", |e| e)) maxlength="80"; }
+                } }
             }
             p { button.main { "Save" } }
         }
