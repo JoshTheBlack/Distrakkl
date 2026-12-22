@@ -520,7 +520,7 @@ class Record:
     # WHETHER genres/network/country/certification/runtime/status/overview ARE
     # REAL ANSWERS OR JUST THIS RECORD'S DEFAULTS. True for every source that
     # carries these fields on its calendar payload already (Trakt does, so it
-    # never sets this). Simkl's calendar CDN files carry none of them — see
+    # never sets this). None of them is taken from Simkl's calendar CDN files — see
     # app/providers/simkl/calendar.py — so a Simkl record starts False and is
     # filled in by app/calendar/enrich.py's background drain; the per-viewer
     # genre/country/certification/network filter (app/calendar/filter.py) reads
@@ -1030,8 +1030,8 @@ class DrawnFrom:
     of its own calendars, kept where a second service's word about the episode
     says it belongs.
 
-    Simkl publishes no finales — nothing in its calendar or catalogue flags one
-    — but every episode it lists is on its All Episodes, and TMDB's season
+    Simkl publishes no finales — this app does not read the finale mark its
+    calendar files carry — but every episode it lists is on its All Episodes, and TMDB's season
     lists say which episode ends a season (`episode_type`). So Simkl's Season
     Finales are its All Episodes listings whose episode TMDB marks a finale or a
     mid-season finale (`Provider.episode_mark` into EPISODE_MARKS), read from
