@@ -53,14 +53,12 @@ async fn check(db: &Db, on: &str) {
 
     // So does a change based on something out of date.
     db.run(Stmt::new(
-        "INSERT INTO tracked (person, title, season, added, state, version) VALUES (?, ?, ?, ?, ?, ?)",
-        vals![1, 7, 1, 0, "watching", 1],
+        "INSERT INTO board (id, person, name, version, position, created) VALUES (?, ?, ?, ?, ?, ?)",
+        vals![7, 1, "Shows", 1, 0, 0],
     ))
     .await
     .unwrap();
-    let bump = |from: i64| {
-        Stmt::new("UPDATE tracked SET version = version + 1 WHERE person = 1 AND title = 7 AND version = ?", vals![from]).expect(1)
-    };
+    let bump = |from: i64| Stmt::new("UPDATE board SET version = version + 1 WHERE id = 7 AND version = ?", vals![from]).expect(1);
     db.batch(&[bump(1)]).await.unwrap();
     let e = db.batch(&[add("second", "2"), bump(1)]).await.unwrap_err();
     assert!(matches!(e, Error::Conflict), "{on}: {e:?}");
@@ -106,6 +104,22 @@ async fn check(db: &Db, on: &str) {
         assert_eq!(w.await.unwrap(), 1200, "{on}");
     }
     assert_eq!(db.count("SELECT due FROM job WHERE name = 'job0'", &[]).await.unwrap(), 40, "{on}: concurrent changes");
+
+    // Nor do writes that take the same rows in opposite orders.
+    db.run(Stmt::new("UPDATE job SET due = 0", [])).await.unwrap();
+    let work: Vec<_> = (0..12)
+        .map(|i| {
+            let db = db.clone();
+            tokio::spawn(async move {
+                let up = |n: i64| Stmt::new("UPDATE job SET due = due + 1 WHERE name = ?", vals![format!("job{n}")]).expect(1);
+                db.batch(&if i % 2 == 0 { [up(1), up(2)] } else { [up(2), up(1)] }).await.unwrap();
+            })
+        })
+        .collect();
+    for w in work {
+        w.await.unwrap();
+    }
+    assert_eq!(db.count("SELECT COUNT(*) FROM job WHERE due = 12", &[]).await.unwrap(), 2, "{on}: writes that clash");
 }
 
 #[test]

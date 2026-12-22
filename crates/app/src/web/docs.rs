@@ -36,6 +36,11 @@ fn text<'a>(v: &'a Value, name: &str) -> &'a str {
     v[name].as_str().unwrap_or("")
 }
 
+/// Explanations are written as Markdown, of which only this occurs.
+fn plain(s: &str) -> String {
+    s.replace('`', "")
+}
+
 fn write(doc: &Value) -> Html {
     let empty = serde_json::Map::new();
     let paths = doc["paths"].as_object().unwrap_or(&empty);
@@ -65,15 +70,15 @@ fn operation(doc: &Value, path: &str, method: &str, o: &Value) -> Html {
     let params = o["parameters"].as_array().map_or(&[][..], |p| p);
     html! {
         details {
-            summary { b { (method.to_uppercase()) } " " code { (path) } " " span.dim { (text(o, "summary")) } }
+            summary { b { (method.to_uppercase()) } " " code { (path) } " " span.dim { (plain(text(o, "summary"))) } }
             div.stack {
-                @if !text(o, "description").is_empty() { p { (text(o, "description")) } }
+                @if !text(o, "description").is_empty() { p { (plain(text(o, "description"))) } }
                 @if !params.is_empty() {
                     h3 { "In the address" }
                     ul { @for p in params {
                         li {
                             code { (text(p, "name")) } " " span.faint { (kind(&p["schema"])) @if p["required"] != true { ", optional" } }
-                            @if !text(p, "description").is_empty() { " " (text(p, "description")) }
+                            @if !text(p, "description").is_empty() { " " (plain(text(p, "description"))) }
                         }
                     } }
                 }
@@ -142,7 +147,7 @@ fn shape(doc: &Value, s: &Value, depth: usize) -> Html {
             @let what = if text(f, "description").is_empty() { text(inner, "description") } else { text(f, "description") };
             li {
                 code { (name) } " " span.faint { (kind(inner)) @if f["oneOf"].is_array() && !std::ptr::eq(f, inner) { ", or null" } }
-                @if !what.is_empty() { " " (what) }
+                @if !what.is_empty() { " " (plain(what)) }
                 @if depth < 3 && (deeper["properties"].is_object() || deeper["allOf"].is_array()) { (shape(doc, deeper, depth + 1)) }
             }
         } }

@@ -483,6 +483,7 @@ dependencies = [
  "rusqlite",
  "sqlx",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

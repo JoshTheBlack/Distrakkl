@@ -6,10 +6,13 @@ use sqlx::{
     any::{AnyArguments, AnyPoolOptions, AnyRow},
 };
 use std::{sync::Arc, time::Duration};
+use tokio::sync::RwLock;
 
 pub struct Remote {
     pool: AnyPool,
     dialect: Dialect,
+    /// Held together by all writes, or alone by one that clashed with another, so that it can't again.
+    writing: RwLock<()>,
 }
 
 impl Remote {
@@ -32,7 +35,7 @@ impl Remote {
                 };
                 Error::Setup(format!("Could not connect to the database: {why}. Check the address, username and password."))
             })?;
-        Ok(Self { pool, dialect })
+        Ok(Self { pool, dialect, writing: RwLock::new(()) })
     }
 }
 
@@ -73,6 +76,39 @@ fn read(row: AnyRow, names: &Arc<[String]>) -> Result<Row, Error> {
     Ok(Row(names.clone(), vals))
 }
 
+enum Attempt {
+    /// Two writes waited for each other and this one was undone, as databases with row locks do
+    /// now and then. Nothing is wrong with it, so it can simply be tried again.
+    Clashed(sqlx::Error),
+    Failed(Error),
+}
+
+impl From<sqlx::Error> for Attempt {
+    fn from(e: sqlx::Error) -> Self {
+        match e.as_database_error().and_then(|d| d.code()).as_deref() {
+            Some("40001" | "40P01") => Attempt::Clashed(e),
+            _ => Attempt::Failed(e.into()),
+        }
+    }
+}
+
+impl Remote {
+    async fn attempt(&self, stmts: &[Stmt]) -> Result<Vec<u64>, Attempt> {
+        let mut tx = self.pool.begin().await?;
+        let mut counts = Vec::with_capacity(stmts.len());
+        for s in stmts {
+            let n = bind(&self.dialect.placeholders(&s.sql), &s.args).execute(&mut *tx).await?.rows_affected();
+            if s.expect.is_some_and(|e| e != n) {
+                tx.rollback().await?;
+                return Err(Attempt::Failed(Error::Conflict));
+            }
+            counts.push(n);
+        }
+        tx.commit().await?;
+        Ok(counts)
+    }
+}
+
 impl Driver for Remote {
     fn dialect(&self) -> Dialect {
         self.dialect
@@ -94,18 +130,22 @@ impl Driver for Remote {
 
     fn batch<'a>(&'a self, stmts: &'a [Stmt]) -> Fut<'a, Vec<u64>> {
         Box::pin(async move {
-            let mut tx = self.pool.begin().await?;
-            let mut counts = Vec::with_capacity(stmts.len());
-            for s in stmts {
-                let n = bind(&self.dialect.placeholders(&s.sql), &s.args).execute(&mut *tx).await?.rows_affected();
-                if s.expect.is_some_and(|e| e != n) {
-                    tx.rollback().await?;
-                    return Err(Error::Conflict);
+            let first = {
+                let _together = self.writing.read().await;
+                self.attempt(stmts).await
+            };
+            let r = match first {
+                Err(Attempt::Clashed(e)) => {
+                    tracing::debug!("trying a write again: {e}");
+                    let _alone = self.writing.write().await;
+                    self.attempt(stmts).await
                 }
-                counts.push(n);
-            }
-            tx.commit().await?;
-            Ok(counts)
+                r => r,
+            };
+            r.map_err(|e| match e {
+                Attempt::Clashed(e) => e.into(),
+                Attempt::Failed(e) => e,
+            })
         })
     }
 
