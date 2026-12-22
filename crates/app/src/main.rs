@@ -117,7 +117,7 @@ pub async fn headers(State(app): State<Arc<App>>, req: Request, next: Next) -> R
 
 /// Opens the database, creating it when it's new, and brings the previous version's data over when
 /// that is there and hasn't been yet.
-async fn open(cfg: &Config, vault: &Vault) -> Result<Db, String> {
+async fn open(cfg: &Config) -> Result<Db, String> {
     let say = |e: distrakkl_store::Error| format!("the database: {e}");
     let db = Db::connect(&cfg.database_url).await.map_err(say)?;
     db.create_schema().await.map_err(say)?;
@@ -149,23 +149,26 @@ async fn open(cfg: &Config, vault: &Vault) -> Result<Db, String> {
         }
         let moved = distrakkl_store::vals!["moved", ids::now().to_string()].to_vec();
         db.upsert_many("setting", &["name"], &["name", "value"], vec![moved]).await.map_err(say)?;
-        import::pictures(&old, &storage::Folder(PathBuf::from(&cfg.data_dir).join("files")), &db).await;
+        import::pictures(&old, files(cfg)?.as_ref(), &db).await;
     }
-    let _ = vault;
     db.upsert_many("setting", &["name"], &["name", "value"], vec![distrakkl_store::vals!["schema", SCHEMA].to_vec()]).await.map_err(say)?;
     Ok(db)
 }
 
 fn files(cfg: &Config) -> Result<Box<dyn storage::Files>, String> {
     Ok(match &cfg.s3 {
-        Some(s) => Box::new(storage::S3 {
-            bucket: s.bucket.clone(),
-            region: s.region.clone(),
-            key: s.key.clone(),
-            secret: s.secret.clone(),
-            // Set by whoever runs the server, so it may well be on this very machine.
-            http: reqwest::Client::builder().timeout(Duration::from_secs(30)).build().map_err(|e| e.to_string())?,
-        }),
+        Some(s) => {
+            let s3 = storage::S3 {
+                bucket: s.bucket.clone(),
+                region: s.region.clone(),
+                key: s.key.clone(),
+                secret: s.secret.clone(),
+                // Set by whoever runs the server, so it may well be on this very machine.
+                http: reqwest::Client::builder().timeout(Duration::from_secs(30)).build().map_err(|e| e.to_string())?,
+            };
+            // A rehearsal copy usually still points at the real files.
+            if cfg.rehearsal { Box::new(storage::Kept(s3)) } else { Box::new(s3) }
+        }
         None => Box::new(storage::Folder(PathBuf::from(&cfg.data_dir).join("files"))),
     })
 }
@@ -173,7 +176,7 @@ fn files(cfg: &Config) -> Result<Box<dyn storage::Files>, String> {
 async fn run() -> Result<(), String> {
     let cfg = Config::load()?;
     let vault = Vault::new(&cfg.app_key);
-    let db = open(&cfg, &vault).await?;
+    let db = open(&cfg).await?;
     let port = cfg.port;
     let app = Arc::new(App {
         files: files(&cfg)?,

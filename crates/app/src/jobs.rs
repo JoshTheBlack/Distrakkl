@@ -19,7 +19,7 @@ use tokio::task::JoinSet;
 const HOUR: i64 = 3_600;
 
 /// Name, and how often it runs.
-const JOBS: &[(&str, i64)] = &[
+pub const JOBS: &[(&str, i64)] = &[
     ("Simkl calendar", 6 * HOUR),
     ("Trakt calendar", 6 * HOUR),
     ("TMDB changes", 12 * HOUR),

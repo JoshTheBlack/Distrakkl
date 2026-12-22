@@ -70,6 +70,23 @@ impl Files for Folder {
     }
 }
 
+/// Somebody else's files: they can be read and added to, but never deleted.
+pub struct Kept<F>(pub F);
+
+impl<F: Files> Files for Kept<F> {
+    fn put<'a>(&'a self, name: &'a str, body: Vec<u8>) -> Work<'a, ()> {
+        self.0.put(name, body)
+    }
+
+    fn get<'a>(&'a self, name: &'a str) -> Work<'a, Option<Vec<u8>>> {
+        self.0.get(name)
+    }
+
+    fn delete<'a>(&'a self, _: &'a str) -> Work<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// S3 and the many services that copy it. Addresses are written as `server/bucket/file`, which all
 /// of them accept.
 pub struct S3 {

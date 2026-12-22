@@ -322,7 +322,8 @@ impl App {
         let profiles = self.library(&r, Method::GET, "api/v3/qualityprofile", &[], None).await?;
         let wanted = r.server.profile.as_str();
         // The previous version kept the profile's number rather than its name.
-        let profile = list(&profiles).find(|p| wanted.is_empty() || s(&p["name"]) == wanted || p["id"].to_string() == wanted);
+        let profile =
+            list(&profiles).find(|p| wanted.is_empty() || s(&p["name"]) == wanted || wanted.parse::<i64>().is_ok_and(|w| p["id"] == w));
         let folders = self.library(&r, Method::GET, "api/v3/rootfolder", &[], None).await?;
         let folder = list(&folders)
             .find(|f| r.server.folder.is_empty() || s(&f["path"]).trim_end_matches('/') == r.server.folder.trim_end_matches('/'));

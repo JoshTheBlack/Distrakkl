@@ -395,7 +395,7 @@ impl App {
             .await
             .map_err(|e| Fail::new(500, "The picture couldn't be read.").detail(e))??;
         // A new name each time, so that browsers can keep each picture for good.
-        let name = format!("{}.webp", &token()[..24].replace(['-', '_'], "x"));
+        let name = format!("{}.webp", token()[..24].replace(['-', '_'], "x"));
         self.files.put(&name, small).await?;
         self.db.run(Stmt::new("UPDATE person SET picture = ? WHERE id = ?", vals![&name, u.id])).await?;
         if let Some(old) = &u.picture {

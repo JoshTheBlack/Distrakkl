@@ -268,9 +268,7 @@ fn titles(c: &Connection, b: &mut Batch) -> Res<(Names, HashMap<i64, String>)> {
             let value = value.as_str().map(String::from).or_else(|| value.as_i64().map(|v| v.to_string())).unwrap_or_default();
             if ["tmdb", "trakt", "simkl", "tvdb", "imdb", "mal"].contains(&from.as_str()) {
                 reference(from, value);
-            } else if from == "trakt_slug" {
-                names.by_slug.entry(value).or_insert(id);
-            } else if from == "simkl_slug" {
+            } else if from == "trakt_slug" || from == "simkl_slug" {
                 names.by_slug.entry(value).or_insert(id);
             }
         }

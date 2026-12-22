@@ -231,12 +231,13 @@ impl App {
 
     /// Saves several at once: all of them, or none if one isn't acceptable.
     pub async fn save_settings(&self, who: &str, values: &[(String, String)]) -> Res<()> {
-        let (mut rows, mut names) = (vec![], vec![]);
+        let (mut rows, mut names, mut changed) = (vec![], vec![], vec![]);
         for (name, value) in values {
             let s = find(name).ok_or_else(|| Fail::missing("setting"))?;
             let v = check(s, value)?;
             if self.setting(name).unwrap_or_default() != v {
                 names.push(s.label);
+                changed.push(s.name);
                 let kept = if s.kind == Kind::Secret && !v.is_empty() { self.vault.seal(&purpose(name), &v) } else { v };
                 rows.push(vals![name, kept].to_vec());
             }
@@ -244,8 +245,27 @@ impl App {
         if rows.is_empty() {
             return Ok(());
         }
+        // A saved secret must never follow to another address. Otherwise somebody who took over an
+        // administrator's session could have it sent to a server of their own.
+        for (address, secret) in SENT_TO {
+            let sent = |n: &str| values.iter().find(|v| v.0 == n).map(|v| v.1.trim());
+            let moved = self
+                .setting(address)
+                .is_some_and(|old| sent(address).is_some_and(|new| !new.is_empty() && new.trim_end_matches('/') != old));
+            if moved && self.setting(secret).is_some() && sent(secret).is_none() {
+                let label = |n| find(n).map_or("", |s| s.label);
+                return Err(Fail::bad(format!("{} changed, so enter \"{}\" again too.", label(address), label(secret))));
+            }
+        }
         self.db.upsert_many("setting", &["name"], &["name", "value"], rows).await?;
         self.load_settings().await?;
+        for (names, jobs) in FEEDS {
+            if changed.iter().any(|c| names.contains(c)) {
+                for j in *jobs {
+                    self.run_soon(j).await?;
+                }
+            }
+        }
         self.record(who, &format!("Changed settings: {}", names.join(", "))).await;
         Ok(())
     }
@@ -259,6 +279,20 @@ impl App {
         Ok(self.db.upsert_many("setting", &["name"], &["name", "value"], vec![vals![name, value].to_vec()]).await?)
     }
 }
+
+/// Which address each secret is sent to.
+const SENT_TO: [(&str, &str); 4] =
+    [("sonarr_url", "sonarr_api_key"), ("radarr_url", "radarr_api_key"), ("seer_url", "seer_api_key"), ("smtp_host", "smtp_password")];
+
+/// The work that has something new to do after a setting changed.
+const FEEDS: &[(&[&str], &[&str])] = &[
+    (&["tmdb_api_key"], &["TMDB calendar", "TMDB changes", "TMDB details"]),
+    (&["trakt_client_id"], &["Trakt calendar"]),
+    (
+        &["region", "never_genres", "never_languages", "only_languages", "never_countries", "never_without_poster"],
+        &["Simkl calendar", "Trakt calendar", "TMDB calendar"],
+    ),
+];
 
 #[cfg(test)]
 mod tests {
@@ -274,6 +308,13 @@ mod tests {
         assert!(f("mail_from", "a@b.test\nBcc: x@y.test").is_err());
         assert_eq!(f("never_without_poster", "on").as_deref(), Ok("yes"));
         assert!(f("smtp_port", "99999").is_err());
+    }
+
+    #[test]
+    fn names_used_elsewhere_exist() {
+        assert!(SENT_TO.iter().all(|(a, s)| find(a).is_some() && find(s).is_some_and(|s| s.kind == Kind::Secret)));
+        assert!(FEEDS.iter().flat_map(|f| f.0).all(|n| find(n).is_some()));
+        assert!(FEEDS.iter().flat_map(|f| f.1).all(|j| crate::jobs::JOBS.iter().any(|x| x.0 == *j)));
     }
 
     #[test]
