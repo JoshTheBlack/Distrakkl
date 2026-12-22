@@ -191,6 +191,7 @@ pub const TABLES: &[Table] = &[
             ("episodes", Int),
             ("first", OptInt),
             ("last", OptInt),
+            ("weekday", OptInt),
             ("name", Text),
             ("poster", Text),
             ("checked", Int),

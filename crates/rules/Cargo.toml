@@ -1,0 +1,13 @@
+[package]
+name = "distrakkl-rules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always", "tz-system"] }
+serde = { version = "1", features = ["derive"] }
