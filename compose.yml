@@ -1,6 +1,6 @@
 services:
   distrakkl:
-    image: ghcr.io/joshtheblack/distrakkl:latest
+    image: ghcr.io/joshtheblack/distrakkl:next
     restart: unless-stopped
     env_file: .env
     volumes:

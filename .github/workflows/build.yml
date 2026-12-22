@@ -76,8 +76,9 @@ jobs:
           context: .
           platforms: linux/amd64
           push: true
+          # Not `latest`: servers that follow it would be upgraded from version 1 without being asked.
           tags: |
-            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:next
             ${{ env.IMAGE }}:${{ github.sha }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
           cache-from: type=gha
