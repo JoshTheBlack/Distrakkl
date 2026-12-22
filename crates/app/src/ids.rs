@@ -12,7 +12,7 @@ pub fn next() -> i64 {
     // Milliseconds since 2025, with room for 2,048 a millisecond. That lasts until 2164.
     let now = (jiff::Timestamp::now().as_millisecond() - 1_735_689_600_000).max(1) << 11;
     let step = |last: i64| Some(now.max(last + 1));
-    LAST.fetch_update(Ordering::Relaxed, Ordering::Relaxed, step).map_or(now, |last| now.max(last + 1))
+    LAST.try_update(Ordering::Relaxed, Ordering::Relaxed, step).map_or(now, |last| now.max(last + 1))
 }
 
 pub fn now() -> i64 {

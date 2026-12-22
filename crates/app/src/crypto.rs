@@ -57,7 +57,11 @@ fn hex(bytes: &[u8]) -> String {
 /// Tokens are stored only as hashes, so a leaked database cannot be used to sign in.
 /// A fast hash is fine because the inputs are random, not human-chosen.
 pub fn hash(value: &str) -> String {
-    hex(digest::digest(&digest::SHA256, value.as_bytes()).as_ref())
+    hash_bytes(value.as_bytes())
+}
+
+pub fn hash_bytes(value: &[u8]) -> String {
+    hex(digest::digest(&digest::SHA256, value).as_ref())
 }
 
 pub fn pkce_challenge(verifier: &str) -> String {

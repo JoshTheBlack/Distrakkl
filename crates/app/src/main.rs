@@ -1,26 +1,251 @@
+mod api;
+mod auth;
+mod calendar;
+mod config;
 mod crypto;
+mod error;
 mod facts;
 mod ids;
+mod images;
 mod import;
+mod invite;
+mod jobs;
+mod net;
+mod passkey;
+mod people;
+mod pictures;
+mod settings;
+mod sources;
+mod storage;
+mod titles;
+mod web;
+
+use axum::{
+    extract::{Request, State},
+    http::{HeaderValue, header},
+    middleware::Next,
+    response::Response,
+};
+use config::Config;
+use crypto::Vault;
+use distrakkl_store::Db;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex as SyncMutex, RwLock},
+    time::Duration,
+};
+use tokio::sync::Mutex;
+
+/// The shape of the database. Goes up by one with each release that changes it.
+const SCHEMA: &str = "1";
+
+/// Everything the app holds while it runs.
+pub struct App {
+    pub cfg: Config,
+    pub vault: Vault,
+    pub db: Db,
+    pub net: net::Net,
+    pub files: Box<dyn storage::Files>,
+    pub settings: RwLock<settings::Values>,
+    pub challenges: passkey::Challenges,
+    pub proxy: images::Proxy,
+    pub paces: sources::Paces,
+    /// Held while facts about titles are written.
+    pub storing: Mutex<()>,
+    /// Tells the background work to look again at once.
+    pub wake: tokio::sync::Notify,
+    provider: Mutex<Option<auth::Provider>>,
+    recheck: Mutex<()>,
+    guessing: Mutex<()>,
+    guesses: SyncMutex<HashMap<String, (i64, u32)>>,
+    usage: SyncMutex<HashMap<i64, (i64, u32)>>,
+}
+
+/// Attached to a response whose page needs a browser rule loosened.
+#[derive(Clone)]
+pub struct OwnColours;
+
+/// Tells browsers what a page may do. Nothing may load from anywhere that isn't listed here.
+pub async fn headers(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    let mut r = next.run(req).await;
+    // Colours people choose for their tiers are written on the element itself. They are checked to
+    // be colours before they are stored.
+    let attributes = if r.extensions().get::<OwnColours>().is_some() { "style-src-attr 'unsafe-inline'; " } else { "" };
+    // The provider is allowed because signing out ends on its page.
+    let provider = app.provider_origin().unwrap_or_default();
+    let csp = format!(
+        "default-src 'none'; script-src 'self'; style-src 'self'; {attributes}font-src 'self'; connect-src 'self'; img-src 'self' data: https://wsrv.nl https://image.tmdb.org https://simkl.in; frame-src https://www.youtube-nocookie.com; form-action 'self' {provider}; base-uri 'none'; frame-ancestors 'none'"
+    );
+    let h = r.headers_mut();
+    if let Ok(v) = csp.parse() {
+        h.insert(header::CONTENT_SECURITY_POLICY, v);
+    }
+    for (name, value) in [
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "same-origin"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cross-origin-resource-policy", "same-origin"),
+        ("permissions-policy", "camera=(), microphone=(), geolocation=()"),
+    ] {
+        h.insert(name, HeaderValue::from_static(value));
+    }
+    if app.cfg.https() {
+        h.insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
+    }
+    h.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
+    r
+}
+
+/// Opens the database, creating it when it's new, and brings the previous version's data over when
+/// that is there and hasn't been yet.
+async fn open(cfg: &Config, vault: &Vault) -> Result<Db, String> {
+    let say = |e: distrakkl_store::Error| format!("the database: {e}");
+    let db = Db::connect(&cfg.database_url).await.map_err(say)?;
+    db.create_schema().await.map_err(say)?;
+    let note = |name: &'static str| {
+        let db = db.clone();
+        async move {
+            db.row("SELECT value FROM setting WHERE name = ?", &distrakkl_store::vals![name])
+                .await
+                .map(|r| r.map(|r| r.text(0).to_string()))
+        }
+    };
+    if let Some(found) = note("schema").await.map_err(say)? {
+        return if found == SCHEMA {
+            Ok(db)
+        } else {
+            Err(format!("this database belongs to another version of the app (it is {found}, this one uses {SCHEMA})"))
+        };
+    }
+    let old = PathBuf::from(&cfg.data_dir).join("app.db");
+    if old.exists() {
+        tracing::info!("found the previous version's database; bringing it over");
+        let keys = import::OldKeys::new(cfg.old_keys.iter().map(String::as_str))?;
+        let report = import::run(old.clone(), &db, Vault::new(&cfg.app_key), keys).await?;
+        for (what, n) in &report.moved {
+            tracing::info!("brought over {n} {what}");
+        }
+        for l in &report.left {
+            tracing::warn!("left behind: {l}");
+        }
+        let moved = distrakkl_store::vals!["moved", ids::now().to_string()].to_vec();
+        db.upsert_many("setting", &["name"], &["name", "value"], vec![moved]).await.map_err(say)?;
+        import::pictures(&old, &storage::Folder(PathBuf::from(&cfg.data_dir).join("files")), &db).await;
+    }
+    let _ = vault;
+    db.upsert_many("setting", &["name"], &["name", "value"], vec![distrakkl_store::vals!["schema", SCHEMA].to_vec()]).await.map_err(say)?;
+    Ok(db)
+}
+
+fn files(cfg: &Config) -> Result<Box<dyn storage::Files>, String> {
+    Ok(match &cfg.s3 {
+        Some(s) => Box::new(storage::S3 {
+            bucket: s.bucket.clone(),
+            region: s.region.clone(),
+            key: s.key.clone(),
+            secret: s.secret.clone(),
+            // Set by whoever runs the server, so it may well be on this very machine.
+            http: reqwest::Client::builder().timeout(Duration::from_secs(30)).build().map_err(|e| e.to_string())?,
+        }),
+        None => Box::new(storage::Folder(PathBuf::from(&cfg.data_dir).join("files"))),
+    })
+}
+
+async fn run() -> Result<(), String> {
+    let cfg = Config::load()?;
+    let vault = Vault::new(&cfg.app_key);
+    let db = open(&cfg, &vault).await?;
+    let port = cfg.port;
+    let app = Arc::new(App {
+        files: files(&cfg)?,
+        cfg,
+        vault,
+        db,
+        net: net::Net::new(),
+        settings: Default::default(),
+        challenges: Default::default(),
+        proxy: Default::default(),
+        paces: Default::default(),
+        storing: Default::default(),
+        wake: Default::default(),
+        provider: Default::default(),
+        recheck: Default::default(),
+        guessing: Default::default(),
+        guesses: Default::default(),
+        usage: Default::default(),
+    });
+    let say = |f: error::Fail| format!("{} ({})", f.message, f.detail);
+    app.load_settings().await.map_err(say)?;
+    app.first_run().await.map_err(say)?;
+    if app.cfg.rehearsal {
+        tracing::warn!("REHEARSAL: nothing leaves this copy, and administrators can look at the app as anyone");
+    }
+    tokio::spawn(app.clone().run_jobs());
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.map_err(|e| format!("port {port}: {e}"))?;
+    tracing::info!(port, "ready at {}", app.cfg.origin());
+    axum::serve(listener, web::router(app)).with_graceful_shutdown(stop()).await.map_err(|e| e.to_string())
+}
+
+async fn stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("signals are available");
+        tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// The image has no shell or curl, so the program checks itself for Docker's health check.
+async fn health() -> bool {
+    let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
+    let r = reqwest::Client::new().get(format!("http://127.0.0.1:{port}/health")).timeout(Duration::from_secs(3)).send().await;
+    r.is_ok_and(|r| r.status().is_success())
+}
+
+/// Prints a one-time sign-in link, for when nobody can get in any more.
+async fn emergency(handle: Option<String>) -> Result<(), String> {
+    let cfg = Config::load()?;
+    let db = Db::connect(&cfg.database_url).await.map_err(|e| e.to_string())?;
+    let (secret, link) = auth::ticket_for(&cfg);
+    let person = match &handle {
+        Some(h) => {
+            let r = db
+                .row("SELECT id FROM person WHERE handle = ?", &distrakkl_store::vals![h.to_lowercase()])
+                .await
+                .map_err(|e| e.to_string())?;
+            Some(r.ok_or("There is nobody with that user name.")?.int(0))
+        }
+        None => None,
+    };
+    db.run(auth::keep_ticket(&secret, &auth::Ticket { person, admin: person.is_none(), name: String::new() }, 1))
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("Open this within a day: {link}");
+    Ok(())
+}
 
 #[tokio::main]
-async fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("import") {
-        let var = |n: &str| std::env::var(n).unwrap_or_default();
-        let (key, previous) = (var("ENCRYPTION_KEY"), var("ENCRYPTION_KEY_PREVIOUS"));
-        let run = async {
-            let keys = import::OldKeys::new([key.as_str()].into_iter().chain(previous.split(',')))?;
-            let db = distrakkl_store::Db::connect(&args[3]).await.map_err(|e| e.to_string())?;
-            db.create_schema().await.map_err(|e| e.to_string())?;
-            import::run(args[2].clone().into(), &db, crypto::Vault::new(&key), keys).await
-        };
-        match run.await {
-            Ok(r) => println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default()),
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(1)
-            }
+async fn main() -> std::process::ExitCode {
+    let mut args = std::env::args().skip(1);
+    let command = args.next();
+    if command.as_deref() == Some("health") {
+        return if health().await { 0 } else { 1 }.into();
+    }
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into());
+    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).with_ansi(false).init();
+    let outcome = match command.as_deref() {
+        None => run().await,
+        Some("sign-in-link") => emergency(args.next()).await,
+        Some(other) => Err(format!("there is no command \"{other}\"; try: health, sign-in-link [user name]")),
+    };
+    match outcome {
+        Ok(()) => 0.into(),
+        Err(e) => {
+            tracing::error!("stopped: {e}");
+            1.into()
         }
     }
 }

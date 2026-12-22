@@ -1,0 +1,206 @@
+//! The frame around every page, and the parts pages are made of.
+
+use super::assets;
+use crate::{App, auth::User};
+use maud::{DOCTYPE, Html, html};
+
+/// htmx with every option that could run code from a page, or leave copies behind, switched off.
+const HTMX: &str = r#"{"allowEval":false,"allowScriptTags":false,"selfRequestsOnly":true,"historyCacheSize":0,"refreshOnHistoryMiss":true,"includeIndicatorStyles":false,"scrollBehavior":"auto"}"#;
+
+/// Which part of the app a page belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum At {
+    Calendar,
+    Distrakt,
+    Ranker,
+    Admin,
+    Account,
+    Elsewhere,
+}
+
+fn document(title: &str, csrf: &str, scripts: bool, body: Html) -> Html {
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1";
+                meta name="theme-color" content="#0a0c10";
+                meta name="htmx-config" content=(HTMX);
+                @if !csrf.is_empty() { meta name="csrf" content=(csrf); }
+                title { (title) " · Distrakkl" }
+                link rel="icon" href=(assets::url("icon.svg"));
+                link rel="stylesheet" href=(assets::url("app.css"));
+                @if scripts {
+                    script defer src=(assets::url("htmx.js")) {}
+                    script defer src=(assets::url("sortable.js")) {}
+                    script defer src=(assets::url("app.js")) {}
+                }
+            }
+            body { (body) }
+        }
+    }
+}
+
+pub fn page(app: &App, u: &User, title: &str, at: At, width: &str, body: Html) -> Html {
+    let here = |a: At| (a == at).then_some("page");
+    document(
+        title,
+        &u.csrf,
+        true,
+        html! {
+            header.top {
+                a.brand href="/" { img src=(assets::url("wordmark.svg")) alt="Distrakkl" height="34"; }
+                nav aria-label="Main" {
+                    a href="/calendar" aria-current=[here(At::Calendar)] { "Calendar" }
+                    a href="/distrakt" aria-current=[here(At::Distrakt)] { "Distrakt" }
+                    a href="/ranker" aria-current=[here(At::Ranker)] { "Ranker" }
+                }
+                div.end {
+                    form action="/search" role="search" { input type="search" name="q" placeholder="Find a title" aria-label="Find a title" maxlength="100"; }
+                    details.menu {
+                        summary aria-label="Your menu" { (avatar(u.picture.as_deref(), &u.name)) }
+                        div {
+                            span.faint { (u.name) }
+                            a href="/account" { "Your account" }
+                            @if u.admin { a href="/admin" { "Administration" } }
+                            a href="/api/docs" { "API" }
+                            form method="post" action="/logout" { (csrf(u)) button { "Sign out" } }
+                        }
+                    }
+                }
+            }
+            @if app.cfg.rehearsal {
+                div.banner {
+                    span.grow {
+                        "Rehearsal copy: nothing you do here reaches the real one, or any other service."
+                        @if u.seen_by.is_some() { " You are looking at the app as " b { (u.name) } "." }
+                    }
+                    @if u.seen_by.is_some() { form method="post" action="/view-as" { (csrf(u)) button.small { "Back to yourself" } } }
+                }
+            }
+            main class=(width) { (body) }
+            dialog id="panel" aria-label="Details" {}
+            div id="notices" role="status" {}
+        },
+    )
+}
+
+/// A page for someone who isn't signed in.
+fn outside(title: &str, body: Html) -> Html {
+    document(
+        title,
+        "",
+        true,
+        html! { main.narrow.stack { a.brand href="/" { img src=(assets::url("wordmark.svg")) alt="Distrakkl" height="34"; } div.panel.stack { (body) } } div id="notices" role="status" {} },
+    )
+}
+
+/// One short message on its own page. Parts of pages that fail show the same text as a notice.
+pub fn message(title: &str, text: &str) -> Html {
+    outside(title, html! { h1 { (title) } p data-message { (text) } p { a.btn href="/" { "Go to the start page" } } })
+}
+
+pub fn csrf(u: &User) -> Html {
+    html! { input type="hidden" name="csrf" value=(u.csrf); }
+}
+
+pub fn avatar(picture: Option<&str>, name: &str) -> Html {
+    html! {
+        @match picture {
+            Some(p) => img.avatar src={ "/pictures/" (p) } alt="";,
+            None => span.avatar aria-hidden="true" { (name.chars().next().unwrap_or('?').to_uppercase()) },
+        }
+    }
+}
+
+/// A form that is one button.
+pub fn act(u: &User, to: &str, fields: &[(&str, &str)], class: &str, label: &str) -> Html {
+    html! {
+        form method="post" action=(to) {
+            (csrf(u))
+            @for (n, v) in fields { input type="hidden" name=(n) value=(v); }
+            button class=(class) { (label) }
+        }
+    }
+}
+
+/// A form that is one button, folded away behind a question.
+pub fn ask(u: &User, to: &str, fields: &[(&str, &str)], label: &str, question: &str, yes: &str) -> Html {
+    html! {
+        details.menu {
+            summary.btn.small.risky { (label) }
+            div.stack { p { (question) } (act(u, to, fields, "risky", yes)) }
+        }
+    }
+}
+
+pub fn check(name: &str, value: &str, on: bool, label: Html) -> Html {
+    html! { label.check { input type="checkbox" name=(name) value=(value) checked[on]; span { (label) } } }
+}
+
+pub fn text(s: &str) -> Html {
+    html! { (s) }
+}
+
+pub fn login(next: &str, provider: bool, old: bool) -> Html {
+    outside(
+        "Sign in",
+        html! {
+            h1 { "Sign in" }
+            @if provider {
+                p { a.btn.main href={ "/auth/start?next=" (crate::auth::encode(next)) } { "Sign in" } }
+                @if old { p.dim { "Had an account before the move to this version? Sign in here too: you'll be asked for your old name and password once, and then never again." } }
+            } @else {
+                p { button.main data-passkey="get" data-next=(next) { "Sign in with a passkey" } }
+                p.dim { "A passkey is your fingerprint, face or device PIN. There is no password to remember." }
+                @if old {
+                    details {
+                        summary { "I had an account with a password" }
+                        form.stack method="post" action="/auth/old" {
+                            p.dim { "Enter it one last time. You'll then add a passkey, and your password will be deleted." }
+                            label { "User name" input name="handle" autocomplete="username" required; }
+                            label { "Password" input name="password" type="password" autocomplete="current-password" required; }
+                            p { button { "Continue" } }
+                        }
+                    }
+                }
+                p.faint { "New here, or lost your passkey? Ask an administrator for a one-time link." }
+            }
+        },
+    )
+}
+
+pub fn welcome(name: &str) -> Html {
+    outside(
+        "Welcome",
+        html! {
+            h1 { "Hello, " (name) }
+            p { "Did you have an account here before? Enter its name and password to bring everything with you. This happens once, and the old password is then deleted." }
+            form.stack method="post" action="/welcome" {
+                label { "Old user name" input name="handle" autocomplete="username" required; }
+                label { "Old password" input name="password" type="password" autocomplete="current-password" required; }
+                p { button.main { "Link my old account" } }
+            }
+            form method="post" action="/welcome" { input type="hidden" name="new" value="yes"; button { "I'm new here" } }
+            p.faint { "Forgot it, or never had one? An administrator can send you a one-time link instead. Don't choose \"I'm new here\", or you'd start with an empty account." }
+        },
+    )
+}
+
+pub fn join(secret: &str, name: &str, known: bool, provider: bool) -> Html {
+    outside(
+        "Welcome",
+        html! {
+            h1 { @if known { "Welcome back, " (name) } @else { "Welcome" } }
+            @if provider {
+                p { "Continue to the sign-in page to connect your account. You only do this once." }
+                p { a.btn.main href={ "/auth/start?ticket=" (secret) } { "Continue" } }
+            } @else {
+                p.dim { "You'll sign in with a passkey: your fingerprint, face or device PIN. There is no password." }
+                @if !known { label { "What should we call you?" input name="name" value=(name) maxlength="100" autocomplete="name" required; } }
+                p { button.main data-passkey="create" data-ticket=(secret) { "Create a passkey" } }
+            }
+        },
+    )
+}

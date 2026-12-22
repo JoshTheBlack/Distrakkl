@@ -1,0 +1,176 @@
+//! Settings from the environment. Any of them can instead be read from a file by adding `_FILE` to
+//! its name, which is how Docker and Kubernetes hand over secrets without showing them in the
+//! output of `docker inspect`.
+//!
+//! Only what the app needs in order to start, or what must not be changeable by someone who takes
+//! over an administrator's session, is set here. Everything else is on the settings pages.
+
+use crate::invite;
+use url::Url;
+
+pub struct Config {
+    pub app_url: Url,
+    pub app_key: String,
+    pub old_keys: Vec<String>,
+    pub port: u16,
+    pub data_dir: String,
+    pub database_url: String,
+    /// The provider people sign in with. Without one, Distrakkl keeps passkeys itself.
+    pub oidc: Option<Oidc>,
+    pub invites: Option<invite::Settings>,
+    /// Where uploaded files go. Without it they go in the data folder.
+    pub s3: Option<S3>,
+    /// This is a copy for trying things out: nothing leaves it, and administrators may look at the
+    /// app as someone else.
+    pub rehearsal: bool,
+}
+
+pub struct Oidc {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    /// Members of this group at the provider are administrators here, and nobody else is.
+    pub admin_group: Option<String>,
+}
+
+pub struct S3 {
+    pub bucket: Url,
+    pub region: String,
+    pub key: String,
+    pub secret: String,
+}
+
+fn var(name: &str) -> Result<Option<String>, String> {
+    let value = match std::env::var(format!("{name}_FILE")) {
+        Ok(path) if !path.is_empty() => Some(std::fs::read_to_string(&path).map_err(|e| format!("{name}_FILE: {e}"))?),
+        _ => std::env::var(name).ok(),
+    };
+    Ok(value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()))
+}
+
+/// The value of whichever name is set. Later names are what the previous version called it, so that
+/// an existing setup keeps working.
+fn any(names: &[&str]) -> Result<Option<String>, String> {
+    for n in names {
+        if let Some(v) = var(n)? {
+            return Ok(Some(v));
+        }
+    }
+    Ok(None)
+}
+
+fn required(names: &[&str]) -> Result<String, String> {
+    any(names)?.ok_or_else(|| format!("{} is not set", names[0]))
+}
+
+fn number<T: std::str::FromStr>(name: &str, or: T) -> Result<T, String> {
+    var(name)?.map_or(Ok(or), |v| v.parse().map_err(|_| format!("{name} is not a number")))
+}
+
+fn address(name: &str, value: &str) -> Result<Url, String> {
+    let url = Url::parse(value).map_err(|e| format!("{name}: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(format!("{name} must be a full web address, such as https://tv.example.com"));
+    }
+    Ok(url)
+}
+
+impl Config {
+    pub fn load() -> Result<Self, String> {
+        let app_url = address("APP_URL", &required(&["APP_URL", "PUBLIC_BASE_URL"])?)?;
+        let https = app_url.scheme() == "https";
+        let app_key = required(&["APP_KEY", "ENCRYPTION_KEY"])?;
+        if app_key.len() < 32 {
+            return Err("APP_KEY must be at least 32 characters. `openssl rand -base64 32` makes a good one.".into());
+        }
+        let oidc = match var("OIDC_ISSUER")? {
+            Some(issuer) => {
+                address("OIDC_ISSUER", &issuer)?;
+                // Without encryption, anyone on the way could read the client secret and forge sign-ins.
+                if https && !issuer.starts_with("https://") {
+                    return Err("OIDC_ISSUER must use https".into());
+                }
+                Some(Oidc {
+                    issuer,
+                    client_id: required(&["OIDC_CLIENT_ID"])?,
+                    client_secret: var("OIDC_CLIENT_SECRET")?,
+                    admin_group: any(&["OIDC_ADMIN_GROUP", "OIDC_ADMIN_GROUPS"])?,
+                })
+            }
+            None => None,
+        };
+        let data_dir = var("DATA_DIR")?.unwrap_or_else(|| "/data".into());
+        let old: Vec<String> = [any(&["ENCRYPTION_KEY"])?, var("ENCRYPTION_KEY_PREVIOUS")?]
+            .into_iter()
+            .flatten()
+            .flat_map(|k| k.split(',').map(String::from).collect::<Vec<_>>())
+            .collect();
+        let s3 = match var("S3_URL")? {
+            Some(u) => Some(S3 {
+                bucket: address("S3_URL", &u)?,
+                region: var("S3_REGION")?.unwrap_or_else(|| "us-east-1".into()),
+                key: required(&["S3_KEY"])?,
+                secret: required(&["S3_SECRET"])?,
+            }),
+            None => None,
+        };
+        Ok(Self {
+            s3,
+            port: number("PORT", 8080)?,
+            database_url: var("DATABASE_URL")?.unwrap_or_else(|| format!("sqlite:{data_dir}/distrakkl.db")),
+            data_dir,
+            invites: if oidc.is_some() { invites(https)? } else { None },
+            rehearsal: var("REHEARSAL")?.as_deref() == Some("true"),
+            old_keys: old,
+            app_url,
+            app_key,
+            oidc,
+        })
+    }
+
+    pub fn https(&self) -> bool {
+        self.app_url.scheme() == "https"
+    }
+
+    pub fn origin(&self) -> String {
+        self.app_url.origin().ascii_serialization()
+    }
+
+    pub fn link(&self, path: &str) -> String {
+        format!("{}{path}", self.origin())
+    }
+
+    pub fn host(&self) -> &str {
+        self.app_url.host_str().unwrap_or("localhost")
+    }
+}
+
+/// Set only here, so that someone who takes over an administrator's session can't point the key at
+/// a server of their own.
+fn invites(https: bool) -> Result<Option<invite::Settings>, String> {
+    let Some(name) = var("INVITE_PROVIDER")? else { return Ok(None) };
+    let provider = invite::Provider::parse(&name).ok_or("INVITE_PROVIDER must be authentik or pocket-id")?;
+    let url = address("INVITE_URL", &required(&["INVITE_URL"])?)?;
+    if https && url.scheme() != "https" {
+        return Err("INVITE_URL must use https".into());
+    }
+    let plain = |name: &str, v: String| match v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        true => Ok(v),
+        false => Err(format!("{name} may only contain letters, digits, - and _")),
+    };
+    let (mut flow, mut flow_id, mut groups) = (String::new(), String::new(), vec![]);
+    if provider == invite::Provider::Authentik {
+        flow = plain("INVITE_FLOW", required(&["INVITE_FLOW"])?)?;
+        flow_id = plain("INVITE_FLOW_ID", required(&["INVITE_FLOW_ID"])?)?;
+    } else {
+        // Pocket ID silently ignores groups it doesn't know, so an empty list is the one mistake caught here.
+        for g in required(&["INVITE_GROUP_IDS"])?.split(',').map(str::trim).filter(|g| !g.is_empty()) {
+            groups.push(plain("INVITE_GROUP_IDS", g.into())?);
+        }
+    }
+    let days = number("INVITE_DAYS", 3)?;
+    if !(1..=30).contains(&days) {
+        return Err("INVITE_DAYS must be from 1 to 30".into());
+    }
+    Ok(Some(invite::Settings { provider, url, token: required(&["INVITE_TOKEN"])?, days, flow, flow_id, groups }))
+}

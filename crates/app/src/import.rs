@@ -9,7 +9,7 @@
 use crate::{
     crypto::{self, Vault},
     facts::{home_zone, source, status},
-    ids,
+    ids, passkey,
 };
 use aws_lc_rs::{
     cipher::{AES_128, DecryptionContext, PaddedBlockDecryptingKey, UnboundCipherKey},
@@ -176,6 +176,20 @@ pub async fn run(old: PathBuf, db: &Db, vault: Vault, keys: OldKeys) -> Res<Repo
     let note = serde_json::to_string(&report).map_err(|e| e.to_string())?;
     db.upsert_many("setting", &["name"], &["name", "value"], vec![vals!["imported", note].to_vec()]).await.map_err(fail)?;
     Ok(report)
+}
+
+/// Profile pictures were files beside the database, one folder a person.
+pub async fn pictures(old: &Path, files: &dyn crate::storage::Files, db: &Db) {
+    let folder = old.with_file_name("user_data");
+    let people = db.rows("SELECT id FROM person", &[]).await.unwrap_or_default();
+    for id in people.iter().map(|r| r.int(0)) {
+        let Ok(body) = std::fs::read(folder.join(id.to_string()).join("avatar.webp")) else { continue };
+        let name = format!("person{id}.webp");
+        let Ok(small) = crate::pictures::avatar(&body) else { continue };
+        if files.put(&name, small).await.is_ok() {
+            let _ = db.run(Stmt::new("UPDATE person SET picture = ? WHERE id = ?", vals![name, id])).await;
+        }
+    }
 }
 
 fn read(c: &Connection, vault: &Vault, keys: &OldKeys) -> Res<(Batch, Report)> {
@@ -445,19 +459,14 @@ fn people(c: &Connection, b: &mut Batch, report: &mut Report, vault: &Vault, key
         Ok(())
     })?;
     each(c, "SELECT * FROM passkeys", |r| {
-        let key: Vec<u8> = r.get("public_key").unwrap_or_default();
-        let data = json!({"key": URL_SAFE.encode(key), "count": n(r, "sign_count")});
-        b.add(
-            "passkey",
-            vals![
-                s(r, "credential_id"),
-                n(r, "user_id"),
-                s(r, "name"),
-                data.to_string(),
-                n(r, "created_at"),
-                n(r, "last_used_at").unwrap_or(0)
-            ],
-        );
+        let raw: Vec<u8> = r.get("public_key").unwrap_or_default();
+        let Some(key) = passkey::from_cose(&raw, n(r, "sign_count").unwrap_or(0) as u32) else {
+            report.left.push("A passkey of an unusual kind. Its owner needs to add it again.".into());
+            return Ok(());
+        };
+        let data = serde_json::to_string(&key).unwrap_or_default();
+        let used = n(r, "last_used_at").unwrap_or(0);
+        b.add("passkey", vals![s(r, "credential_id"), n(r, "user_id"), s(r, "name"), data, n(r, "created_at"), used]);
         Ok(())
     })?;
     shares(c, b)?;

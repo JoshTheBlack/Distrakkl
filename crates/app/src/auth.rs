@@ -1,0 +1,1137 @@
+//! Sign-in, sessions, revocation and API keys.
+//!
+//! With an OpenID Connect provider, the provider decides who gets in, and is asked again while
+//! people are signed in, so removing someone there ends their access here. Without one, people use
+//! passkeys kept by this app. The two never work side by side: otherwise someone removed at the
+//! provider could come back in with an old passkey.
+
+use crate::{
+    App, crypto,
+    crypto::{hash, same, token},
+    error::{ApiFail, Fail, Res},
+    ids::{self, now},
+    passkey,
+    people::Prefs,
+    web::shell,
+};
+use axum::{
+    Form, Json,
+    body::Bytes,
+    extract::{FromRequest, FromRequestParts, Path, Query, Request, State},
+    http::{HeaderMap, HeaderName, StatusCode, header, request::Parts},
+    response::{IntoResponse, Redirect, Response},
+};
+use distrakkl_store::{Row, Stmt, vals};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk::JwkSet};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+/// How often a signed-in session is confirmed with the provider.
+const RECHECK: i64 = 5 * 60;
+/// How long a session survives while the provider can't be reached at all.
+const OUTAGE_GRACE: i64 = 20 * 60;
+/// Sessions are kept alive by use, up to this long without any.
+const SESSION_LIFE: i64 = 30 * 86_400;
+const LOGIN_LIFE: i64 = 10 * 60;
+/// API keys don't pass through the provider, so they stop working once their owner has gone this
+/// long without a confirmed sign-in.
+const KEY_OWNER_LIMIT: i64 = 60 * 86_400;
+
+#[derive(Clone)]
+pub struct User {
+    pub id: i64,
+    pub name: String,
+    pub admin: bool,
+    pub zone: jiff::tz::TimeZone,
+    pub zone_name: String,
+    pub picture: Option<String>,
+    pub prefs: Prefs,
+    /// Empty for API keys, which browsers never send on their own and so need no such token.
+    pub csrf: String,
+    /// The administrator looking through this person's eyes, on a rehearsal copy.
+    pub seen_by: Option<String>,
+}
+
+impl User {
+    pub fn today(&self) -> i64 {
+        distrakkl_rules::day::of_moment(now(), &self.zone)
+    }
+
+    pub fn needs_admin(&self) -> Res<()> {
+        if self.admin { Ok(()) } else { Err(Fail::new(403, "Only administrators can do this.")) }
+    }
+}
+
+const PERSON: &str = "p.id, p.name, p.admin, p.zone, p.picture, p.prefs, p.disabled";
+
+fn user(r: &Row, at: usize) -> User {
+    let zone = r.text(at + 3);
+    User {
+        id: r.int(at),
+        name: r.text(at + 1).into(),
+        admin: r.flag(at + 2),
+        zone: jiff::tz::TimeZone::get(zone).unwrap_or(jiff::tz::TimeZone::UTC),
+        zone_name: zone.into(),
+        picture: r.opt_text(at + 4).map(String::from),
+        prefs: serde_json::from_str(r.text(at + 5)).unwrap_or_default(),
+        csrf: String::new(),
+        seen_by: None,
+    }
+}
+
+#[derive(Clone, Deserialize)]
+struct Discovery {
+    issuer: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    jwks_uri: String,
+    userinfo_endpoint: Option<String>,
+    end_session_endpoint: Option<String>,
+    #[serde(default)]
+    scopes_supported: Vec<String>,
+    #[serde(default)]
+    token_endpoint_auth_methods_supported: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct Provider {
+    meta: Discovery,
+    keys: JwkSet,
+    keys_at: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingLogin {
+    state: String,
+    nonce: String,
+    verifier: String,
+    next: String,
+    /// The one-time link this sign-in came from, if any.
+    ticket: String,
+    expires: i64,
+}
+
+/// Someone the provider vouched for who hasn't said yet whether they are new here.
+#[derive(Serialize, Deserialize)]
+struct Newcomer {
+    issuer: String,
+    subject: String,
+    name: String,
+    handle: String,
+    email: Option<String>,
+    admin: bool,
+    sid: String,
+    tokens: Tokens,
+    next: String,
+    expires: i64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Tokens {
+    access: String,
+    refresh: Option<String>,
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct TokenReply {
+    access_token: String,
+    refresh_token: Option<String>,
+    id_token: Option<String>,
+}
+
+enum Check {
+    /// Still welcome, with new tokens if they were renewed, and what the provider says about them now.
+    Valid(Option<Tokens>, Value),
+    Ended,
+    Unreachable,
+}
+
+fn login_failed(detail: impl ToString) -> Fail {
+    Fail::new(400, "Sign-in could not be completed. Please try again.").detail(detail)
+}
+
+fn provider_down(e: impl ToString) -> Fail {
+    Fail::new(502, "The sign-in service is not responding. Please try again shortly.").detail(e)
+}
+
+/// What a one-time link is for.
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct Ticket {
+    /// Whose account it opens. None makes a new one.
+    #[serde(default)]
+    pub person: Option<i64>,
+    #[serde(default)]
+    pub admin: bool,
+    #[serde(default)]
+    pub name: String,
+}
+
+type Cookie = (HeaderName, String);
+
+/// The secret of a new one-time link, and the link.
+pub fn ticket_for(cfg: &crate::config::Config) -> (String, String) {
+    let secret = token();
+    let link = cfg.link(&format!("/join/{secret}"));
+    (secret, link)
+}
+
+pub fn keep_ticket(secret: &str, t: &Ticket, days: i64) -> Stmt {
+    let data = serde_json::to_string(t).unwrap_or_default();
+    Stmt::new(
+        "INSERT INTO ticket (hash, kind, person, data, expires) VALUES (?, 'join', ?, ?, ?)",
+        vals![hash(secret), t.person, data, now() + days * 86_400],
+    )
+}
+
+impl App {
+    fn oidc(&self) -> Res<&crate::config::Oidc> {
+        self.cfg.oidc.as_ref().ok_or_else(|| Fail::missing("page"))
+    }
+
+    fn site(&self) -> (String, String) {
+        (self.cfg.host().into(), self.cfg.origin())
+    }
+
+    async fn provider(&self) -> Res<Provider> {
+        let mut slot = self.provider.lock().await;
+        if let Some(p) = &*slot {
+            return Ok(p.clone());
+        }
+        let issuer = &self.oidc()?.issuer;
+        let url = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
+        let meta: Discovery = self.get_provider_json(&url).await?;
+        if meta.issuer.trim_end_matches('/') != issuer.trim_end_matches('/') {
+            return Err(provider_down("the discovery document names a different issuer"));
+        }
+        if self.cfg.https() {
+            let all =
+                [Some(&meta.authorization_endpoint), Some(&meta.token_endpoint), Some(&meta.jwks_uri), meta.userinfo_endpoint.as_ref()];
+            if all.into_iter().flatten().any(|u| !u.starts_with("https://")) {
+                return Err(provider_down("the discovery document lists an address without https"));
+            }
+        }
+        let keys = self.get_provider_json(&meta.jwks_uri).await?;
+        let p = Provider { meta, keys, keys_at: now() };
+        *slot = Some(p.clone());
+        Ok(p)
+    }
+
+    async fn get_provider_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Res<T> {
+        let r = self.net.trusted().get(url).send().await.and_then(|r| r.error_for_status()).map_err(provider_down)?;
+        r.json().await.map_err(provider_down)
+    }
+
+    /// Checks the signature, issuer, audience and (when it must have one) expiry of a provider's token.
+    async fn verify_token(&self, jwt: &str, need_expiry: bool) -> Res<Value> {
+        let head = jsonwebtoken::decode_header(jwt).map_err(login_failed)?;
+        // Only public-key signatures. Accepting shared-secret ones would let the client secret forge sign-ins.
+        if matches!(head.alg, Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512) {
+            return Err(login_failed("token uses a shared-secret signature"));
+        }
+        let mut p = self.provider().await?;
+        let find = |p: &Provider| match &head.kid {
+            Some(kid) => p.keys.find(kid).cloned(),
+            None if p.keys.keys.len() == 1 => p.keys.keys.first().cloned(),
+            None => None,
+        };
+        let mut key = find(&p);
+        // Providers rotate keys. The time limit stops made-up key numbers from causing a fetch each time.
+        if key.is_none() && now() - p.keys_at > 60 {
+            p.keys = self.get_provider_json(&p.meta.jwks_uri).await?;
+            p.keys_at = now();
+            *self.provider.lock().await = Some(p.clone());
+            key = find(&p);
+        }
+        let key = key.ok_or_else(|| login_failed("token signed by an unknown key"))?;
+        let mut rules = Validation::new(head.alg);
+        rules.set_audience(&[&self.oidc()?.client_id]);
+        rules.set_issuer(&[&p.meta.issuer]);
+        rules.set_required_spec_claims(if need_expiry { &["exp", "iss", "aud", "sub"][..] } else { &["iss", "aud"][..] });
+        rules.leeway = 60;
+        let key = DecodingKey::from_jwk(&key).map_err(login_failed)?;
+        Ok(jsonwebtoken::decode::<Value>(jwt, &key, &rules).map_err(login_failed)?.claims)
+    }
+
+    /// `Ok(None)` means the provider answered and refused.
+    async fn ask_for_tokens(&self, meta: &Discovery, form: &[(&str, &str)]) -> Res<Option<TokenReply>> {
+        let o = self.oidc()?;
+        let mut form = form.to_vec();
+        let mut req = self.net.trusted().post(&meta.token_endpoint);
+        let methods = &meta.token_endpoint_auth_methods_supported;
+        match &o.client_secret {
+            // Basic is the standard's default when the provider doesn't list its methods.
+            Some(s) if methods.is_empty() || methods.iter().any(|m| m == "client_secret_basic") => {
+                let enc = |v: &str| url::form_urlencoded::byte_serialize(v.as_bytes()).collect::<String>();
+                req = req.basic_auth(enc(&o.client_id), Some(enc(s)));
+            }
+            Some(s) => form.extend([("client_id", o.client_id.as_str()), ("client_secret", s.as_str())]),
+            None => form.push(("client_id", &o.client_id)),
+        }
+        let r = req.form(&form).send().await.map_err(provider_down)?;
+        if r.status().is_client_error() {
+            tracing::info!(status = r.status().as_u16(), "the provider refused a token request");
+            return Ok(None);
+        }
+        r.error_for_status().map_err(provider_down)?.json().await.map(Some).map_err(provider_down)
+    }
+
+    async fn confirm(&self, subjects: &[String], t: &Tokens) -> Check {
+        let Ok(p) = self.provider().await else { return Check::Unreachable };
+        let mut access = t.access.clone();
+        let mut renewed = None;
+        for attempt in 0..2 {
+            if let Some(url) = &p.meta.userinfo_endpoint {
+                match self.net.trusted().get(url).bearer_auth(&access).send().await {
+                    Ok(r) if r.status().is_success() => {
+                        let Ok(v) = r.json::<Value>().await else { return Check::Unreachable };
+                        let known = subjects.iter().any(|s| same(s, v["sub"].as_str().unwrap_or_default()));
+                        return if known { Check::Valid(renewed, v) } else { Check::Ended };
+                    }
+                    Ok(r) if r.status().is_client_error() => {}
+                    _ => return Check::Unreachable,
+                }
+            } else if attempt == 1 {
+                return Check::Valid(renewed, Value::Null);
+            }
+            // The access token may simply have expired. Renewing it proves the person is still allowed.
+            let (0, Some(refresh)) = (attempt, &t.refresh) else { return Check::Ended };
+            match self.ask_for_tokens(&p.meta, &[("grant_type", "refresh_token"), ("refresh_token", refresh)]).await {
+                Ok(Some(r)) => {
+                    access = r.access_token.clone();
+                    renewed = Some(Tokens {
+                        access: r.access_token,
+                        refresh: r.refresh_token.or_else(|| t.refresh.clone()),
+                        id: r.id_token.unwrap_or_else(|| t.id.clone()),
+                    });
+                }
+                Ok(None) => return Check::Ended,
+                Err(_) => return Check::Unreachable,
+            }
+        }
+        Check::Ended
+    }
+
+    /// Whether the provider says this person is an administrator. None when it's left to the app.
+    fn admin_by_group(&self, claims: &Value) -> Option<bool> {
+        let wanted = self.cfg.oidc.as_ref()?.admin_group.as_ref()?;
+        let groups = &claims["groups"];
+        // A provider that sends no groups at all isn't saying that somebody was removed from one.
+        if groups.is_null() {
+            return None;
+        }
+        let has = |g: &str| wanted.split(',').any(|w| w.trim() == g);
+        Some(groups.as_array().map_or_else(|| groups.as_str().is_some_and(has), |a| a.iter().filter_map(Value::as_str).any(has)))
+    }
+
+    pub async fn session_user(&self, headers: &HeaderMap) -> Res<Option<User>> {
+        let Some(cookie) = cookie(headers, self.session_cookie()) else { return Ok(None) };
+        let id = hash(&cookie);
+        let sql = format!(
+            "SELECT s.csrf, s.tokens, s.checked, s.expires, s.viewing_as, {PERSON} FROM session s JOIN person p ON p.id = s.person WHERE s.hash = ? AND s.expires > ? AND p.disabled = 0"
+        );
+        let find = || async { self.db.row(&sql, &vals![&id, now()]).await };
+        let Some(mut row) = find().await? else { return Ok(None) };
+        if now() - row.int(2) > RECHECK {
+            // Tokens can often be renewed only once, so two requests must not do it at the same time.
+            let _one_at_a_time = self.recheck.lock().await;
+            match find().await? {
+                Some(fresh) => row = fresh,
+                None => return Ok(None),
+            }
+            if now() - row.int(2) > RECHECK && !self.recheck_session(&id, &row).await? {
+                return Ok(None);
+            }
+        }
+        let mut u = user(&row, 5);
+        let mut csrf = row.text(0).to_string();
+        if let (true, true, Some(other)) = (self.cfg.rehearsal, u.admin, row.opt_int(4)) {
+            let sql = format!("SELECT {PERSON} FROM person p WHERE p.id = ?");
+            if let Some(r) = self.db.row(&sql, &vals![other]).await? {
+                u = User { seen_by: Some(u.name), ..user(&r, 0) };
+            }
+        }
+        std::mem::swap(&mut u.csrf, &mut csrf);
+        Ok(Some(u))
+    }
+
+    /// False when the session has ended.
+    async fn recheck_session(&self, id: &str, row: &Row) -> Res<bool> {
+        let person = row.int(5);
+        let mut changes = vec![Stmt::new("UPDATE person SET seen = ? WHERE id = ?", vals![now(), person])];
+        if let Some(o) = &self.cfg.oidc {
+            let tokens = self.vault.open("session", row.text(1)).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            let sql = "SELECT subject FROM identity WHERE person = ? AND issuer = ?";
+            let issuer = self.provider().await.map(|p| p.meta.issuer).unwrap_or(o.issuer.clone());
+            let subjects: Vec<String> = self.db.rows(sql, &vals![person, issuer]).await?.iter().map(|r| r.text(0).into()).collect();
+            match self.confirm(&subjects, &tokens).await {
+                Check::Valid(renewed, claims) => {
+                    if let Some(t) = renewed {
+                        let sealed = self.vault.seal("session", &serde_json::to_string(&t).unwrap_or_default());
+                        changes.push(Stmt::new("UPDATE session SET tokens = ? WHERE hash = ?", vals![sealed, id]));
+                    }
+                    if let Some(admin) = self.admin_by_group(&claims) {
+                        changes.push(Stmt::new("UPDATE person SET admin = ? WHERE id = ?", vals![admin, person]));
+                    }
+                }
+                Check::Unreachable if now() - row.int(2) < OUTAGE_GRACE => return Ok(true),
+                _ => {
+                    self.db.run(Stmt::new("DELETE FROM session WHERE hash = ?", vals![id])).await?;
+                    return Ok(false);
+                }
+            }
+        }
+        changes.push(Stmt::new("UPDATE session SET checked = ?, expires = ? WHERE hash = ?", vals![now(), now() + SESSION_LIFE, id]));
+        self.db.batch(&changes).await?;
+        Ok(true)
+    }
+
+    async fn key_user(&self, headers: &HeaderMap) -> Res<Option<(User, bool)>> {
+        let key = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+        let Some(key) = key else { return Ok(None) };
+        let sql = format!(
+            "SELECT k.id, k.writes, k.used, {PERSON} FROM api_key k JOIN person p ON p.id = k.person WHERE k.hash = ? AND (k.expires = 0 OR k.expires > ?) AND p.disabled = 0 AND p.seen > ?"
+        );
+        let Some(row) = self.db.row(&sql, &vals![hash(key), now(), now() - KEY_OWNER_LIMIT]).await? else { return Ok(None) };
+        // Noted at most once a minute: it is there to spot forgotten keys, not to count requests.
+        if now() - row.int(2) > 60 {
+            self.db.run(Stmt::new("UPDATE api_key SET used = ? WHERE id = ?", vals![now(), row.int(0)])).await?;
+        }
+        Ok(Some((user(&row, 3), row.flag(1))))
+    }
+
+    /// The `__Host-` prefix makes browsers refuse the cookie unless it is secure and tied to this exact host.
+    fn session_cookie(&self) -> &'static str {
+        if self.cfg.https() { "__Host-session" } else { "session" }
+    }
+
+    /// The secret that names the session a request belongs to.
+    pub fn session_secret(&self, headers: &HeaderMap) -> Option<String> {
+        cookie(headers, self.session_cookie())
+    }
+
+    fn login_cookie(&self) -> &'static str {
+        if self.cfg.https() { "__Host-login" } else { "login" }
+    }
+
+    fn set_cookie(&self, name: &str, value: &str, age: i64) -> Cookie {
+        let secure = if self.cfg.https() { "; Secure" } else { "" };
+        (header::SET_COOKIE, format!("{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={age}{secure}"))
+    }
+
+    /// Where the provider lives, which the browser must be allowed to send people to.
+    pub fn provider_origin(&self) -> Option<String> {
+        url::Url::parse(&self.cfg.oidc.as_ref()?.issuer).ok().map(|u| u.origin().ascii_serialization())
+    }
+
+    async fn start_session(&self, person: i64, sid: &str, tokens: &Tokens) -> Res<Cookie> {
+        let cookie = token();
+        let sealed = self.vault.seal("session", &serde_json::to_string(tokens).unwrap_or_default());
+        let sid = Some(sid).filter(|s| !s.is_empty());
+        self.db
+            .batch(&[
+                Stmt::new("DELETE FROM session WHERE expires < ?", vals![now()]),
+                Stmt::new(
+                    "INSERT INTO session (hash, person, csrf, sid, tokens, checked, expires, viewing_as) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                    vals![hash(&cookie), person, token(), sid, sealed, now(), now() + SESSION_LIFE],
+                ),
+                Stmt::new("UPDATE person SET seen = ? WHERE id = ?", vals![now(), person]),
+            ])
+            .await?;
+        Ok(self.set_cookie(self.session_cookie(), &cookie, SESSION_LIFE))
+    }
+
+    // ---- One-time links ----
+
+    /// Makes a link that works once. Only its fingerprint is kept.
+    pub async fn make_ticket(&self, t: &Ticket, days: i64) -> Res<String> {
+        let (secret, link) = ticket_for(&self.cfg);
+        self.db.batch(&[Stmt::new("DELETE FROM ticket WHERE expires < ?", vals![now()]), keep_ticket(&secret, t, days)]).await?;
+        Ok(link)
+    }
+
+    async fn ticket(&self, secret: &str) -> Res<Ticket> {
+        let sql = "SELECT data FROM ticket t WHERE hash = ? AND kind = 'join' AND expires > ? AND NOT EXISTS (SELECT 1 FROM person p WHERE p.id = t.person AND p.disabled = 1)";
+        let row = self.db.row(sql, &vals![hash(secret), now()]).await?;
+        let gone = || Fail::new(404, "This link has expired or was already used. Ask an administrator for a new one.");
+        row.and_then(|r| serde_json::from_str(r.text(0)).ok()).ok_or_else(gone)
+    }
+
+    /// The statement that uses a ticket up. Nothing else in the same batch happens if it was used before.
+    fn use_ticket(secret: &str) -> Stmt {
+        Stmt::new("DELETE FROM ticket WHERE hash = ? AND expires > ?", vals![hash(secret), now()]).expect(1)
+    }
+
+    /// The statements for a new person, and the number they'll have.
+    async fn new_person(&self, name: &str, handle: &str, email: Option<&str>, admin: bool, zone: &str) -> Res<(i64, Stmt)> {
+        let id = ids::next();
+        let name: String = name.trim().chars().filter(|c| !c.is_control()).take(100).collect();
+        let name = if name.is_empty() { "New person".into() } else { name };
+        let base: String = if handle.trim().is_empty() { &name } else { handle }.trim().to_lowercase().chars().take(80).collect();
+        let taken = self.db.count("SELECT COUNT(*) FROM person WHERE handle = ?", &vals![&base]).await? > 0;
+        let handle = if taken { format!("{base}-{}", id % 100_000) } else { base };
+        let zone = if jiff::tz::TimeZone::get(zone).is_ok() { zone } else { "UTC" };
+        let prefs = serde_json::to_string(&Prefs::fresh()).unwrap_or_default();
+        Ok((
+            id,
+            Stmt::new(
+                "INSERT INTO person (id, name, handle, email, admin, disabled, zone, picture, old_password, prefs, created, seen) VALUES (?, ?, ?, ?, ?, 0, ?, NULL, NULL, ?, ?, ?)",
+                vals![id, name, handle, email, admin, zone, prefs, now(), now()],
+            ),
+        ))
+    }
+
+    /// On a new installation nobody can sign in yet, so the log shows a link that makes the first
+    /// administrator. Reading the log takes access to the server, which is the proof needed.
+    pub async fn first_run(&self) -> Res<()> {
+        let sql = "SELECT COUNT(*) FROM person WHERE admin = 1 AND disabled = 0";
+        if self.db.count(sql, &[]).await? > 0 || self.cfg.oidc.as_ref().is_some_and(|o| o.admin_group.is_some()) {
+            return Ok(());
+        }
+        let link = self.make_ticket(&Ticket { admin: true, ..Default::default() }, 1).await?;
+        tracing::warn!("There is no administrator yet. Open this address within a day to become the first: {link}");
+        Ok(())
+    }
+}
+
+pub fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|c| c.trim().split_once('='))
+        .find(|(n, _)| *n == name)
+        .map(|(_, v)| v.to_string())
+}
+
+/// Only addresses on this site, so that a crafted link can't send someone elsewhere after sign-in.
+pub fn safe_next(next: &str) -> &str {
+    let ok = next.starts_with('/') && !next.starts_with("//") && !next.contains(['\\', '\r', '\n', '\t']);
+    if ok { next } else { "/" }
+}
+
+pub fn encode(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+// ---- Who is making the request ----
+
+impl FromRequestParts<Arc<App>> for User {
+    type Rejection = Response;
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Response> {
+        match app.session_user(&parts.headers).await {
+            Ok(Some(u)) => app.allow(u.id).map(|_| u).map_err(IntoResponse::into_response),
+            Ok(None) => {
+                // A lost form can't be sent again after signing in, so only pages come back to where they were.
+                let next = if parts.method == "GET" { parts.uri.path_and_query().map_or("/", |p| p.as_str()) } else { "/" };
+                let to = format!("/login?next={}", encode(next));
+                // Part of a page can't be replaced with the sign-in page; the whole page has to go there.
+                if parts.headers.contains_key("hx-request") {
+                    return Err((StatusCode::UNAUTHORIZED, [("hx-redirect", to)]).into_response());
+                }
+                Err(Redirect::to(&to).into_response())
+            }
+            Err(e) => Err(e.into_response()),
+        }
+    }
+}
+
+pub struct Admin(pub User);
+
+impl FromRequestParts<Arc<App>> for Admin {
+    type Rejection = Response;
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Response> {
+        let u = User::from_request_parts(parts, app).await?;
+        u.needs_admin().map(|_| Admin(u)).map_err(IntoResponse::into_response)
+    }
+}
+
+/// Someone calling the API with a key. Cookies are ignored there on purpose: a browser sends
+/// cookies on its own, which would let other sites make requests in the person's name.
+pub struct KeyUser(pub User);
+
+impl FromRequestParts<Arc<App>> for KeyUser {
+    type Rejection = ApiFail;
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, ApiFail> {
+        let (u, writes) = app.key_user(&parts.headers).await?.ok_or_else(|| Fail::new(401, "A valid API key is required."))?;
+        app.allow(u.id)?;
+        if parts.method != "GET" && !writes {
+            return Err(Fail::new(403, "This key can only read.").into());
+        }
+        Ok(KeyUser(u))
+    }
+}
+
+/// The same, for an administrator.
+pub struct KeyAdmin(pub User);
+
+impl FromRequestParts<Arc<App>> for KeyAdmin {
+    type Rejection = ApiFail;
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, ApiFail> {
+        let KeyUser(u) = KeyUser::from_request_parts(parts, app).await?;
+        u.needs_admin()?;
+        Ok(KeyAdmin(u))
+    }
+}
+
+/// Fields of a submitted form.
+#[derive(Default)]
+pub struct Fields(pub Vec<(String, String)>);
+
+impl Fields {
+    pub fn get(&self, name: &str) -> &str {
+        self.0.iter().find(|(n, _)| n == name).map_or("", |(_, v)| v.trim())
+    }
+
+    pub fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.0.iter().filter(move |(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.0.iter().any(|(n, _)| n == name)
+    }
+
+    pub fn number(&self, name: &str) -> Res<i64> {
+        self.get(name).parse().map_err(|_| Fail::bad("That form is incomplete. Reload the page and try again."))
+    }
+}
+
+pub fn from_here(app: &App, headers: &HeaderMap) -> bool {
+    headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()).is_none_or(|o| o == app.cfg.origin())
+}
+
+pub fn check_csrf(app: &App, headers: &HeaderMap, user: &User, sent: &str) -> Res<()> {
+    if !from_here(app, headers) || user.csrf.is_empty() || !same(&user.csrf, sent) {
+        return Err(Fail::new(403, "This page has expired. Go back, reload it and try again."));
+    }
+    Ok(())
+}
+
+/// A form from this site's own page. Building one proves that, so a handler can't receive a form
+/// without the check having passed.
+pub struct Posted {
+    pub user: User,
+    pub form: Fields,
+    /// Sent by htmx, which wants only the changed part of the page back.
+    pub part: bool,
+    pub back: String,
+}
+
+impl FromRequest<Arc<App>> for Posted {
+    type Rejection = Response;
+    async fn from_request(req: Request, app: &Arc<App>) -> Result<Self, Response> {
+        let (mut parts, body) = req.into_parts();
+        let user = User::from_request_parts(&mut parts, app).await?;
+        let headers = parts.headers.clone();
+        let list = Form::<Vec<(String, String)>>::from_request(Request::from_parts(parts, body), app).await;
+        let form = Fields(list.map_err(IntoResponse::into_response)?.0);
+        let sent = headers.get("x-csrf").and_then(|v| v.to_str().ok()).unwrap_or(form.get("csrf"));
+        check_csrf(app, &headers, &user, sent).map_err(IntoResponse::into_response)?;
+        let back = headers.get(header::REFERER).and_then(|v| v.to_str().ok()).and_then(|r| r.strip_prefix(&app.cfg.origin()));
+        let back = safe_next(back.unwrap_or("/")).to_string();
+        Ok(Posted { user, form, part: headers.contains_key("hx-request"), back })
+    }
+}
+
+impl Posted {
+    pub fn admin(self) -> Res<Self> {
+        self.user.needs_admin().map(|_| self)
+    }
+
+    /// Back to the page the form was on.
+    pub fn done(&self) -> Response {
+        Redirect::to(&self.back).into_response()
+    }
+}
+
+// ---- Pages ----
+
+#[derive(Deserialize)]
+pub struct Next {
+    #[serde(default)]
+    next: String,
+    #[serde(default)]
+    ticket: String,
+}
+
+pub async fn login_page(State(app): State<Arc<App>>, Query(q): Query<Next>, headers: HeaderMap) -> Res<Response> {
+    let next = safe_next(&q.next);
+    if app.session_user(&headers).await?.is_some() {
+        return Ok(Redirect::to(next).into_response());
+    }
+    let old = app.old_passwords().await? > 0;
+    Ok(shell::login(next, app.cfg.oidc.is_some(), old).into_response())
+}
+
+pub async fn start(State(app): State<Arc<App>>, Query(q): Query<Next>) -> Res<Response> {
+    let p = app.provider().await?;
+    let login = PendingLogin {
+        state: token(),
+        nonce: token(),
+        verifier: token(),
+        next: safe_next(&q.next).into(),
+        ticket: q.ticket.chars().take(100).collect(),
+        expires: now() + LOGIN_LIFE,
+    };
+    let mut scope = "openid email profile".to_string();
+    // Without offline_access, some providers give tokens that can't be renewed.
+    for extra in ["offline_access", "groups"] {
+        if p.meta.scopes_supported.iter().any(|s| s == extra) {
+            scope.push(' ');
+            scope.push_str(extra);
+        }
+    }
+    let mut url = url::Url::parse(&p.meta.authorization_endpoint).map_err(provider_down)?;
+    url.query_pairs_mut().extend_pairs([
+        ("response_type", "code"),
+        ("client_id", &app.oidc()?.client_id),
+        ("redirect_uri", &app.cfg.link("/auth/callback")),
+        ("scope", &scope),
+        ("state", &login.state),
+        ("nonce", &login.nonce),
+        ("code_challenge", &crypto::pkce_challenge(&login.verifier)),
+        ("code_challenge_method", "S256"),
+    ]);
+    // Kept in a sealed cookie, so abandoned sign-ins leave nothing behind on the server.
+    let sealed = app.vault.seal("login", &serde_json::to_string(&login).unwrap_or_default());
+    Ok(([app.set_cookie(app.login_cookie(), &sealed, LOGIN_LIFE)], Redirect::to(url.as_str())).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct Callback {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+fn go(next: &str, cookies: impl IntoIterator<Item = Cookie>) -> Res<Response> {
+    let mut r = Redirect::to(safe_next(next)).into_response();
+    for (k, v) in cookies {
+        r.headers_mut().append(k, v.parse().map_err(login_failed)?);
+    }
+    Ok(r)
+}
+
+pub async fn callback(State(app): State<Arc<App>>, Query(q): Query<Callback>, headers: HeaderMap) -> Res<Response> {
+    let login: PendingLogin = cookie(&headers, app.login_cookie())
+        .and_then(|c| app.vault.open("login", &c))
+        .and_then(|c| serde_json::from_str(&c).ok())
+        .filter(|l: &PendingLogin| l.expires > now())
+        .ok_or_else(|| login_failed("no sign-in in progress"))?;
+    if !same(&login.state, q.state.as_deref().unwrap_or_default()) {
+        return Err(login_failed("state does not match"));
+    }
+    if let Some(e) = q.error {
+        return Err(login_failed(format!("provider answered {e:?}")));
+    }
+    let p = app.provider().await?;
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", q.code.as_deref().unwrap_or_default()),
+        ("redirect_uri", &app.cfg.link("/auth/callback")),
+        ("code_verifier", &login.verifier),
+    ];
+    let reply = app.ask_for_tokens(&p.meta, &form).await?.ok_or_else(|| login_failed("code refused"))?;
+    let id_token = reply.id_token.ok_or_else(|| login_failed("no ID token"))?;
+    let mut claims = app.verify_token(&id_token, true).await?;
+    if !same(claims["nonce"].as_str().unwrap_or_default(), &login.nonce) {
+        return Err(login_failed("nonce does not match"));
+    }
+    let subject = claims["sub"].as_str().unwrap_or_default().to_string();
+    let sid = claims["sid"].as_str().map(hash).unwrap_or_default();
+    // Many providers give names and groups only when asked separately. That counts only if it is
+    // about the same person.
+    if let Some(url) = &p.meta.userinfo_endpoint {
+        let info: Value = app
+            .net
+            .trusted()
+            .get(url)
+            .bearer_auth(&reply.access_token)
+            .send()
+            .await
+            .map_err(provider_down)?
+            .json()
+            .await
+            .map_err(provider_down)?;
+        if let (true, Some(all), Some(more)) = (info["sub"].as_str() == Some(&subject), claims.as_object_mut(), info.as_object()) {
+            more.iter().for_each(|(k, v)| {
+                all.entry(k.clone()).or_insert(v.clone());
+            });
+        }
+    }
+    let email = claims["email"].as_str().map(str::to_lowercase).filter(|e| e.len() < 190);
+    let verified = claims["email_verified"] == true || claims["email_verified"] == "true";
+    let handle = claims["preferred_username"].as_str().or(email.as_deref()).unwrap_or(&subject).to_string();
+    let who = Newcomer {
+        issuer: p.meta.issuer.clone(),
+        subject,
+        name: claims["name"].as_str().unwrap_or(&handle).chars().take(100).collect(),
+        handle,
+        email: email.filter(|_| verified),
+        admin: app.admin_by_group(&claims).unwrap_or(false),
+        sid,
+        tokens: Tokens { access: reply.access_token, refresh: reply.refresh_token, id: id_token },
+        next: login.next,
+        expires: now() + LOGIN_LIFE,
+    };
+    let clear = app.set_cookie(app.login_cookie(), "", 0);
+
+    let sql = "SELECT p.id, p.disabled, p.name FROM identity i JOIN person p ON p.id = i.person WHERE i.issuer = ? AND i.subject = ?";
+    if let Some(r) = app.db.row(sql, &vals![&who.issuer, &who.subject]).await? {
+        if r.flag(1) {
+            return Err(Fail::new(403, "Your account here has been switched off. Ask an administrator."));
+        }
+        let mut changes = vec![Stmt::new(
+            "UPDATE person SET email = COALESCE(?, email), old_password = NULL WHERE id = ?",
+            vals![who.email.clone(), r.int(0)],
+        )];
+        if let Some(admin) = app.admin_by_group(&claims) {
+            changes.push(Stmt::new("UPDATE person SET admin = ? WHERE id = ?", vals![admin, r.int(0)]));
+        }
+        app.db.batch(&changes).await?;
+        let session = app.start_session(r.int(0), &who.sid, &who.tokens).await?;
+        app.record(r.text(2), "Signed in").await;
+        return go(&who.next, [session, clear]);
+    }
+    if !login.ticket.is_empty() {
+        let ticket = app.ticket(&login.ticket).await?;
+        return app.settle(who, ticket.person, ticket.admin, Some(&login.ticket)).await;
+    }
+    // Someone from before the move would otherwise end up with a second, empty account.
+    if app.old_passwords().await? > 0 {
+        let sealed = app.vault.seal("newcomer", &serde_json::to_string(&who).unwrap_or_default());
+        // Tokens can be larger than a cookie may be, so this one waits on the server.
+        let key = token();
+        app.db
+            .run(Stmt::new(
+                "INSERT INTO ticket (hash, kind, person, data, expires) VALUES (?, 'newcomer', NULL, ?, ?)",
+                vals![hash(&key), sealed, who.expires],
+            ))
+            .await?;
+        return go("/welcome", [app.set_cookie(app.login_cookie(), &key, LOGIN_LIFE)]);
+    }
+    app.settle(who, None, false, None).await
+}
+
+impl App {
+    pub async fn old_passwords(&self) -> Res<i64> {
+        Ok(self.db.count("SELECT COUNT(*) FROM person WHERE old_password IS NOT NULL", &[]).await?)
+    }
+
+    /// Ties a provider's account to a person here, making the person if there isn't one yet.
+    async fn settle(&self, who: Newcomer, person: Option<i64>, admin: bool, ticket: Option<&str>) -> Res<Response> {
+        let mut steps: Vec<Stmt> = ticket.map(Self::use_ticket).into_iter().collect();
+        let id = match person {
+            Some(id) => {
+                steps.push(Stmt::new(
+                    "UPDATE person SET old_password = NULL, email = COALESCE(?, email) WHERE id = ?",
+                    vals![who.email.clone(), id],
+                ));
+                // Passkeys belong to installations without a provider.
+                steps.push(Stmt::new("DELETE FROM passkey WHERE person = ?", vals![id]));
+                id
+            }
+            None => {
+                let (id, make) = self.new_person(&who.name, &who.handle, who.email.as_deref(), admin || who.admin, "UTC").await?;
+                steps.push(make);
+                id
+            }
+        };
+        steps.push(Stmt::new(
+            "INSERT INTO identity (issuer, subject, person, created) VALUES (?, ?, ?, ?)",
+            vals![&who.issuer, &who.subject, id, now()],
+        ));
+        self.db.batch(&steps).await?;
+        self.record(&who.name, if person.is_some() { "Linked their account to the sign-in provider" } else { "Joined" }).await;
+        let session = self.start_session(id, &who.sid, &who.tokens).await?;
+        go(&who.next, [session, self.set_cookie(self.login_cookie(), "", 0)])
+    }
+
+    async fn newcomer(&self, headers: &HeaderMap) -> Res<(String, Newcomer)> {
+        let gone = || Fail::new(400, "This took too long. Please sign in again.");
+        let key = cookie(headers, self.login_cookie()).ok_or_else(gone)?;
+        let row =
+            self.db.row("SELECT data FROM ticket WHERE hash = ? AND kind = 'newcomer' AND expires > ?", &vals![hash(&key), now()]).await?;
+        let who = row.and_then(|r| self.vault.open("newcomer", r.text(0))).and_then(|d| serde_json::from_str(&d).ok());
+        who.map(|w| (key, w)).ok_or_else(gone)
+    }
+
+    /// Checks a user name and password from the previous version, slowly and a few times only.
+    async fn old_person(&self, handle: &str, password: &str) -> Res<i64> {
+        let handle = handle.trim().to_lowercase();
+        self.allow_guess(&handle)?;
+        let row = self.db.row("SELECT id, old_password FROM person WHERE handle = ? AND disabled = 0", &vals![&handle]).await?;
+        let (id, stored) = row.map(|r| (r.int(0), r.text(1).to_string())).unwrap_or_default();
+        let password = password.to_string();
+        // One at a time: each check is made to use a lot of memory, and an anonymous visitor can ask for one.
+        let _turn = self.guessing.lock().await;
+        let ok = tokio::task::spawn_blocking(move || {
+            use argon2::{Argon2, PasswordVerifier, password_hash::PasswordHash};
+            // Someone who doesn't exist takes just as long as someone who does.
+            const NOBODY: &str = "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHRzb21lc2FsdA$RdescudvJCsgt3ub1b7dWRWJTmaaJObG4Sx3G1eDHQo";
+            let known = !stored.is_empty();
+            let hash = PasswordHash::new(if known { &stored } else { NOBODY });
+            hash.is_ok_and(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok()) && known
+        });
+        if ok.await.unwrap_or(false) {
+            Ok(id)
+        } else {
+            Err(Fail::new(403, "That user name and password don't match, or have already been used to switch over."))
+        }
+    }
+
+    pub fn allow_guess(&self, who: &str) -> Res<()> {
+        let mut map = self.guesses.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, (since, _)| now() - *since < 900);
+        let total: u32 = map.values().map(|v| v.1).sum();
+        let n = &mut map.entry(who.chars().take(100).collect()).or_insert((now(), 0)).1;
+        *n += 1;
+        if *n > 6 || total > 200 { Err(Fail::new(429, "Too many attempts. Wait 15 minutes and try again.")) } else { Ok(()) }
+    }
+
+    /// Keeps a runaway script or a stolen session from slowing the app down for everyone.
+    pub fn allow(&self, who: i64) -> Res<()> {
+        let mut map = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        let minute = now() / 60;
+        map.retain(|_, (m, _)| *m == minute);
+        let n = &mut map.entry(who).or_insert((minute, 0)).1;
+        *n += 1;
+        if *n > 600 { Err(Fail::new(429, "Too many requests. Wait a minute and try again.")) } else { Ok(()) }
+    }
+}
+
+/// Asks someone the provider vouched for whether they had an account before the move.
+pub async fn welcome(State(app): State<Arc<App>>, headers: HeaderMap) -> Res<Response> {
+    let (_, who) = app.newcomer(&headers).await?;
+    Ok(shell::welcome(&who.name).into_response())
+}
+
+/// These forms come from people who have no session yet, so there is no token to check. The cookie
+/// isn't sent with requests from other sites, and the browser names the page the form was on.
+pub async fn welcome_done(State(app): State<Arc<App>>, headers: HeaderMap, Form(f): Form<Vec<(String, String)>>) -> Res<Response> {
+    if !from_here(&app, &headers) {
+        return Err(login_failed("form from another site"));
+    }
+    let f = Fields(f);
+    let (key, who) = app.newcomer(&headers).await?;
+    let person = if f.has("new") { None } else { Some(app.old_person(f.get("handle"), f.get("password")).await?) };
+    app.settle(who, person, false, Some(&key)).await
+}
+
+/// Without a provider, the old password is swapped for a one-time link that adds a passkey.
+pub async fn old_login(State(app): State<Arc<App>>, headers: HeaderMap, Form(f): Form<Vec<(String, String)>>) -> Res<Response> {
+    if !from_here(&app, &headers) {
+        return Err(login_failed("form from another site"));
+    }
+    let f = Fields(f);
+    let id = app.old_person(f.get("handle"), f.get("password")).await?;
+    let link = app.make_ticket(&Ticket { person: Some(id), ..Default::default() }, 1).await?;
+    Ok(Redirect::to(link.strip_prefix(&app.cfg.origin()).unwrap_or("/")).into_response())
+}
+
+pub async fn join(State(app): State<Arc<App>>, Path(secret): Path<String>) -> Res<Response> {
+    let t = app.ticket(&secret).await?;
+    let name = match t.person {
+        Some(id) => {
+            app.db.row("SELECT name FROM person WHERE id = ?", &vals![id]).await?.map(|r| r.text(0).to_string()).unwrap_or_default()
+        }
+        None => t.name.clone(),
+    };
+    Ok(shell::join(&secret, &name, t.person.is_some(), app.cfg.oidc.is_some()).into_response())
+}
+
+// ---- Passkeys ----
+
+impl App {
+    fn passkeys_on(&self, headers: &HeaderMap) -> Res<()> {
+        if self.cfg.oidc.is_some() {
+            return Err(Fail::bad("People sign in with the provider here, not with passkeys."));
+        }
+        if from_here(self, headers) { Ok(()) } else { Err(login_failed("request from another site")) }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Ask {
+    /// "get" to sign in, "create" to add a passkey.
+    what: String,
+    #[serde(default)]
+    ticket: String,
+    #[serde(default)]
+    name: String,
+}
+
+pub async fn passkey_options(State(app): State<Arc<App>>, headers: HeaderMap, Json(ask): Json<Ask>) -> Result<Json<Value>, ApiFail> {
+    app.passkeys_on(&headers)?;
+    let (host, origin) = app.site();
+    let site = passkey::Site { host: &host, origin: &origin };
+    let challenge = app.challenges.ask();
+    if ask.what == "get" {
+        return Ok(Json(passkey::get_options(&site, &challenge)));
+    }
+    let (person, name) = if ask.ticket.is_empty() {
+        let u = app.session_user(&headers).await?.ok_or_else(|| Fail::new(401, "Sign in first."))?;
+        (u.id, u.name)
+    } else {
+        let t = app.ticket(&ask.ticket).await?;
+        (t.person.unwrap_or_else(ids::next), if t.name.is_empty() { ask.name } else { t.name })
+    };
+    let have = app.db.rows("SELECT id FROM passkey WHERE person = ?", &vals![person]).await?;
+    let have: Vec<String> = have.iter().map(|r| r.text(0).into()).collect();
+    Ok(Json(passkey::create_options(&site, &challenge, person, &name, &have)))
+}
+
+#[derive(Deserialize)]
+pub struct NewPasskey {
+    #[serde(default)]
+    ticket: String,
+    /// What a new person wants to be called, and their time zone.
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    zone: String,
+    /// What to call the passkey itself.
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    csrf: String,
+    reply: passkey::Reply,
+}
+
+pub async fn passkey_add(State(app): State<Arc<App>>, headers: HeaderMap, Json(n): Json<NewPasskey>) -> Result<Response, ApiFail> {
+    app.passkeys_on(&headers)?;
+    let (host, origin) = app.site();
+    let (id, key) = passkey::register(&passkey::Site { host: &host, origin: &origin }, &app.challenges, &n.reply)?;
+    let label: String = n.label.trim().chars().take(60).collect();
+    let label = if label.is_empty() { "Passkey".to_string() } else { label };
+    let data = serde_json::to_string(&key).unwrap_or_default();
+    let keep = |person: i64| {
+        Stmt::new(
+            "INSERT INTO passkey (id, person, name, data, created, used) VALUES (?, ?, ?, ?, ?, ?)",
+            vals![id, person, label, data, now(), now()],
+        )
+    };
+    if n.ticket.is_empty() {
+        let u = app.session_user(&headers).await?.ok_or_else(|| Fail::new(401, "Sign in first."))?;
+        check_csrf(&app, &headers, &u, &n.csrf)?;
+        app.db.run(keep(u.id)).await?;
+        app.record(&u.name, "Added a passkey").await;
+        return Ok(Json(json!({"next": "/account"})).into_response());
+    }
+    let t = app.ticket(&n.ticket).await?;
+    let mut steps = vec![App::use_ticket(&n.ticket)];
+    let person = match t.person {
+        Some(p) => {
+            steps.push(Stmt::new("UPDATE person SET old_password = NULL WHERE id = ?", vals![p]));
+            p
+        }
+        None => {
+            let name = if n.name.trim().is_empty() { &t.name } else { &n.name };
+            let (id, make) = app.new_person(name, "", None, t.admin, &n.zone).await?;
+            steps.push(make);
+            id
+        }
+    };
+    steps.push(keep(person));
+    app.db.batch(&steps).await?;
+    let session = app.start_session(person, "", &Tokens::default()).await?;
+    app.record(&app.person_name(person).await?, if t.person.is_some() { "Added a passkey with a one-time link" } else { "Joined" }).await;
+    Ok(([session], Json(json!({"next": "/"}))).into_response())
+}
+
+pub async fn passkey_login(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(reply): Json<passkey::Reply>,
+) -> Result<Response, ApiFail> {
+    app.passkeys_on(&headers)?;
+    let sql = "SELECT k.data, p.id, p.name FROM passkey k JOIN person p ON p.id = k.person WHERE k.id = ? AND p.disabled = 0";
+    let row = app.db.row(sql, &vals![reply.id.as_str()]).await?;
+    let row = row.ok_or_else(|| Fail::new(403, "That passkey isn't known here. It may have been removed."))?;
+    let mut key: passkey::Key = serde_json::from_str(row.text(0)).map_err(login_failed)?;
+    let (host, origin) = app.site();
+    key.count = passkey::verify(&passkey::Site { host: &host, origin: &origin }, &app.challenges, &reply, &key)?;
+    let data = serde_json::to_string(&key).unwrap_or_default();
+    app.db
+        .batch(&[
+            Stmt::new("UPDATE passkey SET data = ?, used = ? WHERE id = ?", vals![data, now(), reply.id]),
+            // Someone who has a passkey has no more use for the old password.
+            Stmt::new("UPDATE person SET old_password = NULL WHERE id = ?", vals![row.int(1)]),
+        ])
+        .await?;
+    let session = app.start_session(row.int(1), "", &Tokens::default()).await?;
+    app.record(row.text(2), "Signed in").await;
+    Ok(([session], Json(json!({"next": "/"}))).into_response())
+}
+
+// ---- Signing out ----
+
+pub async fn logout(State(app): State<Arc<App>>, headers: HeaderMap, _p: Posted) -> Res<Response> {
+    let mut to = "/login".to_string();
+    if let Some(c) = cookie(&headers, app.session_cookie()) {
+        let id = hash(&c);
+        let row = app.db.row("SELECT tokens FROM session WHERE hash = ?", &vals![&id]).await?;
+        app.db.run(Stmt::new("DELETE FROM session WHERE hash = ?", vals![&id])).await?;
+        let tokens: Option<Tokens> = row.and_then(|r| app.vault.open("session", r.text(0))).and_then(|t| serde_json::from_str(&t).ok());
+        if app.cfg.oidc.is_some()
+            && let (Some(t), Ok(p)) = (tokens.filter(|t| !t.id.is_empty()), app.provider().await)
+            && let Some(mut url) = p.meta.end_session_endpoint.as_deref().and_then(|u| url::Url::parse(u).ok())
+        {
+            url.query_pairs_mut().extend_pairs([("id_token_hint", t.id.as_str()), ("post_logout_redirect_uri", &app.cfg.link("/login"))]);
+            to = url.into();
+        }
+    }
+    Ok(([app.set_cookie(app.session_cookie(), "", 0)], Redirect::to(&to)).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct LogoutNotice {
+    logout_token: String,
+}
+
+/// The provider calls this directly when someone's access ends. The signed token is the proof, so
+/// no cookie is involved.
+pub async fn backchannel_logout(State(app): State<Arc<App>>, Form(f): Form<LogoutNotice>) -> Response {
+    let outcome = async {
+        let c = app.verify_token(&f.logout_token, false).await?;
+        let recent = c["iat"].as_f64().is_some_and(|t| (now() as f64 - t).abs() < 600.0);
+        let is_logout = c["events"]["http://schemas.openid.net/event/backchannel-logout"].is_object();
+        // The nonce rule stops an ordinary ID token from being passed off as a logout notice.
+        if !recent || !is_logout || !c["nonce"].is_null() {
+            return Err(login_failed("not a valid logout notice"));
+        }
+        let theirs = "person IN (SELECT person FROM identity WHERE issuer = ? AND subject = ?)";
+        let iss = c["iss"].as_str().unwrap_or_default();
+        let end = match (c["sid"].as_str(), c["sub"].as_str()) {
+            (Some(sid), Some(sub)) => Stmt::new(format!("DELETE FROM session WHERE sid = ? AND {theirs}"), vals![hash(sid), iss, sub]),
+            (Some(sid), None) => Stmt::new("DELETE FROM session WHERE sid = ?", vals![hash(sid)]),
+            (None, Some(sub)) => Stmt::new(format!("DELETE FROM session WHERE {theirs}"), vals![iss, sub]),
+            _ => return Err(login_failed("logout notice names nobody")),
+        };
+        let ended = app.db.run(end).await?;
+        tracing::info!(ended, "the provider ended sessions");
+        Ok(())
+    };
+    match outcome.await {
+        Ok(()) => (StatusCode::OK, Bytes::new()).into_response(),
+        Err(e) => {
+            e.log();
+            (StatusCode::BAD_REQUEST, Bytes::from_static(b"{\"error\":\"invalid_request\"}")).into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_stays_on_this_site() {
+        for bad in ["https://evil.test", "//evil.test", "/\\evil.test", "/\t/evil.test", "", "javascript:alert(1)"] {
+            assert_eq!(safe_next(bad), "/", "{bad}");
+        }
+        assert_eq!(safe_next("/calendar?x=2"), "/calendar?x=2");
+    }
+}

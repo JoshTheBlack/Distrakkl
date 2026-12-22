@@ -1,0 +1,283 @@
+//! Settings an administrator changes in the app.
+//!
+//! This one list makes the settings pages, checks what is entered and describes the settings to
+//! the API, so a setting is added by adding a line.
+
+use crate::{
+    App,
+    error::{Fail, Res},
+    net::Names,
+};
+use distrakkl_store::vals;
+use serde::Serialize;
+use std::{collections::BTreeMap, sync::Arc};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Text,
+    /// Encrypted, and never shown again once saved.
+    Secret,
+    Address,
+    Number,
+    Switch,
+    /// Several values with commas or line breaks between them.
+    List,
+}
+
+#[derive(Clone, Copy, Serialize, utoipa::ToSchema)]
+pub struct Setting {
+    pub name: &'static str,
+    /// The page it is on.
+    pub page: &'static str,
+    pub label: &'static str,
+    pub help: &'static str,
+    pub kind: Kind,
+    /// Kept out of the way, because few people need it.
+    pub advanced: bool,
+}
+
+const fn s(page: &'static str, name: &'static str, kind: Kind, label: &'static str, help: &'static str) -> Setting {
+    Setting { name, page, label, help, kind, advanced: false }
+}
+
+const fn rare(mut s: Setting) -> Setting {
+    s.advanced = true;
+    s
+}
+
+pub const PAGES: &[(&str, &str, &str)] = &[
+    ("titles", "Title information", "Where shows and films, their dates and their pictures come from. Everybody shares what is fetched."),
+    ("content", "What is kept", "Anything switched off here is never stored, for anybody. Shows someone already follows are always kept."),
+    (
+        "libraries",
+        "Sonarr, Radarr and Seerr",
+        "Send titles to your own servers. Only administrators see these buttons; other people can connect servers of their own.",
+    ),
+    ("email", "Email", "Optional. Used for account messages, and for anything people choose to be sent."),
+    ("network", "Network", "Which addresses people may connect the app to."),
+];
+
+pub const SETTINGS: &[Setting] = &[
+    s(
+        "titles",
+        "tmdb_api_key",
+        Kind::Secret,
+        "TMDB key",
+        "The \"API Read Access Token\" or \"API Key\" from your account at themoviedb.org. The app needs this one.",
+    ),
+    s(
+        "titles",
+        "simkl_client_id",
+        Kind::Text,
+        "Simkl client ID",
+        "Lets people link their Simkl account. Simkl's public calendar is used even without it.",
+    ),
+    s(
+        "titles",
+        "simkl_client_secret",
+        Kind::Secret,
+        "Simkl client secret",
+        "From the same page as the client ID, at simkl.com/settings/developer.",
+    ),
+    s(
+        "titles",
+        "trakt_client_id",
+        Kind::Text,
+        "Trakt client ID",
+        "Adds Trakt's calendars, and lets people link their Trakt account. Leave it empty and Trakt is never contacted.",
+    ),
+    s(
+        "titles",
+        "trakt_client_secret",
+        Kind::Secret,
+        "Trakt client secret",
+        "From the same page as the client ID, at trakt.tv/oauth/applications.",
+    ),
+    rare(s(
+        "titles",
+        "region",
+        Kind::Text,
+        "Country for film dates",
+        "Two letters, such as US. Films show this country's cinema date where one is known.",
+    )),
+    s("content", "never_genres", Kind::List, "Genres", "Such as: news, talk-show, soap."),
+    s("content", "never_languages", Kind::List, "Languages", "Two-letter codes, such as: hi, zh, ru."),
+    s(
+        "content",
+        "only_languages",
+        Kind::List,
+        "Only these languages",
+        "When this is filled in, titles in every other language are left out.",
+    ),
+    s("content", "never_countries", Kind::List, "Countries", "Two-letter codes, such as: in, cn, tr."),
+    s(
+        "content",
+        "never_without_poster",
+        Kind::Switch,
+        "Leave out titles without a poster",
+        "They are nearly always obscure or incomplete. One that gains a poster is picked up later.",
+    ),
+    s("libraries", "sonarr_url", Kind::Address, "Sonarr address", "Such as http://192.168.1.10:8989."),
+    s("libraries", "sonarr_api_key", Kind::Secret, "Sonarr key", "In Sonarr, under Settings, General."),
+    s("libraries", "radarr_url", Kind::Address, "Radarr address", "Such as http://192.168.1.10:7878."),
+    s("libraries", "radarr_api_key", Kind::Secret, "Radarr key", "In Radarr, under Settings, General."),
+    s("libraries", "seer_url", Kind::Address, "Seerr address", "Such as http://192.168.1.10:5055."),
+    s("libraries", "seer_api_key", Kind::Secret, "Seerr key", "In Seerr, under Settings, General."),
+    s("email", "smtp_host", Kind::Text, "Mail server", "Such as smtp.mailgun.org. Leave it empty to send no email at all."),
+    s("email", "smtp_port", Kind::Number, "Port", "587 for most services, or 465."),
+    s("email", "smtp_user", Kind::Text, "User name", ""),
+    s("email", "smtp_password", Kind::Secret, "Password", ""),
+    s("email", "mail_from", Kind::Text, "Sender", "The address messages come from, such as tv@example.com."),
+    s(
+        "network",
+        "protected_domains",
+        Kind::List,
+        "Protected domains",
+        "Only administrators may connect the app to these names and anything under them. List your own domains, so that nobody can reach your private services through the app.",
+    ),
+    s(
+        "network",
+        "approved_names",
+        Kind::List,
+        "Approved names",
+        "Private or protected names that everyone may connect to, one by one, such as sonarr.example.com.",
+    ),
+];
+
+pub type Values = Arc<BTreeMap<String, String>>;
+
+pub fn find(name: &str) -> Option<&'static Setting> {
+    SETTINGS.iter().find(|s| s.name == name)
+}
+
+fn purpose(name: &str) -> String {
+    format!("setting/{name}")
+}
+
+pub fn words(list: &str) -> Vec<String> {
+    list.split([',', '\n', '\r']).map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect()
+}
+
+/// The form a value is kept in, or why it isn't acceptable.
+fn check(s: &Setting, value: &str) -> Res<String> {
+    let v = value.trim();
+    let no = |why: &str| Err(Fail::bad(format!("{}: {why}", s.label)));
+    if v.len() > 10_000 {
+        return no("that is too long.");
+    }
+    if v.is_empty() {
+        return Ok(String::new());
+    }
+    match s.kind {
+        Kind::Address => match url::Url::parse(v) {
+            Ok(u)
+                if matches!(u.scheme(), "http" | "https")
+                    && u.host_str().is_some()
+                    && u.username().is_empty()
+                    && u.password().is_none() =>
+            {
+                Ok(v.trim_end_matches('/').into())
+            }
+            _ => no("enter an address starting with http:// or https://."),
+        },
+        Kind::Number if v.parse::<u16>().is_err() => no("enter a number."),
+        Kind::Switch => Ok(if matches!(v, "on" | "true" | "yes" | "1") { "yes".into() } else { String::new() }),
+        Kind::List => Ok(words(v).join(", ")),
+        // A line break in one of these could add a header or a command of its own further on.
+        _ if v.contains(char::is_control) => no("line breaks aren't allowed."),
+        _ => Ok(v.into()),
+    }
+}
+
+impl App {
+    pub fn settings(&self) -> Values {
+        self.settings.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn setting(&self, name: &str) -> Option<String> {
+        self.settings().get(name).cloned()
+    }
+
+    pub async fn load_settings(&self) -> Res<()> {
+        let mut all = BTreeMap::new();
+        for r in self.db.rows("SELECT name, value FROM setting", &[]).await? {
+            let name = r.text(0).to_string();
+            let value = match find(&name).map(|s| s.kind) {
+                Some(Kind::Secret) => match self.vault.open(&purpose(&name), r.text(1)) {
+                    Some(v) => v,
+                    None => {
+                        tracing::error!(name, "a saved secret can't be opened with this APP_KEY; enter it again in the settings");
+                        continue;
+                    }
+                },
+                _ => r.text(1).to_string(),
+            };
+            if !value.is_empty() {
+                all.insert(name, value);
+            }
+        }
+        let list = |n: &str| all.get(n).map(|v| words(v)).unwrap_or_default();
+        let mut protected = list("protected_domains");
+        protected.push(self.cfg.host().to_string());
+        *self.net.names.write().unwrap_or_else(|e| e.into_inner()) = Names { protected, approved: list("approved_names") };
+        *self.settings.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(all);
+        Ok(())
+    }
+
+    /// Saves several at once: all of them, or none if one isn't acceptable.
+    pub async fn save_settings(&self, who: &str, values: &[(String, String)]) -> Res<()> {
+        let (mut rows, mut names) = (vec![], vec![]);
+        for (name, value) in values {
+            let s = find(name).ok_or_else(|| Fail::missing("setting"))?;
+            let v = check(s, value)?;
+            if self.setting(name).unwrap_or_default() != v {
+                names.push(s.label);
+                let kept = if s.kind == Kind::Secret && !v.is_empty() { self.vault.seal(&purpose(name), &v) } else { v };
+                rows.push(vals![name, kept].to_vec());
+            }
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.db.upsert_many("setting", &["name"], &["name", "value"], rows).await?;
+        self.load_settings().await?;
+        self.record(who, &format!("Changed settings: {}", names.join(", "))).await;
+        Ok(())
+    }
+
+    /// Notes the app keeps for itself, such as which introduction to show or when something was last fetched.
+    pub async fn note(&self, name: &str) -> Res<Option<String>> {
+        Ok(self.db.row("SELECT value FROM setting WHERE name = ?", &vals![name]).await?.map(|r| r.text(0).to_string()))
+    }
+
+    pub async fn save_note(&self, name: &str, value: &str) -> Res<()> {
+        Ok(self.db.upsert_many("setting", &["name"], &["name", "value"], vec![vals![name, value].to_vec()]).await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_are_checked_and_tidied() {
+        let f = |n, v| check(find(n).unwrap(), v).map_err(|f| f.message);
+        assert_eq!(f("sonarr_url", " http://10.0.0.2:8989/ ").as_deref(), Ok("http://10.0.0.2:8989"));
+        assert!(f("sonarr_url", "javascript:alert(1)").is_err());
+        assert!(f("sonarr_url", "http://me:pw@10.0.0.2").is_err());
+        assert_eq!(f("never_genres", "News,\n Soap,,").as_deref(), Ok("news, soap"));
+        assert!(f("mail_from", "a@b.test\nBcc: x@y.test").is_err());
+        assert_eq!(f("never_without_poster", "on").as_deref(), Ok("yes"));
+        assert!(f("smtp_port", "99999").is_err());
+    }
+
+    #[test]
+    fn every_setting_has_one_name_and_a_page() {
+        let mut names: Vec<_> = SETTINGS.iter().map(|s| s.name).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), SETTINGS.len());
+        assert!(SETTINGS.iter().all(|s| PAGES.iter().any(|p| p.0 == s.page)));
+    }
+}

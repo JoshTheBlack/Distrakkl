@@ -1,0 +1,348 @@
+//! Administration, grouped by what someone came to do: see how things are, manage people, change settings.
+
+use super::{
+    account::{once, when},
+    shell::{At, act, ask, csrf, page},
+};
+use crate::{
+    App,
+    auth::{Admin, Posted, User},
+    error::{Fail, Res},
+    ids::now,
+    settings::{Kind, PAGES, SETTINGS},
+};
+use axum::{
+    Router,
+    extract::{Path, State},
+    http::HeaderMap,
+    response::{IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use distrakkl_store::vals;
+use maud::{Html, html};
+use std::sync::Arc;
+
+pub fn routes() -> Router<Arc<App>> {
+    Router::new()
+        .route("/admin", get(overview))
+        .route("/admin/activity", get(activity))
+        .route("/admin/people", get(people))
+        .route("/admin/people/{id}", get(person).post(change_person))
+        .route("/admin/link", post(link))
+        .route("/admin/invite", post(invite))
+        .route("/admin/invite/cancel", post(cancel_invite))
+        .route("/admin/settings/{page}", get(settings).post(save_settings))
+        .route("/view-as", post(view_as))
+}
+
+fn frame(app: &App, u: &User, here: &str, title: &str, body: Html) -> Html {
+    let link = |to: &str, label: &str| html! { a href=(to) aria-current=[(to == here).then_some("page")] { (label) } };
+    page(
+        app,
+        u,
+        title,
+        At::Admin,
+        "",
+        html! {
+            div.side {
+                nav aria-label="Administration" {
+                    h3 { "See" }
+                    (link("/admin", "Overview"))
+                    (link("/admin/activity", "Activity"))
+                    h3 { "Manage" }
+                    (link("/admin/people", "People"))
+                    h3 { "Change" }
+                    @for (id, label, _) in PAGES { (link(&format!("/admin/settings/{id}"), label)) }
+                }
+                div.stack { h1 { (title) } (body) }
+            }
+        },
+    )
+}
+
+/// Something an administrator should look at, and where.
+pub struct Attention {
+    pub text: String,
+    pub to: &'static str,
+}
+
+impl App {
+    pub async fn attention(&self) -> Res<Vec<Attention>> {
+        let mut out = vec![];
+        let mut add = |text: &str, to| out.push(Attention { text: text.into(), to });
+        let set = |n: &str| self.setting(n).is_some();
+        if !set("tmdb_api_key") {
+            add("There is no TMDB key yet, so titles have few details and some are missing.", "/admin/settings/titles");
+        }
+        let old = self.old_passwords().await?;
+        if old > 0 {
+            add(&format!("{old} people haven't switched from their old password yet."), "/admin/people");
+        }
+        if let Some(o) = &self.cfg.oidc
+            && o.admin_group.is_none()
+        {
+            add("Administrators are chosen here. Set OIDC_ADMIN_GROUP to use a group at your sign-in provider instead.", "/admin/people");
+        }
+        for r in self.db.rows("SELECT name, note FROM job WHERE failed > 2", &[]).await? {
+            add(&format!("The job \"{}\" keeps failing: {}", r.text(0), r.text(1)), "/admin");
+        }
+        Ok(out)
+    }
+}
+
+async fn overview(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
+    let count = async |sql: &str| app.db.count(sql, &[]).await;
+    let numbers = [
+        ("People", count("SELECT COUNT(*) FROM person").await?),
+        ("Titles", count("SELECT COUNT(*) FROM title").await?),
+        ("Dates", count("SELECT COUNT(*) FROM airing").await?),
+        ("Episodes watched", count("SELECT COUNT(*) FROM play").await?),
+    ];
+    let jobs = app.db.rows("SELECT name, due, ran, failed, note FROM job ORDER BY name", &[]).await?;
+    let attention = app.attention().await?;
+    let body = html! {
+        @if attention.is_empty() { p.good { "Everything is as it should be." } }
+        @else {
+            section.panel.stack { h2 { "Needs attention" } ul.lines { @for a in &attention { li { span.grow { (a.text) } a.btn.small href=(a.to) { "Look" } } } } }
+        }
+        div.cols { @for (label, n) in numbers { div.panel { h2 { (n) } p.dim { (label) } } } }
+        section.panel.stack {
+            h2 { "Background work" }
+            div.scroll {
+                table.table {
+                    thead { tr { th { "Job" } th { "Last run" } th { "Next" } th { "Result" } th {} } }
+                    tbody {
+                        @for j in &jobs {
+                            tr {
+                                td { (j.text(0)) }
+                                td { (ago(j.int(2))) }
+                                td { @if j.int(1) <= now() { "now" } @else { "in " (span(j.int(1) - now())) } }
+                                td { @if j.int(3) > 0 { span.bad { (j.text(4)) } } @else { (j.text(4)) } }
+                                td { (act(&u, "/admin/jobs/run", &[("name", j.text(0))], "small", "Run now")) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        p.faint { "Distrakkl " (env!("CARGO_PKG_VERSION")) " on " (format!("{:?}", app.db.dialect())) "." }
+    };
+    Ok(frame(&app, &u, "/admin", "Overview", body))
+}
+
+pub fn span(seconds: i64) -> String {
+    let (n, unit) = match seconds {
+        ..90 => (seconds.max(1), "second"),
+        90..5_400 => (seconds / 60, "minute"),
+        5_400..129_600 => (seconds / 3_600, "hour"),
+        _ => (seconds / 86_400, "day"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+pub fn ago(at: i64) -> String {
+    if at == 0 { "never".into() } else { format!("{} ago", span(now() - at)) }
+}
+
+async fn activity(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
+    let rows = app.db.rows("SELECT at, who, what FROM audit ORDER BY at DESC LIMIT 300", &[]).await?;
+    let body = html! {
+        p.dim { "What people and administrators did, for the last 180 days." }
+        div.panel.scroll { table.table { tbody { @for r in &rows { tr { td.dim { (ago(r.int(0))) } td { b { (r.text(1)) } } td { (r.text(2)) } } } } } }
+    };
+    Ok(frame(&app, &u, "/admin/activity", "Activity", body))
+}
+
+async fn people(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
+    let all = app.people().await?;
+    let body = html! {
+        div.panel.scroll {
+            table.table {
+                thead { tr { th { "Name" } th { "Email" } th { "Last here" } th {} } }
+                tbody {
+                    @for p in &all {
+                        tr {
+                            td {
+                                a href={ "/admin/people/" (p.id) } { (p.name) } " "
+                                @if p.admin { span.tag.gold { "Administrator" } " " }
+                                @if p.disabled { span.tag.red { "Switched off" } " " }
+                                @if p.not_switched { span.tag { "Old password" } }
+                                @if !p.can_sign_in { span.tag.red { "Can't sign in" } }
+                            }
+                            td.dim { (p.email.as_deref().unwrap_or("—")) }
+                            td.dim { (ago(p.last_seen)) }
+                            td { a.btn.small href={ "/admin/people/" (p.id) } { "Manage" } }
+                        }
+                    }
+                }
+            }
+        }
+        section.panel.stack {
+            h2 { "Add someone" }
+            @if app.cfg.invites.is_some() {
+                p.dim { "The sign-in provider makes an invitation that works once. They create their account there and arrive here signed in." }
+                form.stack method="post" action="/admin/invite" {
+                    (csrf(&u))
+                    label { "Their email address" input name="email" type="email" required; }
+                    (super::shell::check("send", "yes", true, html! { "Have the provider email it to them" }))
+                    p { button.main { "Invite" } }
+                }
+            } @else if app.cfg.oidc.is_some() {
+                p { "Anyone your sign-in provider lets through can sign in here. To add someone, give them access there. If your provider is Authentik or Pocket ID, invitations can be made from this page once INVITE_PROVIDER is set." }
+            } @else {
+                p.dim { "Makes a link that works once, for a week. They choose a name and add a passkey." }
+                form.row method="post" action="/admin/link" { (csrf(&u)) input.grow name="name" placeholder="Their name (they can change it)" maxlength="100" aria-label="Their name"; button.main { "Make a link" } }
+            }
+        }
+    };
+    Ok(frame(&app, &u, "/admin/people", "People", body))
+}
+
+async fn person(State(app): State<Arc<App>>, Admin(u): Admin, Path(id): Path<i64>) -> Res<Html> {
+    let p = app.people().await?.into_iter().find(|p| p.id == id).ok_or_else(|| Fail::missing("person"))?;
+    let to = format!("/admin/people/{id}");
+    let links = app.db.rows("SELECT service, name, synced FROM link WHERE person = ? ORDER BY service", &vals![id]).await?;
+    let grouped = app.cfg.oidc.as_ref().and_then(|o| o.admin_group.as_deref());
+    let body = html! {
+        p { a href="/admin/people" { "← People" } }
+        div.cols {
+            section.panel.stack {
+                h2 { "About them" }
+                p.dim { "Joined " (when(&u, p.joined)) ". Last here " (ago(p.last_seen)) "." }
+                form.stack method="post" action=(to) {
+                    (csrf(&u))
+                    label { "Email address" input name="email" type="email" value=[p.email.as_deref()]; }
+                    p { button name="do" value="email" { "Save" } }
+                }
+                @if links.is_empty() { p.dim { "No linked services." } }
+                @for l in &links { p { b { (l.text(0)) } " as " (l.text(1)) span.faint { ", read " (ago(l.int(2))) } } }
+            }
+            section.panel.stack {
+                h2 { "Signing in" }
+                @if p.not_switched { p { "Still has a password from the old version. A one-time link lets them switch without it." } }
+                @else if !p.can_sign_in { p.bad { "They have no way to sign in. Send them a one-time link." } }
+                (act(&u, "/admin/link", &[("person", &id.to_string())], "", "Make a one-time link"))
+                @if let Some(g) = grouped { p.faint { "Administrators are the members of the group \"" (g) "\" at the sign-in provider." } }
+                @else if p.admin { (act(&u, &to, &[("do", "demote")], "", "Stop being an administrator")) }
+                @else { (act(&u, &to, &[("do", "promote")], "", "Make an administrator")) }
+                @if app.cfg.rehearsal { (act(&u, "/view-as", &[("person", &id.to_string())], "", "Look at the app as them")) }
+            }
+            section.panel.stack {
+                h2 { "Leaving" }
+                @if p.disabled { (act(&u, &to, &[("do", "enable")], "", "Switch account back on")) }
+                @else { p.dim { "Switching an account off signs them out and keeps everything of theirs." } (act(&u, &to, &[("do", "disable")], "risky", "Switch account off")) }
+                (ask(&u, &to, &[("do", "delete")], "Delete", &format!("Deletes {} and everything of theirs. This can't be undone.", p.name), "Delete everything"))
+            }
+        }
+    };
+    Ok(frame(&app, &u, "/admin/people", &p.name, body))
+}
+
+async fn change_person(State(app): State<Arc<App>>, Path(id): Path<i64>, p: Posted) -> Res<Response> {
+    let p = p.admin()?;
+    match p.form.get("do") {
+        "email" => app.set_email(&p.user, id, p.form.get("email")).await?,
+        "promote" => app.set_admin(&p.user, id, true).await?,
+        "demote" => app.set_admin(&p.user, id, false).await?,
+        "enable" => app.set_disabled(&p.user, id, false).await?,
+        "disable" => app.set_disabled(&p.user, id, true).await?,
+        "delete" => {
+            app.delete_person(&p.user, id).await?;
+            return Ok(Redirect::to("/admin/people").into_response());
+        }
+        _ => return Err(Fail::bad("Nothing was chosen.")),
+    }
+    Ok(p.done())
+}
+
+async fn link(State(app): State<Arc<App>>, p: Posted) -> Res<Html> {
+    let person = if p.form.has("person") { Some(p.form.number("person")?) } else { None };
+    let link = app.sign_in_link(&p.user, person, p.form.get("name")).await?;
+    let body = html! {
+        (once("One-time link", &link, "Send it to that person only: whoever opens it first can use the account. It works once, for a week."))
+        p { a.btn href="/admin/people" { "Done" } }
+    };
+    Ok(frame(&app, &p.user, "/admin/people", "One-time link", body))
+}
+
+async fn invite(State(app): State<Arc<App>>, p: Posted) -> Res<Html> {
+    let p = p.admin()?;
+    let i = app.invite(p.form.get("email"), p.form.has("send")).await?;
+    app.record(&p.user.name, &format!("Invited {}", p.form.get("email"))).await;
+    let body = html! {
+        @if let Some(w) = &i.warning { p.bad { (w) } }
+        @if i.emailed { p.good { "The provider has been asked to email it." } }
+        (once("Invitation", &i.link, &format!("It works once, until {}.", when(&p.user, i.expires))))
+        div.row { a.btn href="/admin/people" { "Done" } (act(&p.user, "/admin/invite/cancel", &[("cancel", &i.cancel)], "risky", "Cancel this invitation")) }
+    };
+    Ok(frame(&app, &p.user, "/admin/people", "Invitation", body))
+}
+
+async fn cancel_invite(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
+    let p = p.admin()?;
+    app.cancel_invite(p.form.get("cancel")).await?;
+    app.record(&p.user.name, "Cancelled an invitation").await;
+    Ok(Redirect::to("/admin/people").into_response())
+}
+
+async fn settings(State(app): State<Arc<App>>, Admin(u): Admin, Path(which): Path<String>) -> Res<Html> {
+    let (id, title, intro) = PAGES.iter().find(|p| p.0 == which).ok_or_else(|| Fail::missing("page"))?;
+    let now = app.settings();
+    let field = |s: &crate::settings::Setting| {
+        let value = now.get(s.name).map_or("", |v| v);
+        html! {
+            @match s.kind {
+                Kind::Switch => (super::shell::check(s.name, "yes", !value.is_empty(), html! { b { (s.label) } br; span.faint { (s.help) } })),
+                Kind::Secret => {
+                    label {
+                        (s.label)
+                        input name=(s.name) type="password" autocomplete="off" placeholder=(if value.is_empty() { "Not set" } else { "Saved. Leave empty to keep it" });
+                        span.faint { (s.help) }
+                    }
+                    @if !value.is_empty() { (super::shell::check(&format!("clear:{}", s.name), "yes", false, html! { span.faint { "Remove the saved one" } })) }
+                }
+                Kind::List => label { (s.label) textarea name=(s.name) rows="2" { (value) } span.faint { (s.help) } },
+                _ => label {
+                    (s.label)
+                    input name=(s.name) value=(value) type=(match s.kind { Kind::Address => "url", Kind::Number => "number", _ => "text" });
+                    span.faint { (s.help) }
+                }
+            }
+        }
+    };
+    let here = SETTINGS.iter().filter(|s| s.page == *id);
+    let rare: Vec<_> = here.clone().filter(|s| s.advanced).collect();
+    let body = html! {
+        p.dim { (intro) }
+        form.panel.stack method="post" {
+            (csrf(&u))
+            @for s in here.filter(|s| !s.advanced) { (field(s)) }
+            @if !rare.is_empty() { details { summary { "Advanced" } div.stack { @for s in &rare { (field(s)) } } } }
+            p { button.main { "Save" } }
+        }
+        @if ["libraries", "email", "titles"].contains(id) { (act(&u, &format!("/admin/test/{id}"), &[], "", "Test what is saved")) }
+    };
+    Ok(frame(&app, &u, &format!("/admin/settings/{id}"), title, body))
+}
+
+async fn save_settings(State(app): State<Arc<App>>, Path(which): Path<String>, p: Posted) -> Res<Response> {
+    let p = p.admin()?;
+    let mut values = vec![];
+    for s in SETTINGS.iter().filter(|s| s.page == which) {
+        let v = p.form.get(s.name);
+        // A secret is never sent to the browser, so an empty box means it wasn't touched.
+        if s.kind == Kind::Secret && v.is_empty() && !p.form.has(&format!("clear:{}", s.name)) {
+            continue;
+        }
+        values.push((s.name.to_string(), v.to_string()));
+    }
+    app.save_settings(&p.user.name, &values).await?;
+    Ok(p.done())
+}
+
+async fn view_as(State(app): State<Arc<App>>, headers: HeaderMap, p: Posted) -> Res<Response> {
+    let session = app.session_secret(&headers).unwrap_or_default();
+    let person = if p.form.has("person") { Some(p.form.number("person")?) } else { None };
+    app.view_as(&p.user, &session, person).await?;
+    Ok(Redirect::to(if person.is_some() { "/" } else { "/admin/people" }).into_response())
+}
