@@ -241,6 +241,7 @@ async fn visit(State(app): State<Arc<App>>, Path((form, name)): Path<(String, St
     let posters = if q.cards.is_empty() { s.page.posters } else { q.cards == "posters" };
     let look = |cards: &str, label: &str, on: bool| html! { a.btn.small.on[on] href=(q.with(&path, "cards", cards)) { (label) } };
     let bar = Bar {
+        side: html! {},
         lead: shell::steps(
             &at(s.month - 1),
             html! { h1 { span.words { (day::month_label(s.month)) } span.short aria-hidden="true" { (day::date(day::month_start(s.month)).strftime("%b %Y").to_string()) } } },

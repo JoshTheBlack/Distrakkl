@@ -5,6 +5,7 @@
 
 use super::{
     assets::{self, icon},
+    filters::{self, stay},
     names,
     shell::{self, At, Bar, csrf, page, page_with},
 };
@@ -23,7 +24,7 @@ use axum::{
 };
 use distrakkl_rules::{
     day,
-    filter::{Filter, Rule, UNKNOWN},
+    filter::{Filter, Rule},
 };
 use maud::{Html, html};
 use std::{
@@ -35,7 +36,6 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/calendar", get(show))
         .route("/calendar/filter", post(save_filter))
-        .route("/calendar/filters", get(filters))
         .route("/calendar/fact", get(fact))
         .route("/calendar/look", post(look))
         .route("/calendar/changed", get(changed))
@@ -51,27 +51,29 @@ pub fn routes() -> Router<Arc<App>> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum View {
+pub enum View {
     Day,
     Week,
     Month,
 }
 
 /// The state of a page, read from its address.
-struct Q {
-    kind: Kind,
+pub struct Q {
+    pub kind: Kind,
     /// Any day of the day, week or month being shown.
-    on: i64,
-    view: View,
-    filter: Filter,
+    pub on: i64,
+    pub view: View,
+    pub filter: Filter,
     /// The filter is this address's own and not the person's usual one.
-    own: bool,
+    pub own: bool,
     /// What the person hid is shown too.
-    hidden: bool,
+    pub hidden: bool,
     /// What the filter leaves out is shown too.
-    left_out: bool,
+    pub left_out: bool,
     /// The title someone came here for.
-    find: Option<i64>,
+    pub find: Option<i64>,
+    /// The filters are open beside it.
+    pub panel: bool,
 }
 
 impl Q {
@@ -101,6 +103,7 @@ impl Q {
             filter: if own || !filter.is_empty() { filter } else { u.prefs.usual(kind == Kind::Movies) },
             hidden: get("hidden").is_some(),
             left_out: get("left_out").is_some(),
+            panel: get("filters").is_some(),
             find: get("find").and_then(|f| f.parse().ok()),
         }
     }
@@ -122,7 +125,7 @@ impl Q {
     }
 
     /// The address of this page with something changed.
-    fn to(&self, kind: Kind, view: Option<View>, on: i64) -> String {
+    pub fn to(&self, kind: Kind, view: Option<View>, on: i64) -> String {
         let mut q = url::form_urlencoded::Serializer::new(String::new());
         q.append_pair("kind", kind.slug());
         let usual = if kind.by_month() { View::Month } else { View::Day };
@@ -148,14 +151,18 @@ impl Q {
         if self.left_out {
             q.append_pair("left_out", "yes");
         }
-        if self.own {
+        if self.panel {
+            q.append_pair("filters", "open");
+        }
+        // A filter for films says nothing about a calendar of shows, and the other way round.
+        if self.own && self.films() == (kind == Kind::Movies) {
             q.append_pair("own", "1");
             q.extend_pairs(self.filter.pairs());
         }
         format!("/calendar?{}", q.finish())
     }
 
-    fn here(&self) -> String {
+    pub fn here(&self) -> String {
         self.to(self.kind, Some(self.view), self.on)
     }
 
@@ -165,11 +172,11 @@ impl Q {
     }
 
     /// The same page with the person's usual filter.
-    fn usual(&self) -> String {
+    pub fn usual(&self) -> String {
         Self { filter: Filter::default(), own: false, left_out: false, ..*self }.here()
     }
 
-    fn films(&self) -> bool {
+    pub fn films(&self) -> bool {
         self.kind == Kind::Movies
     }
 
@@ -198,7 +205,14 @@ async fn show(State(app): State<Arc<App>>, u: User, RawQuery(raw): RawQuery) -> 
         app.note_tally(&u, q.kind, q.month(), found.titles() as i64, &tallies).await?;
     }
     let send = !overview && found.cards.iter().any(|c| c.mark == Mark::Watching) && !app.servers_of(&u).await?.is_empty();
+    let side = if q.panel {
+        let all = app.calendar(&u, &Ask { hidden: true, left_out: true, ..q.ask() }).await?;
+        filters::panel(&u, &q, &found, &all, &app.networks(u.today()).await?)
+    } else {
+        html! {}
+    };
     let bar = Bar {
+        side,
         lead: moves(&q, u.today()),
         controls: html! { (kinds(&q)) (looks(&u, &q, &app.views(&u).await?)) },
         count: html! { "📊 " (number(found.titles())) },
@@ -330,7 +344,7 @@ fn stats(u: &User, q: &Q, found: &Found, earlier: &[Tally]) -> Html {
             hr;
             p { span { "👀 Watching:" } b { (number(watching)) } }
             @if found.hidden > 0 { p { span { "🚫 Hidden:" } b { (number(found.hidden)) } } }
-            @if left > 0 { p.bad title=(why.join(", ")) { a href=(q.at("filters")) hx-get=(q.at("filters")) hx-target="#panel" { "🎚️ Filtered:" } b { (number(left)) } } }
+            @if left > 0 { p.bad title=(why.join(", ")) { (stay(&Q { panel: true, filter: q.filter.clone(), ..*q }.here(), html! { "🎚️ Filtered:" }, "")) b { (number(left)) } } }
             @if before.len() > 1 { hr; div.history { "History:" @for t in before.iter().take(5) { p { span { (brief(t.day)) } span { (number(t.titles as usize)) " items" } } } } }
         }
     }
@@ -375,8 +389,9 @@ fn looks(u: &User, q: &Q, views: &[crate::calendar::View]) -> Html {
 fn filter_pill(u: &User, q: &Q) -> Html {
     let on = !q.filter.is_empty();
     let paused = u.prefs.paused && !q.own;
-    let to = q.at("filters");
-    html! { a.pill.on[on].paused[paused] href=(to) hx-get=(to) hx-target="#panel" title=(if paused { "Your filter is switched off" } else { "What this calendar leaves out" }) { (shell::label("🎚️", if on { "Filtered" } else { "Filters" })) } }
+    let class = format!("pill{}{}", if on { " on" } else { "" }, if paused { " paused" } else { "" });
+    let to = Q { panel: !q.panel, filter: q.filter.clone(), ..*q }.here();
+    stay(&to, shell::label("🎚️", if on { "Filtered" } else { "Filters" }), &class)
 }
 
 async fn look(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
@@ -440,10 +455,10 @@ async fn fact(State(app): State<Arc<App>>, u: User, headers: HeaderMap, RawQuery
     // Someone looking through a filter of the moment changes that one, anyone else the one they keep.
     let change = |f: Filter, class: &str, label: &str| {
         if q.own {
-            html! { a class=(class) href=(to(f)) { (label) } }
+            stay(&to(f), html! { (label) }, class)
         } else {
             html! {
-                form method="post" action="/calendar/filter" hx-post="/calendar/filter" hx-target="main" hx-select="main" hx-select-oob="#top" hx-swap="outerHTML show:none" {
+                form method="post" action="/calendar/filter" hx-post="/calendar/filter" hx-target="main" hx-select="main" hx-select-oob="#top,#filters" hx-swap="outerHTML show:none" {
                     (csrf(&u))
                     input type="hidden" name="query" value=(write_query(kind, &f));
                     input type="hidden" name="stay" value="yes";
@@ -454,7 +469,7 @@ async fn fact(State(app): State<Arc<App>>, u: User, headers: HeaderMap, RawQuery
     };
     let offer = html! {
         (change(out, "out", "🚫 Filter it out"))
-        a.only href=(to(only)) { "✅ Show only this" }
+        (stay(&to(only), html! { "✅ Show only this" }, "only"))
         @if neither != base { (change(neither, "undo", "↩️ Stop filtering by it")) }
     };
     let label = names::fact(&name, &value);
@@ -544,11 +559,6 @@ pub fn words(list: &[(&str, &str)]) -> Vec<(String, String)> {
     list.iter().map(|(c, w)| (c.to_string(), w.to_string())).collect()
 }
 
-fn ages(films: bool) -> Vec<(String, String)> {
-    let all = names::AGES.iter().filter(|a| a.0 == UNKNOWN || a.0.starts_with("tv-") != films);
-    all.map(|(c, w)| (c.to_string(), w.to_string())).collect()
-}
-
 pub fn genre_words() -> Vec<(String, String)> {
     names::GENRES.iter().map(|g| (g.to_string(), names::genre(g))).collect()
 }
@@ -594,103 +604,6 @@ pub fn chosen(fields: &[(String, String)]) -> Filter {
     let plain = fields.iter().filter(|(n, _)| !n.contains(':')).map(|(n, v)| (n.as_str(), v.clone()));
     let all: Vec<(&str, String)> = tris.chain(plain).collect();
     Filter::parse(all.iter().map(|(n, v)| (*n, v.as_str())))
-}
-
-/// The rows of a filter, for the kind of calendar it is for.
-pub fn fields(f: &Filter, films: bool, networks: &[(String, String)]) -> Html {
-    html! {
-        p.legend { span { "Press once for only these, twice to filter out." } span.any { "not filtered" } span.only { "only these" } span.never { "filtered out" } }
-        (group("Services", "service", &f.service, &words(names::SERVICES)))
-        (group("Genres", "genre", &f.genre, &genre_words()))
-        @if !films { (group("Kind of show", "form", &f.form, &words(names::FORMS))) }
-        (group("Countries", "country", &f.country, &words(names::COUNTRIES)))
-        (group("Languages", "language", &f.language, &words(names::LANGUAGES)))
-        (group("Networks", "network", &f.network, networks))
-        label { "Another network, or several with commas between them" input name="network" placeholder="BBC One, -MTV" maxlength="500"; }
-        (group("Age rating", "age", &f.age, &ages(films)))
-        (group("Status", "status", &f.status, &words(names::STATUSES)))
-        @if films {
-            (group("Released where", "market", &f.market, &words(&names::COUNTRIES[..names::COUNTRIES.len() - 1])))
-            (group("Released how", "release", &f.release, &words(names::RELEASES)))
-        }
-        section.facts.stack {
-            h3 { "Keywords" }
-            label { "With commas between them, and a minus before the ones to leave out"
-                input name="keyword" value=(f.pairs().iter().find(|p| p.0 == "keyword").map_or("", |p| &p.1)) placeholder="heist, -christmas" maxlength="500";
-            }
-        }
-        section.facts.stack {
-            h3 { "Leave out" }
-            (shell::check("poster", "yes", f.poster, shell::text("Titles without a poster")))
-            @if films { (shell::check("known", "yes", f.known, shell::text("Films hardly anyone has heard of"))) }
-            (shell::check("whole", "yes", f.whole, shell::text("Titles missing two of: country, language, poster")))
-            (shell::check("shared", "yes", f.shared, shell::text("Titles only one service lists")))
-            @if !films { (shell::check("placed", "yes", f.placed, shell::text("Shows that only TMDB lists, without a network"))) }
-        }
-    }
-}
-
-/// The filter window, or the same as a page.
-async fn filters(State(app): State<Arc<App>>, u: User, headers: HeaderMap, RawQuery(raw): RawQuery) -> Res<Html> {
-    let raw = raw.unwrap_or_default();
-    let get = |n: &str| url::form_urlencoded::parse(raw.as_bytes()).find(|p| p.0 == n).map(|p| p.1.into_owned());
-    let q = Q::read(&raw, &u);
-    // The other tab and an emptied form still lead back to the calendar this was opened from.
-    let back = get("back").unwrap_or_else(|| q.here().replacen("/calendar?", "", 1));
-    let films = q.films();
-    let temporary = Q::read(&back, &u).own;
-    let f = if q.own { q.filter.clone() } else { u.prefs.kept(films) };
-    let kept = u.prefs.kept(!films);
-    let others = kept.rules().iter().map(|r| r.1.only.len() + r.1.never.len()).sum::<usize>();
-    let networks: Vec<_> = app.networks(u.today()).await?.iter().take(40).map(|n| (n.to_lowercase(), n.clone())).collect();
-    let to = |kind: Kind, empty: bool| {
-        format!("/calendar/filters?kind={}{}&back={}", kind.slug(), if empty { "&own=1" } else { "" }, encode(&back))
-    };
-    let shows = if films { Kind::Premieres } else { q.kind };
-    let over = headers.contains_key("hx-request");
-    let paused = u.prefs.paused;
-    let body = html! {
-        div.window {
-            header { h2 { "🎚️ Filters" } @if over { button.small.plain data-close aria-label="Close" { "✕" } } }
-            form.switch method="post" action="/calendar/look" {
-                (csrf(&u))
-                button name="paused" value=(if paused { "no" } else { "yes" }) role="switch" aria-checked=(if paused { "false" } else { "true" }) {
-                    span.grow { b { "Filters" } br; span.faint { @if paused { "Off. Everything is shown, and nothing is forgotten." } @else { "On. Turn them off to see everything for a while. Nothing is forgotten." } } }
-                    i {}
-                }
-            }
-            nav.tabs hx-boost="true" hx-push-url="false" hx-target="#panel" hx-swap="innerHTML" aria-label="Which filter" {
-                a href=(to(shows, false)) aria-current=[(!films).then_some("page")] { "📺 TV" @if films && others > 0 { span.tag { (others) } } }
-                a href=(to(Kind::Movies, false)) aria-current=[films.then_some("page")] { "🎬 Films" @if !films && others > 0 { span.tag { (others) } } }
-            }
-            form.stack method="post" action="/calendar/filter" {
-                (csrf(&u))
-                input type="hidden" name="kind" value=(q.kind.slug());
-                input type="hidden" name="back" value=(back);
-                (fields(&f, films, &networks))
-                p.faint { "Titles you are watching, or have watched before, are always shown." }
-                @if temporary { p.note { "This page has a filter of its own. Your usual filter is kept as it is unless you replace it here." } }
-                footer {
-                    a.btn href=(to(q.kind, true)) hx-get=(to(q.kind, true)) hx-target="#panel" { "Clear" }
-                    a.btn href={ "/calendar?" (back) "&left_out=yes" } { "Show what's left out" }
-                    span.grow {}
-                    @if temporary { button { "Replace my usual filter" } button.main name="once" value="yes" { "Use on this page" } }
-                    @else { button name="once" value="yes" { "Only this time" } button.main { "Save" } }
-                }
-            }
-        }
-    };
-    if over {
-        return Ok(body);
-    }
-    Ok(page(
-        &app,
-        &u,
-        "Filters",
-        At::Calendar,
-        "narrow stack",
-        html! { p { a href={ "/calendar?" (back) } { "‹ Back" } } div.panel { (body) } },
-    ))
 }
 
 pub fn number(n: usize) -> String {
@@ -863,17 +776,17 @@ async fn save_filter(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
         return Ok(if p.form.has("stay") { p.done() } else { Redirect::to(&format!("/calendar?kind={}", kind.slug())).into_response() });
     }
     let kind = Kind::parse(p.form.get("kind")).ok_or_else(|| Fail::bad("Say which calendar this filter is for."))?;
-    let filter = chosen(&p.form.0);
+    let filter = filters::asked(&p.form.0)?;
     let mut q = Q::read(p.form.get("back"), &p.user);
-    // A filter for films says nothing about a calendar of shows, and the other way round.
     if q.films() != (kind == Kind::Movies) {
         q = Q { kind, view: View::Month, ..q };
     }
-    if p.form.has("once") {
-        return Ok(Redirect::to(&Q { filter, own: true, ..q }.here()).into_response());
+    if p.form.has("save") {
+        app.save_filter(&p.user, kind, &filter).await?;
+        return Ok(Redirect::to(&q.usual()).into_response());
     }
-    app.save_filter(&p.user, kind, &filter).await?;
-    Ok(Redirect::to(&q.usual()).into_response())
+    let same = !p.user.prefs.paused && filter == p.user.prefs.kept(kind == Kind::Movies);
+    Ok(Redirect::to(&if same { q.usual() } else { Q { filter, own: true, ..q }.here() }).into_response())
 }
 
 async fn save_view(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {

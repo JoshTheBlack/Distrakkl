@@ -69,6 +69,26 @@
     day = null;
   });
 
+  // --- filters ---
+  // Something is either let in or kept out, and typing in a list isn't a change to the filter yet.
+  document.addEventListener('change', e => {
+    if (e.target.matches('[data-narrow]')) return e.stopPropagation();
+    const row = e.target.checked && e.target.closest('.values li');
+    if (row) all(':checked', row).forEach(i => { if (i !== e.target) i.checked = false; });
+  }, true);
+  document.addEventListener('input', e => {
+    if (!e.target.matches('[data-narrow]')) return;
+    const said = e.target.value.trim(), list = e.target.closest('.values'), add = $('.new', list);
+    let same = false;
+    all('li', list).forEach(li => {
+      const name = $('.grow', li).textContent.toLowerCase();
+      same ||= name === said.toLowerCase();
+      li.hidden = !name.includes(said.toLowerCase());
+    });
+    if (add) { add.hidden = !said || same; $('[data-said]', add).textContent = `“${said}”`; }
+  });
+  document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.matches?.('[data-narrow]')) e.preventDefault(); });
+
   // --- the frame ---
   const root = document.documentElement;
   const measure = new ResizeObserver(([m]) => root.style.setProperty('--top', `${m.target.offsetHeight}px`));
@@ -81,7 +101,7 @@
   // What slides out beside a poster goes to the side that has room.
   document.addEventListener('pointerover', e => {
     const card = e.target.closest('.posters .card');
-    if (card && !card.contains(e.relatedTarget)) card.classList.toggle('flip', card.getBoundingClientRect().right + 310 > root.clientWidth);
+    if (card && !card.contains(e.relatedTarget)) card.classList.toggle('flip', card.getBoundingClientRect().right + 310 > $('main').getBoundingClientRect().right);
   });
   document.addEventListener('keydown', e => {
     if (e.target.closest('input, select, textarea, dialog') || $('dialog[open]') || e.ctrlKey || e.metaKey || e.altKey) return;

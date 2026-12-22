@@ -51,6 +51,8 @@ pub struct Bar {
     pub count: Html,
     /// And what can be done here.
     pub acts: Html,
+    /// Something that stays open beside the page.
+    pub side: Html,
 }
 
 impl Bar {
@@ -137,6 +139,7 @@ pub fn page_with(app: &App, u: &User, title: &str, at: At, width: &str, bar: Bar
                 }
             }
             main class=(width) { (body) }
+            @if at == At::Calendar { aside id="filters" aria-label="Filters" { (bar.side) } }
             (credits())
             dialog id="panel" aria-label="Details" {}
             // What can be done with something small, beside it.

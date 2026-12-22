@@ -9,7 +9,7 @@ Distrakkl has been rewritten from the ground up. Your shows, history, rankings, 
 - **Invitations** are made from inside the app.
 
 ### Calendar
-- **Filter by anything:** genre, language, country, network, age rating, status, kind of show, rating, keyword and service. The page says how many titles each choice leaves out.
+- **Filter by anything:** genre, language, country, network, age rating, status, kind of show, rating, keyword and service. The filters open beside the calendar, which changes as you press + or −, and say how many titles each choice hides. Nothing is kept until you save it.
 - **Watching and Hide** on every title. Watching puts it on your Distrakt, and films on Intend to watch.
 - **See what changed** since you last looked, month by month.
 - **Subscribe** to any calendar from Google Calendar, Apple Calendar or Outlook.
