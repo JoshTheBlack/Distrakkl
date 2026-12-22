@@ -219,7 +219,7 @@ pub const TABLES: &[Table] = &[
     // One line of one month's posts. Months are numbered year * 12 + month - 1.
     table(
         "month_line",
-        "person, month, title, season",
+        "person, month, title, season, kind",
         &[
             ("person", Int),
             ("month", Int),
