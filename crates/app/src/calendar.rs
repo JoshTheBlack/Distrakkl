@@ -82,13 +82,15 @@ pub struct Ask {
     pub left_out: bool,
     /// Only what the person is watching, whatever the filter says.
     pub mine: bool,
+    /// Show this title even when a filter or the person leaves it out, marked as such.
+    pub find: Option<i64>,
     /// Point out what was first listed after this moment.
     pub since: Option<i64>,
 }
 
 impl Ask {
     pub fn new(kind: Kind, from: i64, to: i64, filter: Filter) -> Self {
-        Self { kind, from, to, filter, hidden: false, left_out: false, mine: false, since: None }
+        Self { kind, from, to, filter, hidden: false, left_out: false, mine: false, find: None, since: None }
     }
 
     fn mine(&self) -> bool {
@@ -330,7 +332,7 @@ impl App {
         Ok(self.marks(person).await?.of(title))
     }
 
-    fn region(&self) -> String {
+    pub fn region(&self) -> String {
         self.setting("region").map_or("us".into(), |r| r.to_lowercase())
     }
 
@@ -386,11 +388,11 @@ impl App {
             }
             if let Some(why) = c.left_out {
                 left.insert(c.title, why);
-                return q.left_out;
+                return q.left_out || q.find == Some(c.title);
             }
             if c.mark == Mark::Hidden {
                 hid.insert(c.title);
-                return q.hidden;
+                return q.hidden || q.find == Some(c.title);
             }
             true
         });
@@ -564,6 +566,7 @@ impl App {
             } else {
                 (!q.filter.market.is_empty() || region == home) && q.filter.counts(&region, name)
             };
+            let counts = counts || (q.find == Some(title) && (region == home || region.is_empty()));
             if !counts || (q.mine() && !mine.contains(&title)) || !once.insert((title, kind, on)) {
                 continue;
             }

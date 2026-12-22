@@ -399,7 +399,7 @@ async fn quick(State(app): State<Arc<App>>, u: User, Query(w): Query<Words>) -> 
                 (poster(app.poster(&t.poster, 60).as_deref(), &t.name))
                 a.grow href=(to) hx-get=(to) hx-target="#panel" hx-swap="innerHTML" { (t.name) @if let Some(y) = t.year { " " span.dim { "(" (y) ")" } } @if !t.network.is_empty() { br; span.faint { (t.network) } } }
                 @if let Some(d) = x.day {
-                    a.btn.small.plain title="See it in the calendar" href={ "/calendar?own=yes&view=day&kind=" (if t.movie { "movies" } else { "all" }) "&day=" (day::date(d)) } { (date(d)) }
+                    a.btn.small.plain title="See it in the calendar" href={ "/calendar?kind=" (x.calendar.slug()) "&day=" (day::date(d)) "&find=" (t.id) "#found" } { (date(d)) }
                 }
             }
         }

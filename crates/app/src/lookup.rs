@@ -3,15 +3,19 @@
 use crate::{
     App,
     auth::User,
+    calendar::Kind,
     error::{Fail, Res},
     ids::now,
     sources::{list, s},
-    titles::{TITLE, Title, title},
+    titles::{TITLE, Title, marks, title},
 };
-use distrakkl_rules::text::sort_key;
-use distrakkl_store::vals;
+use distrakkl_rules::{day, text::sort_key};
+use distrakkl_store::{Val, vals};
 use serde::Serialize;
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use utoipa::ToSchema;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -45,6 +49,8 @@ pub struct Quick {
     #[serde(serialize_with = "crate::distrakt::maybe_date")]
     #[schema(value_type = Option<String>)]
     pub day: Option<i64>,
+    /// The calendar that has it on that day.
+    pub calendar: Kind,
 }
 
 impl App {
@@ -135,12 +141,34 @@ impl App {
         let ids: Vec<i64> = found.iter().map(|t| t.id).collect();
         // The nearest day to come, else the last there was.
         let sql = format!(
-            "SELECT title, MIN(CASE WHEN day >= {0} THEN day END), MAX(day) FROM (SELECT title, day FROM airing WHERE season > 0 UNION ALL SELECT title, day FROM movie_release WHERE kind IN (0, 3, 4)) d WHERE title IN ({{}}) GROUP BY title",
+            "SELECT title, MIN(CASE WHEN day >= {0} THEN day END), MAX(day) FROM (SELECT title, day FROM airing WHERE season > 0 UNION ALL SELECT title, day FROM movie_release WHERE kind IN (0, 3, 4) AND region IN ('', ?)) d WHERE title IN ({{}}) GROUP BY title",
             u.today()
         );
-        let days: std::collections::HashMap<i64, i64> =
-            self.about(&sql, &ids).await?.iter().filter_map(|r| Some((r.int(0), r.opt_int(1).or(r.opt_int(2))?))).collect();
-        Ok(found.into_iter().map(|t| Quick { day: days.get(&t.id).copied(), title: t }).collect())
+        let mut args = vals![self.region()].to_vec();
+        args.extend(ids.iter().map(|i| Val::from(*i)));
+        let rows = if ids.is_empty() { vec![] } else { self.db.rows(&sql.replace("{}", &marks(ids.len())), &args).await? };
+        let mut days: HashMap<i64, i64> = rows.iter().filter_map(|r| Some((r.int(0), r.opt_int(1).or(r.opt_int(2))?))).collect();
+        // A calendar goes by the person's own day, and only some of them list a day's episodes.
+        let mut first = HashSet::new();
+        if !days.is_empty() {
+            let each = vec!["(title = ? AND day = ?)"; days.len()].join(" OR ");
+            let sql = format!("SELECT title, MIN(number), MIN(at) FROM airing WHERE season > 0 AND ({each}) GROUP BY title");
+            let args: Vec<Val> = days.iter().flat_map(|(t, d)| [Val::from(*t), Val::from(*d)]).collect();
+            for r in self.db.rows(&sql, &args).await? {
+                if r.int(1) == 1 {
+                    first.insert(r.int(0));
+                }
+                if let Some(at) = r.opt_int(2) {
+                    days.insert(r.int(0), day::of_moment(at, &u.zone));
+                }
+            }
+        }
+        let calendar = |t: &Title| match t.movie {
+            true => Kind::Movies,
+            _ if first.contains(&t.id) => Kind::Premieres,
+            _ => Kind::All,
+        };
+        Ok(found.into_iter().map(|t| Quick { day: days.get(&t.id).copied(), calendar: calendar(&t), title: t }).collect())
     }
 
     /// Titles by name: TMDB's answer where it can be had, with what is already here. The second

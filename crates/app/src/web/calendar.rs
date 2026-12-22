@@ -70,6 +70,8 @@ struct Q {
     hidden: bool,
     /// What the filter leaves out is shown too.
     left_out: bool,
+    /// The title someone came here for.
+    find: Option<i64>,
 }
 
 impl Q {
@@ -99,6 +101,7 @@ impl Q {
             filter: if own || !filter.is_empty() { filter } else { u.prefs.usual(kind == Kind::Movies) },
             hidden: get("hidden").is_some(),
             left_out: get("left_out").is_some(),
+            find: get("find").and_then(|f| f.parse().ok()),
         }
     }
 
@@ -115,7 +118,7 @@ impl Q {
 
     fn ask(&self) -> Ask {
         let (from, to) = self.span();
-        Ask { hidden: self.hidden, left_out: self.left_out, ..Ask::new(self.kind, from, to, self.filter.clone()) }
+        Ask { hidden: self.hidden, left_out: self.left_out, find: self.find, ..Ask::new(self.kind, from, to, self.filter.clone()) }
     }
 
     /// The address of this page with something changed.
@@ -189,7 +192,7 @@ async fn show(State(app): State<Arc<App>>, u: User, RawQuery(raw): RawQuery) -> 
         app.dress(&u, &mut found.cards).await?;
     }
     // Only a whole month with the usual filter can be compared with the last time.
-    let counted = q.view == View::Month && !q.own && !q.hidden && !q.left_out;
+    let counted = q.view == View::Month && !q.own && !q.hidden && !q.left_out && q.find.is_none();
     let tallies = if counted { app.tallies(&u, q.kind, q.month()).await? } else { vec![] };
     if counted {
         app.note_tally(&u, q.kind, q.month(), found.titles() as i64, &tallies).await?;
@@ -217,6 +220,7 @@ async fn show(State(app): State<Arc<App>>, u: User, RawQuery(raw): RawQuery) -> 
         @if q.view != View::Week && !overview { (strip_of(&q, &found)) }
         // Asks now and then whether anything was added or moved since the page was made.
         div hx-get={ (q.at("changed")) "&was=" (found.version) "&written=" (written) } hx-trigger="every 60s" hx-swap="outerHTML" {}
+        @if q.find.is_some_and(|f| !found.cards.iter().any(|c| c.title == f)) { p.panel { "That title isn't on this calendar." } }
         @if q.left_out { p.panel.row { span.grow { "Showing what your filter leaves out as well." } a.btn.small href=(Q { left_out: false, filter: q.filter.clone(), ..q }.here()) { "Leave it out again" } } }
         @if overview { (month_grid(&q, &found, u.today())) } @else { (days(&u, &q, &found)) (stats(&u, &q, &found, &tallies)) }
     };
@@ -634,6 +638,7 @@ async fn filters(State(app): State<Arc<App>>, u: User, headers: HeaderMap, RawQu
     // The other tab and an emptied form still lead back to the calendar this was opened from.
     let back = get("back").unwrap_or_else(|| q.here().replacen("/calendar?", "", 1));
     let films = q.films();
+    let temporary = Q::read(&back, &u).own;
     let f = if q.own { q.filter.clone() } else { u.prefs.kept(films) };
     let kept = u.prefs.kept(!films);
     let others = kept.rules().iter().map(|r| r.1.only.len() + r.1.never.len()).sum::<usize>();
@@ -664,12 +669,13 @@ async fn filters(State(app): State<Arc<App>>, u: User, headers: HeaderMap, RawQu
                 input type="hidden" name="back" value=(back);
                 (fields(&f, films, &networks))
                 p.faint { "Titles you are watching, or have watched before, are always shown." }
+                @if temporary { p.note { "This page has a filter of its own. Your usual filter is kept as it is unless you replace it here." } }
                 footer {
                     a.btn href=(to(q.kind, true)) hx-get=(to(q.kind, true)) hx-target="#panel" { "Clear" }
                     a.btn href={ "/calendar?" (back) "&left_out=yes" } { "Show what's left out" }
                     span.grow {}
-                    button name="once" value="yes" { "Only this time" }
-                    button.main { "Save" }
+                    @if temporary { button { "Replace my usual filter" } button.main name="once" value="yes" { "Use on this page" } }
+                    @else { button name="once" value="yes" { "Only this time" } button.main { "Save" } }
                 }
             }
         }
@@ -701,6 +707,8 @@ pub fn number(n: usize) -> String {
 
 fn days(u: &User, q: &Q, found: &Found) -> Html {
     let today = u.today();
+    // The title someone came for, on the day they came for if it's there several times.
+    let target = found.cards.iter().filter(|c| Some(c.title) == q.find).min_by_key(|c| (c.day - q.on).abs()).map(|c| (c.title, c.day));
     html! {
         @if found.cards.is_empty() {
             div.panel.empty {
@@ -713,7 +721,10 @@ fn days(u: &User, q: &Q, found: &Found) -> Html {
         div hx-boost="true" hx-push-url="false" hx-target="#panel" hx-swap="innerHTML show:none" {
             @for group in found.cards.chunk_by(|a, b| a.day == b.day) {
                 @let d = group[0].day;
-                (day_of(d, d == today, group.len(), u.prefs.posters, html! { @for c in group { (card(u, c, true, &format!("/title/{}", c.title))) } }))
+                (day_of(d, d == today, group.len(), u.prefs.posters, html! { @for c in group {
+                    @let one = card(u, c, true, &format!("/title/{}", c.title));
+                    @if target == Some((c.title, c.day)) { div #found { (one) } } @else { (one) }
+                } }))
             }
         }
     }
