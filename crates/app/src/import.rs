@@ -199,6 +199,7 @@ fn read(c: &Connection, vault: &Vault, keys: &OldKeys) -> Res<(Batch, Report)> {
     airings(c, &mut b, &names, &countries)?;
     seasons(c, &mut b, &names)?;
     people(c, &mut b, &mut report, vault, keys)?;
+    shares(c, &mut b, &names)?;
     marks(c, &mut b, &mut report, &names)?;
     tracker(c, &mut b, &mut report, &names)?;
     boards(c, &mut b, &mut report, &names)?;
@@ -475,7 +476,6 @@ fn people(c: &Connection, b: &mut Batch, report: &mut Report, vault: &Vault, key
         b.add("passkey", vals![s(r, "credential_id"), n(r, "user_id"), s(r, "name"), data, n(r, "created_at"), used]);
         Ok(())
     })?;
-    shares(c, b)?;
     // What each setting was called, and what it is called now.
     let plain = [
         ("trakt_client_id", "trakt_client_id"),
@@ -520,9 +520,9 @@ fn people(c: &Connection, b: &mut Batch, report: &mut Report, vault: &Vault, key
 }
 
 /// Addresses people have already given out keep working.
-fn shares(c: &Connection, b: &mut Batch) -> Res<()> {
+fn shares(c: &Connection, b: &mut Batch, names: &Names) -> Res<()> {
     let sql = "SELECT l.*, lower(u.username) AS handle FROM share_links l JOIN users u ON u.id = l.user_id";
-    let mut seen = HashSet::new();
+    let (mut seen, mut pages) = (HashSet::new(), vec![]);
     each(c, sql, |r| {
         let person = n(r, "user_id");
         for (on, path, name) in [("enabled_token", "s", "token"), ("enabled_username", "u", "handle"), ("enabled_slug", "c", "custom_slug")]
@@ -530,7 +530,21 @@ fn shares(c: &Connection, b: &mut Batch) -> Res<()> {
             let name = s(r, name);
             let path = format!("{path}/{name}");
             if n(r, on) == Some(1) && !name.is_empty() && seen.insert(path.clone()) {
-                b.add("share", vals![ids::next(), path, person, "", "", n(r, "created_at").unwrap_or(0)]);
+                let id = ids::next();
+                pages.push((person, id));
+                b.add("share", vals![id, path, person, "", "", n(r, "created_at").unwrap_or(0)]);
+            }
+        }
+        Ok(())
+    })?;
+    // Titles were chosen once for all of someone's pages; now each page has its own.
+    let mut chosen = HashSet::new();
+    each(c, "SELECT * FROM share_highlights", |r| {
+        let (person, Some(title)) = (n(r, "user_id"), names.find(&s(r, "title_key"))) else { return Ok(()) };
+        let month = n(r, "year").unwrap_or(0) * 12 + n(r, "month").unwrap_or(1) - 1;
+        for (_, page) in pages.iter().filter(|p| p.0 == person) {
+            if chosen.insert((*page, month, title)) {
+                b.add("featured", vals![*page, month, title, person]);
             }
         }
         Ok(())

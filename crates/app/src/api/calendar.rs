@@ -1,6 +1,6 @@
 //! Calendars, marks, titles, subscriptions and shared pages.
 
-use super::{Address, Answer, Asked, Body, DONE, Done, Made, Said, day_of};
+use super::{Address, Answer, Asked, Body, DONE, Done, Made, Said, day_of, month_of};
 use crate::{
     App,
     auth::KeyUser,
@@ -10,7 +10,7 @@ use crate::{
     feeds::Feed,
     libraries::{Kind as Library, Standing},
     lookup::Extras,
-    shares::Share,
+    shares::{Feature, Share},
     titles::Title,
 };
 use axum::{
@@ -32,6 +32,7 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(remove_feed))
         .routes(routes!(shares, make_share))
         .routes(routes!(remove_share))
+        .routes(routes!(could_feature, feature))
         .routes(routes!(share_in_posts, share_not_in_posts))
         .routes(routes!(search))
         .routes(routes!(details))
@@ -180,6 +181,31 @@ async fn make_share(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Body(s): B
 #[utoipa::path(delete, path = "/api/v1/shares/{id}", tag = "Calendar", responses((status = 204)))]
 async fn remove_share(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(id): Path<i64>) -> Done {
     app.remove_share(&u, id).await?;
+    DONE
+}
+
+/// What could be in the preview picture other sites show of a page, that month.
+#[utoipa::path(get, path = "/api/v1/shares/{id}/picture/{month}", tag = "Calendar", responses((status = 200, body = Vec<Feature>)))]
+async fn could_feature(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path((id, month)): Path<(i64, String)>) -> Answer<Vec<Feature>> {
+    Ok(Json(app.could_feature(&u, id, Some(month_of(&month)?)).await?.titles))
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct Featured {
+    /// Up to ten. The best known titles fill the places that are left.
+    titles: Vec<i64>,
+}
+
+/// Choose which titles are certain to be in that picture. Replaces what was chosen before.
+#[utoipa::path(put, path = "/api/v1/shares/{id}/picture/{month}", tag = "Calendar", request_body = Featured, responses((status = 204)))]
+async fn feature(
+    State(app): State<Arc<App>>,
+    KeyUser(u): KeyUser,
+    Path((id, month)): Path<(i64, String)>,
+    Body(f): Body<Featured>,
+) -> Done {
+    app.feature(&u, id, month_of(&month)?, &f.titles).await?;
     DONE
 }
 

@@ -102,7 +102,12 @@ pub fn public(title: &str, about: &str, picture: Option<&str>, address: &str, bo
                 meta property="og:description" content=(about);
                 meta property="og:url" content=(address);
                 meta property="og:site_name" content="Distrakkl";
-                @if let Some(p) = picture { meta property="og:image" content=(p); }
+                @if let Some(p) = picture {
+                    meta property="og:image" content=(p);
+                    meta property="og:image:width" content="1200";
+                    meta property="og:image:height" content="630";
+                    meta name="twitter:card" content="summary_large_image";
+                }
             }
             body {
                 header.top { a.brand href="/" { img src=(assets::url("wordmark.svg")) alt="Distrakkl" height="34"; } }

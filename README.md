@@ -2,7 +2,7 @@
 
 A calendar of TV premieres and films, a tracker for what you're watching, and tier lists for ranking it all. You run it yourself, for as many people as you like.
 
-- **Calendar.** New shows, season premieres, finales, every episode, or films, by day, week or month. Mark a title as watching, or hide it. Filter by genre, language, country and network, save views, share them, or subscribe from Google Calendar.
+- **Calendar.** New shows, season premieres, finales, every episode, or films, by day, week or month. Mark a title as watching, or hide it. Filter by genre, language, country and network, save views, or subscribe from Google Calendar. Shared pages come with a picture of the month for Discord and other sites.
 - **Distrakt.** A month board of what you're watching, what starts and ends, and what to catch up on. It writes your monthly post for Discord, in your own wording and split to fit.
 - **Ranker.** Drag shows, seasons or films into tiers, or answer "which is better?" questions and let it work out the place. Lists can share one pool of titles.
 - **Linked accounts.** Bring in your watch history from Trakt and Simkl. If you ask for it, what you mark as watching is also added to your watchlist on Trakt, Simkl or TMDB. Nothing else is ever changed there, and it is off until you switch it on.

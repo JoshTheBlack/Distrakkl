@@ -102,6 +102,8 @@ dialog::backdrop { background: rgb(4 5 8 / .75); }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; } .chips label { display: inline-flex; align-items: center; gap: 6px; background: var(--raised); border: 1px solid var(--line); border-radius: 99px; padding: 4px 12px; color: var(--text); cursor: pointer; }
 .chips label:has(:checked) { border-color: var(--gold); color: var(--gold); }
 
+.preview-card { width: 100%; height: auto; border: 1px solid var(--line); border-radius: var(--r); } .pick { columns: 280px; column-gap: 24px; } .pick label { padding: 4px 0; break-inside: avoid; }
+
 /* --- details --- */
 .title-top { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 20px; } .title-top .poster { width: 190px; height: 285px; border-radius: var(--r); }
 @media (max-width: 620px) { .title-top { grid-template-columns: 100px minmax(0, 1fr); gap: 12px; } .title-top .poster { width: 100px; height: 150px; } }

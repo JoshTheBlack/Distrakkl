@@ -217,6 +217,7 @@ mod tests {
         ("/ranker/{id}/help", &["post /boards/{id}/lists/{list}/compare"]),
         ("/shares", &["post /shares"]),
         ("/shares/do", &["delete /shares/{id}", "put /shares/{id}/in-posts"]),
+        ("/shares/{id}/picture", &["get /shares/{id}/picture/{month}", "put /shares/{id}/picture/{month}"]),
         // Signing in and out is what a key replaces, and looking as someone else only exists on a rehearsal copy.
         ("/view-as", &[]),
         // Closes the introduction, which only pages have.

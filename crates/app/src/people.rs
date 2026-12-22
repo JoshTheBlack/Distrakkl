@@ -139,6 +139,7 @@ const THEIRS: &[&str] = &[
     "hidden",
     "view",
     "share",
+    "featured",
     "play",
     "tracked",
     "to_watch",

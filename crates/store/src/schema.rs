@@ -210,6 +210,8 @@ pub const TABLES: &[Table] = &[
     table("share", "id", &[("id", Int), ("path", Key), ("person", Int), ("query", Text), ("picks", Text), ("created", Int)])
         .unique(&["path"])
         .index(&["person"]),
+    // What its owner wants to see in the picture other sites show of a shared page.
+    table("featured", "share, month, title", &[("share", Int), ("month", Int), ("title", Int), ("person", Int)]).index(&["person"]),
     // --- Distrakt ---
     table(
         "play",

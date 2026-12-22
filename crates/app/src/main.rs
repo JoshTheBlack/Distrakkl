@@ -73,6 +73,7 @@ pub struct App {
     pub simkl_turn: Mutex<()>,
     /// One picture is drawn or read at a time, because each can take a lot of memory.
     pub drawing: Mutex<()>,
+    pub cards: drawing::Cards,
     /// Whose history is being read right now, and from where.
     pub busy: SyncMutex<HashSet<(i64, links::Service)>>,
     provider: Mutex<Option<auth::Provider>>,
@@ -212,6 +213,7 @@ async fn run() -> Result<(), String> {
         renewing: Default::default(),
         simkl_turn: Default::default(),
         drawing: Default::default(),
+        cards: Default::default(),
         busy: Default::default(),
         provider: Default::default(),
         recheck: Default::default(),

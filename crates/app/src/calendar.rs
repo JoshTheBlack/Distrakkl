@@ -274,7 +274,7 @@ impl App {
         };
         // A day either side, because someone's own day can differ from the day it airs where it airs.
         let sql = format!(
-            "SELECT a.title, a.season, a.number, a.day, a.at, a.finale, a.name, a.runtime, t.name, t.year, t.network, t.country, t.language, t.genres, t.poster, t.runtime FROM airing a JOIN title t ON t.id = a.title WHERE a.day BETWEEN ? AND ?{which}"
+            "SELECT a.title, a.season, a.number, a.day, a.at, a.finale, a.name, a.runtime, t.name, t.year, t.network, t.country, t.language, t.genres, t.poster, t.runtime, t.popularity FROM airing a JOIN title t ON t.id = a.title WHERE a.day BETWEEN ? AND ?{which}"
         );
         let span = vals![q.from - 1, q.to + 1].to_vec();
         let rows = if q.kind == Kind::Watching {
@@ -328,7 +328,7 @@ impl App {
                 episode_name: r.take(6),
                 runtime: r.opt_int(7).or(r.opt_int(15)),
                 finale: r.int(5),
-                popularity: None,
+                popularity: r.opt_int(16),
                 release: "",
                 mark: Mark::None,
                 left_out: None,
