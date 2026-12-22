@@ -55,9 +55,9 @@ Without a Trakt client ID, the app never contacts Trakt.
 
 Linking TMDB, for its watchlist, needs no redirect address. It does need the long key, which TMDB calls the *API Read Access Token*, instead of the short one.
 
-## Moving from Distrakkl 1.3.2
+## Moving from Distrakkl 1.3
 
-Only version 1.3.2 can be brought over, so update to that first.
+Only versions 1.3.2 and 1.3.3 can be brought over, so update to one of them first.
 
 1. Stop the old app and **make a copy of its data folder**.
 2. The old container ran as root and this one doesn't, so hand the folder over: `chown -R 65532:65532 <folder>`.
