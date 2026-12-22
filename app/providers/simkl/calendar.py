@@ -10,8 +10,17 @@ says every source takes one.
 
 ONE FILE SHAPE, TWO WAYS TO ADDRESS IT. The CDN serves a rolling "forward"
 file per media kind (tv.json, anime.json, movie_release.json) and, separately,
-one monthly archive per kind at /calendar/{YYYY}/{M}/{kind}.json. This module
-reads ONLY the monthly archives, for every window — see DEVIATION below.
+one monthly archive per kind at /calendar/v2/{YYYY}/{M}/{kind}.json. This module
+reads ONLY the monthly archives, for every window — see `fetch_window`.
+
+V2, AND THE OLD FILES FOR THE MONTHS IT DOES NOT REACH. Simkl stops updating the
+files without `v2` in their address on 1 February 2027, and goes on SERVING them,
+so a reader of them would show a calendar that quietly stops moving. v2 begins at
+July 2024 and answers 404 before it, which here means "nothing aired", so an
+older month is still read from the old address: it is over, and a file that stops
+moving is right about it. A v2 file names each title by id in its `calendar` and
+describes it once in its `metadata`; `_flat_entries` puts the two back together
+as the file is parsed, and everything below that reads one flat shape.
 
 THE THREE FILES DO NOT MAP ONE-TO-ONE ONTO THE APP'S FIVE ENDPOINTS, IN EITHER
 DIRECTION. Three show endpoints are derivations over the union of tv.json and
@@ -44,6 +53,7 @@ import logging
 import time as _time
 from datetime import date, datetime, timedelta
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import anyio.to_thread
 
@@ -58,6 +68,14 @@ logger = logging.getLogger(__name__)
 _perf = logging.getLogger("app.perf")
 
 CDN_BASE = "https://data.simkl.in/calendar"
+CDN_V2_BASE = f"{CDN_BASE}/v2"
+# The first month v2 answers for (measured: 2024/6 is a 404, 2024/7 a file).
+_V2_FROM = (2024, 7)
+
+# Where a film's `date` is midnight. v2 states it in UTC, and the day it names is
+# the day THERE: for all 3,670 films of December 2026 and January 2027 that is the
+# day the old files' `release_date` gave.
+_FILM_DAYS = ZoneInfo("America/New_York")
 
 # The three underlying archive files, one per media kind Simkl's calendar
 # publishes. Keyed by the name this module uses internally, not by the app's
@@ -69,10 +87,9 @@ _MOVIE_FILE = "movie_release.json"
 
 # The app endpoints this source can answer, as the SHOW-shaped ones (they all
 # derive from the union of tv.json and anime.json, just with a different
-# filter over it). 'shows/finales' is deliberately absent — nothing in Simkl's
-# calendar or catalog flags a season or series finale, and deriving one from
-# the per-title episode lists is future work that needs its own drain
-# infrastructure.
+# filter over it). 'shows/finales' is deliberately absent: v2 does mark finales
+# (`finale_type`), but this module does not read the mark, and Simkl's finales
+# are drawn from TMDB's word instead (this package's Capabilities.drawn_from).
 _SHOW_DERIVATIONS = frozenset({"shows/new", "shows/premieres", "shows"})
 
 # WHAT anime.json CALLS A FILM. Simkl files an anime FILM on its anime
@@ -81,7 +98,7 @@ _SHOW_DERIVATIONS = frozenset({"shows/new", "shows/premieres", "shows"})
 # movie_release.json — so 'movies' is a derivation over TWO files, exactly as
 # the show endpoints are, rather than movie_release.json alone.
 #
-# THE FIELD IS ON THE CALENDAR ENTRY, WHICH IS THE WHOLE REASON THIS CAN BE
+# THE FIELD IS IN THE CALENDAR FILE, WHICH IS THE WHOLE REASON THIS CAN BE
 # DECIDED HERE. `anime_type` is also on the per-title detail payload, and that
 # copy arrives only with enrichment — minutes after a window is stored, which
 # is why app/calendar/filter.py's `prune_disguised_films` has to run at READ.
@@ -163,8 +180,73 @@ def _validator_key(url: str, consumer: str) -> str:
     return f"{url}#{consumer}"
 
 
+def _flat_entries(data, url: str) -> list[dict]:
+    """A parsed file's listings, each carrying its title's details — the shape the
+    old files are written in and the rest of this module reads. Pure, for the
+    worker thread that parses the file.
+
+    ANY OTHER SHAPE RAISES, AND NEVER READS AS AN EMPTY MONTH. An empty answer is
+    stored as fact and takes the month's listings off, so a file this app cannot
+    read must be a failure, which leaves what is stored alone. That includes a
+    file whose listings name no title it describes. ONE listing whose title is
+    missing costs itself alone.
+    """
+    if not url.startswith(f"{CDN_V2_BASE}/"):
+        if not isinstance(data, list):
+            raise SimklError(f"Simkl's calendar CDN returned an unexpected answer for {url}.")
+        return [entry for entry in data if isinstance(entry, dict)]
+
+    listings = data.get("calendar") if isinstance(data, dict) else None
+    titles = data.get("metadata") if isinstance(data, dict) else None
+    if not isinstance(listings, list) or not isinstance(titles, dict):
+        raise SimklError(f"Simkl's calendar CDN returned an unexpected answer for {url}.")
+    films = url.endswith(f"/{_MOVIE_FILE}")
+    out: list[dict] = []
+    for listing in listings:
+        simkl_id = listing.get("simkl_id") if isinstance(listing, dict) else None
+        title = titles.get(str(simkl_id))
+        if not isinstance(title, dict):
+            continue
+        entry = {
+            "title": title.get("title"),
+            "poster": title.get("poster"),
+            "url": _site_url(title.get("url")),
+            "ids": {**(title.get("ids") or {}), "simkl_id": simkl_id},
+            "anime_type": title.get("anime_type"),
+            "date": listing.get("date"),
+            "episode": listing.get("episode"),
+        }
+        if films:
+            # THE LISTING'S DAY, NOT THE TITLE'S `release_date`, which v2 states as
+            # a moment, as a day or not at all.
+            entry["release_date"] = _film_day(listing.get("date"))
+        out.append(entry)
+    if len(out) < len(listings):
+        if not out:
+            raise SimklError(f"Simkl's calendar CDN described none of the titles in {url}.")
+        logger.warning("%d of %d listing(s) in %s name a title the file does not describe.",
+                       len(listings) - len(out), len(listings), url)
+    return out
+
+
+def _site_url(address) -> str | None:
+    """A title's page as the file gives it: usually a path on Simkl's own site,
+    sometimes the whole address."""
+    text = str(address or "")
+    return f"https://simkl.com{text}" if text.startswith("/") else text or None
+
+
+def _film_day(when) -> str | None:
+    """The day a film listing's `date` names ('YYYY-MM-DD'), or None."""
+    try:
+        moment = datetime.fromisoformat(str(when or ""))
+    except ValueError:
+        return None
+    return (moment.astimezone(_FILM_DAYS) if moment.tzinfo else moment).date().isoformat()
+
+
 async def _conditional_get(url: str, *, consumer: str, revalidate: bool = True) -> list | None:
-    """One CDN file's entries, or None when the file has not changed since
+    """One CDN file's entries (`_flat_entries`), or None when the file has not changed since
     `consumer` — the calendar window these rows are for — last read it.
 
     NONE IS AN ANSWER, NOT AN ABSENCE. A 304 carries no body, and this app no
@@ -185,7 +267,8 @@ async def _conditional_get(url: str, *, consumer: str, revalidate: bool = True) 
     file's body because a SIBLING changed — see fetch_window.
 
     Raises SimklError (which IS SourceUnavailable) for anything that is not a
-    200, a 304 or a 404 — and for a CDN that could not be reached at all — so a
+    200, a 304 or a 404, for a CDN that could not be reached at all, and for a
+    file of a shape this module cannot read (its validator unrecorded) — so a
     caller degrades this source rather than storing an empty answer as fact.
     """
     from ... import cache  # deferred: providers/ reads the kernel's cache module
@@ -228,23 +311,22 @@ async def _conditional_get(url: str, *, consumer: str, revalidate: bool = True) 
         raise SimklError(
             f"Simkl's calendar CDN returned HTTP {resp.status_code} for {url}.", resp.status_code)
     try:
-        data = await anyio.to_thread.run_sync(resp.json)
+        entries = await anyio.to_thread.run_sync(lambda: _flat_entries(resp.json(), url))
     except ValueError:
         raise SimklError(f"Simkl's calendar CDN returned an unreadable response for {url}.")
-    if not isinstance(data, list):
-        data = []
     await cache.record_source_file(
         key, str(Source.SIMKL), _file_month(url),
         etag=str(resp.headers.get("ETag") or ""),
         last_modified=str(resp.headers.get("Last-Modified") or ""),
-        entries=len(data), now=int(_time.time()), changed=True)
-    return data
+        entries=len(entries), now=int(_time.time()), changed=True)
+    return entries
 
 
 def _archive_url(year: int, month: int, filename: str) -> str:
     # {M} carries NO leading zero — measured against the live CDN, and a
     # zero-padded month 404s.
-    return f"{CDN_BASE}/{year}/{month}/{filename}"
+    base = CDN_V2_BASE if (year, month) >= _V2_FROM else CDN_BASE
+    return f"{base}/{year}/{month}/{filename}"
 
 
 async def _fetch_file(year: int, month: int, filename: str,
@@ -254,7 +336,7 @@ async def _fetch_file(year: int, month: int, filename: str,
     if entries is None:
         return None
     return await anyio.to_thread.run_sync(
-        lambda: _dedupe_file_entries([e for e in entries if isinstance(e, dict)]))
+        lambda: _dedupe_file_entries(entries))
 
 
 async def _read_files(wanted: list[tuple[int, int, str]], *, consumer: str,
@@ -553,10 +635,11 @@ def to_show_record(entry: dict) -> Record | None:
         episode_title="",
         season=int(ep_season) if ep_season is not None else None,
         episode_number=int(ep_number) if ep_number is not None else None,
-        # Nothing else is on the calendar file at all: no genres, no network,
-        # no country, no certification, no overview, no runtime. Left at
-        # Record's defaults rather than guessed — a later enrichment pass
-        # against Simkl's per-title detail endpoints is what fills these in.
+        # Nothing else is taken from the calendar file. The old files carry no
+        # genres, network, country or runtime; v2 does, but neither says a
+        # certification or an overview. Left at Record's defaults rather than
+        # guessed — a later enrichment pass against Simkl's per-title detail
+        # endpoints is what fills these in.
         # `enriched=False` says so explicitly, so the per-viewer filter in
         # app/calendar/filter.py can tell this apart from a title that
         # genuinely has none of those values (see app/calendar/enrich.py).
@@ -569,8 +652,9 @@ def to_movie_record(entry: dict) -> Record | None:
 
     USES `release_date`, NOT `date`. Every movie entry's `date` is
     00:00:00 in the FILE's fixed offset (-04:00), which is not a real instant —
-    it is a release DATE dressed as a timestamp. Parsing `release_date`
-    directly at UTC midnight and setting `date_only=True` is what makes the
+    it is a release DATE dressed as a timestamp. (For a v2 file `release_date` is
+    the day `_flat_entries` read off that `date`, where it is midnight.) Parsing it
+    at UTC midnight and setting `date_only=True` is what makes the
     same release land on the same calendar date for a viewer in Los Angeles and
     one in Auckland; parsing `date` and converting it would move the release a
     day for anyone west of the file's -04:00.
@@ -668,8 +752,9 @@ def _anime_new(entries: list[dict]) -> list[dict]:
     """The anime entries that qualify for 'shows/new': episode 1, AND no
     earlier-dated episode 1 of the same title known within what was fetched.
 
-    Anime carries no season at all (measured live: none of the anime.json
-    entries sampled carried `episode.season`), so 'first episode' cannot be
+    Anime carries no season (measured live: v2's anime.json states one only on a
+    special, 0, and a special is nobody's first episode — see
+    `_is_special`), so 'first episode' cannot be
     S01E01 the way it is for tv — it is "the
     earliest-dated episode 1 this title has". A title re-listed at episode 1
     on a later date (a rerun, a re-air) is NOT a second premiere and must not
@@ -679,7 +764,7 @@ def _anime_new(entries: list[dict]) -> list[dict]:
     earliest: dict = {}
     for entry in entries:
         episode = entry.get("episode") or {}
-        if episode.get("episode") != 1:
+        if episode.get("episode") != 1 or _is_special(entry):
             continue
         sid = (entry.get("ids") or {}).get("simkl_id")
         current = earliest.get(sid)
@@ -700,8 +785,16 @@ def _tv_new(entries: list[dict]) -> list[dict]:
     return out
 
 
+def _is_special(entry: dict) -> bool:
+    """Whether an entry is a special (season 0). Specials are listed on All
+    Episodes and premiere nothing, as Trakt's calendars have them. The old files
+    listed none; v2's December 2026 has 390, 30 of them numbered episode 1."""
+    return (entry.get("episode") or {}).get("season") == 0
+
+
 def _premieres(entries: list[dict]) -> list[dict]:
-    return [e for e in entries if (e.get("episode") or {}).get("episode") == 1]
+    return [e for e in entries
+            if (e.get("episode") or {}).get("episode") == 1 and not _is_special(e)]
 
 
 # ---------------------------------------------------------------------------

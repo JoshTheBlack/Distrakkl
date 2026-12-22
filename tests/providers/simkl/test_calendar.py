@@ -39,6 +39,27 @@ class _Resp:
         return self._data
 
 
+def _v2(entries):
+    """`entries`, written flat as this module works with them, as the file Simkl
+    serves: one `calendar` list naming titles by id, their details once each in
+    `metadata`, every moment in UTC, the address without its host, and an id
+    nobody knows left out."""
+    out = {"calendar": [], "metadata": {}}
+    for entry in entries:
+        when = datetime.fromisoformat(entry["date"]).astimezone(timezone.utc)
+        row = {"simkl_id": entry["ids"]["simkl_id"], "has_time": True, "finale_type": None,
+               "date": when.strftime("%Y-%m-%dT%H:%M:%SZ")}
+        if "episode" in entry:
+            row["episode"] = entry["episode"]
+        out["calendar"].append(row)
+        title = {k: v for k, v in entry.items() if k not in ("date", "episode")}
+        title["ids"] = {k: v for k, v in entry["ids"].items() if v is not None}
+        title["url"] = entry["url"].removeprefix("https://simkl.com")
+        title["release_date"] = f"{entry['release_date']}T17:00:00Z"
+        out["metadata"][str(row["simkl_id"])] = title
+    return out
+
+
 class _Client:
     """Records every URL it was asked for and answers them in order, or repeats
     the last answer if more requests arrive than canned responses — most tests
@@ -57,6 +78,17 @@ class _Client:
         return self._responses[0]
 
 
+class _ByName:
+    """Each file by its name, and an empty one for a name it was given nothing for."""
+
+    def __init__(self, files):
+        self._files = files
+
+    async def get(self, url, headers=None, timeout=None):
+        return _Resp(self._files.get(url.rsplit("/", 1)[-1], {"calendar": [], "metadata": {}}),
+                     headers={"ETag": '"x"'})
+
+
 class _Conditional304:
     """The CDN as it behaves after a month is regenerated: a request carrying the
     new version's ETag gets 304, anything else the new body."""
@@ -70,7 +102,7 @@ class _Conditional304:
         self.headers.append(headers or {})
         if (headers or {}).get("If-None-Match") == '"new-version"':
             return _Resp(status=304)
-        body = [_tv_entry(simkl_id=1)] if url.endswith("tv.json") else []
+        body = _v2([_tv_entry(simkl_id=1)] if url.endswith("tv.json") else [])
         return _Resp(body, headers={"ETag": '"new-version"'})
 
 
@@ -436,7 +468,7 @@ class FetchWindowTests(unittest.IsolatedAsyncioTestCase):
         db.close_thread_connection()
 
     async def test_movies_reads_the_movie_release_archive(self):
-        client = _Client(_Resp([_movie_entry()], headers={"ETag": '"x"'}))
+        client = _Client(_Resp(_v2([_movie_entry()]), headers={"ETag": '"x"'}))
         with patch("app.providers.simkl.transport.cdn_client", return_value=client):
             records = await simkl_calendar.fetch_window(MOVIES, SETTINGS, date(2026, 7, 6), 7)
         self.assertEqual(len(records), 1)
@@ -447,7 +479,7 @@ class FetchWindowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({u.rsplit("/", 1)[-1] for u in client.urls},
                          {"movie_release.json", "anime.json"})
         for url in client.urls:
-            self.assertIn("/2026/7/", url)
+            self.assertIn("/calendar/v2/2026/7/", url)
             self.assertNotIn("?", url)  # no cache-buster, no query string at all
 
     async def test_shows_unions_tv_and_anime(self):
@@ -552,8 +584,8 @@ class FetchWindowTests(unittest.IsolatedAsyncioTestCase):
         that ETag, was told nothing had changed, and kept rows from the older
         file — four series premieres a real instance never drew on it. A
         calendar's validator is its own."""
-        tv_url = f"{simkl_calendar.CDN_BASE}/2026/7/tv.json"
-        anime_url = f"{simkl_calendar.CDN_BASE}/2026/7/anime.json"
+        tv_url = simkl_calendar._archive_url(2026, 7, "tv.json")
+        anime_url = simkl_calendar._archive_url(2026, 7, "anime.json")
         for url in (tv_url, anime_url):
             await self._validator(url, '"new-version"', endpoint=SHOWS_NEW)
         client = _Conditional304()
@@ -574,8 +606,8 @@ class FetchWindowTests(unittest.IsolatedAsyncioTestCase):
         Premieres' week of 28 September refilled alone and recorded October's
         new ETag; its four October weeks then sent it, were answered 304, and kept
         rows without four premieres. A window's validator is its own."""
-        tv_url = f"{simkl_calendar.CDN_BASE}/2026/7/tv.json"
-        anime_url = f"{simkl_calendar.CDN_BASE}/2026/7/anime.json"
+        tv_url = simkl_calendar._archive_url(2026, 7, "tv.json")
+        anime_url = simkl_calendar._archive_url(2026, 7, "anime.json")
         for url in (tv_url, anime_url):
             await self._validator(url, '"new-version"', endpoint=PREMIERES,
                                   start=date(2026, 6, 29))
@@ -593,8 +625,8 @@ class FetchWindowTests(unittest.IsolatedAsyncioTestCase):
         already derived from the file ARE the stored copy. So "unchanged" travels
         back to the caller as an answer rather than being hidden by the
         transport, and no second request is made to fetch what did not change."""
-        movie_url = f"{simkl_calendar.CDN_BASE}/2026/7/movie_release.json"
-        anime_url = f"{simkl_calendar.CDN_BASE}/2026/7/anime.json"
+        movie_url = simkl_calendar._archive_url(2026, 7, "movie_release.json")
+        anime_url = simkl_calendar._archive_url(2026, 7, "anime.json")
         await self._validator(movie_url, '"cached"', "Mon, 01 Jan 2026 00:00:00 GMT")
         await self._validator(anime_url, '"cached-anime"')
 
@@ -617,13 +649,13 @@ class FetchWindowTests(unittest.IsolatedAsyncioTestCase):
         UNCONDITIONALLY — no If-None-Match — paying for a body it chose not to
         keep. Simkl regenerates a month's files within a second of each other, so
         this is the rare case rather than the ordinary one."""
-        anime_url = f"{simkl_calendar.CDN_BASE}/2026/7/anime.json"
+        anime_url = simkl_calendar._archive_url(2026, 7, "anime.json")
         await self._validator(anime_url, '"unchanged-anime"')
 
         def _answer(url, headers=None, timeout=None):
             if "anime.json" in url:
-                return _Resp(status=304) if headers.get("If-None-Match") else _Resp([])
-            return _Resp([_movie_entry(simkl_id=7)], headers={"ETag": '"new"'})
+                return _Resp(status=304) if headers.get("If-None-Match") else _Resp(_v2([]))
+            return _Resp(_v2([_movie_entry(simkl_id=7)]), headers={"ETag": '"new"'})
 
         class _Conditional:
             def __init__(self):
@@ -645,9 +677,9 @@ class FetchWindowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r.ids.get("simkl") for r in records], [7])
 
     async def test_a_200_records_the_new_validator_and_no_body(self):
-        url = f"{simkl_calendar.CDN_BASE}/2026/7/movie_release.json"
+        url = simkl_calendar._archive_url(2026, 7, "movie_release.json")
         await self._validator(url, '"old"')
-        client = _Client(_Resp([_movie_entry(simkl_id=2)], headers={"ETag": '"new"'}))
+        client = _Client(_Resp(_v2([_movie_entry(simkl_id=2)]), headers={"ETag": '"new"'}))
         with patch("app.providers.simkl.transport.cdn_client", return_value=client):
             records = await simkl_calendar.fetch_window(MOVIES, SETTINGS, date(2026, 7, 6), 7)
         self.assertEqual([r.ids.get("simkl") for r in records], [2])
@@ -682,6 +714,141 @@ class FetchWindowTests(unittest.IsolatedAsyncioTestCase):
         with patch("app.providers.simkl.transport.cdn_client", return_value=client):
             with self.assertRaises(SimklError):
                 await simkl_calendar.fetch_window(MOVIES, SETTINGS, date(2026, 7, 6), 7)
+
+
+class CalendarFileTests(unittest.IsolatedAsyncioTestCase):
+    """What Simkl serves, against what the rest of this module reads: the v2
+    files (July 2024 on) name a title by id and describe it once, apart from the
+    listings, and are put back together as each file is parsed."""
+
+    WHEN = date(2026, 12, 1)
+
+    async def asyncSetUp(self):
+        migrated_db("simkl-calendar-files")
+
+    async def asyncTearDown(self):
+        db.close_thread_connection()
+
+    async def _read(self, endpoint, start=None, **files):
+        """The records of one window whose files are `files`, by kind; any other
+        file is an empty one."""
+        client = _ByName({f"{kind}.json": body for kind, body in files.items()})
+        with patch("app.providers.simkl.transport.cdn_client", return_value=client):
+            return await simkl_calendar.fetch_window(endpoint, SETTINGS, start or self.WHEN, 7)
+
+    async def _refused(self, url, body):
+        """ONE FILE'S READ, not a window's: a window's other file is still being
+        read when this one is refused, and would outlive the stand-in."""
+        client = _ByName({url.rsplit("/", 1)[-1]: body})
+        with patch("app.providers.simkl.transport.cdn_client", return_value=client):
+            with self.assertRaises(SimklError):
+                await simkl_calendar._conditional_get(url, consumer="shows")
+
+    @staticmethod
+    def _file(row, title, simkl_id=1019622):
+        return {"calendar": [{"simkl_id": simkl_id, "date": "2026-12-01T05:00:00Z",
+                              "has_time": False, "finale_type": None, **row}],
+                "metadata": {str(simkl_id): {
+                    "title": "Stand-Up", "poster": "77/abc", "url": f"/tv/{simkl_id}/stand-up",
+                    "ids": {"simkl_id": simkl_id, "slug": "stand-up", "tmdb": "95634"},
+                    "release_date": "2019-01-11T05:00:00Z", **title}}}
+
+    async def test_a_listing_is_joined_to_its_title(self):
+        episode = {"season": 16, "episode": 7, "title": "Skyler Higley", "runtime": None, "url": "x"}
+        [record] = await self._read(SHOWS, tv=self._file({"episode": episode}, {}))
+        self.assertEqual((record.id, record.title, record.episode_label),
+                         ("1019622", "Stand-Up", "S16E07"))
+        self.assertEqual((record.ids.get("simkl"), record.ids.get("tmdb")), (1019622, "95634"))
+        self.assertEqual(record.poster, "https://simkl.in/posters/77/abc_m.jpg")
+        self.assertEqual(record.air_ts,
+                         datetime(2026, 12, 1, 5, tzinfo=timezone.utc).timestamp())
+
+    async def test_an_address_without_its_host_gets_one_and_a_whole_one_is_kept(self):
+        episode = {"episode": {"season": 1, "episode": 1}}
+        for given, linked in (
+                ("/tv/1019622/stand-up", "https://simkl.com/tv/1019622/stand-up"),
+                ("https://simkl.com/tv/1019622/caf%C3%A9", "https://simkl.com/tv/1019622/caf%C3%A9"),
+                (None, "https://simkl.com/tv/1019622/stand-up")):
+            with self.subTest(given=given):
+                [record] = await self._read(SHOWS, tv=self._file(episode, {"url": given}))
+                self.assertEqual(record.detail_url, linked)
+
+    async def test_a_film_is_on_its_own_day_whatever_its_release_date_says(self):
+        """A film's `date` is midnight where Simkl keeps its films, so it names a
+        day; its `release_date` comes as a moment, as a day, or not at all."""
+        december = datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp()
+        for released in ("2026-12-01T17:00:00Z", "2026-12-01", None, "2017-12-09T17:00:00Z"):
+            with self.subTest(release_date=released):
+                body = self._file({}, {"url": "/movies/1019622/x", "release_date": released})
+                [record] = await self._read(MOVIES, movie_release=body)
+                self.assertEqual((record.media, record.date_only, record.air_ts),
+                                 (Media.MOVIE, True, december))
+
+    async def test_a_summer_film_is_on_its_own_day_too(self):
+        """Midnight there is four o'clock UTC in summer and five in winter."""
+        body = self._file({"date": "2026-07-01T04:00:00Z"}, {"url": "/movies/1019622/x"})
+        [record] = await self._read(MOVIES, date(2026, 7, 1), movie_release=body)
+        self.assertEqual(record.air_ts, datetime(2026, 7, 1, tzinfo=timezone.utc).timestamp())
+
+    async def test_an_anime_film_is_still_a_film(self):
+        body = self._file({}, {"anime_type": "movie", "url": "/anime/1019622/x"})
+        [record] = await self._read(MOVIES, anime=body)
+        self.assertEqual(record.media, Media.MOVIE)
+        self.assertEqual(await self._read(SHOWS, anime=body), [])
+
+    async def test_a_special_is_listed_and_premieres_nothing(self):
+        """Trakt's specials are on All Episodes alone, and so are Simkl's."""
+        special = {"episode": {"season": 0, "episode": 1}}
+        for kind, title in (("tv", {}), ("anime", {"anime_type": "tv"})):
+            body = self._file(special, title)
+            with self.subTest(kind=kind):
+                [record] = await self._read(SHOWS, **{kind: body})
+                self.assertEqual((record.season, record.episode_number), (0, 1))
+                self.assertEqual(await self._read(PREMIERES, **{kind: body}), [])
+                self.assertEqual(await self._read(SHOWS_NEW, **{kind: body}), [])
+
+    async def test_an_earlier_special_does_not_hide_an_animes_first_episode(self):
+        body = self._file({"episode": {"season": 0, "episode": 1}}, {"anime_type": "tv"})
+        body["calendar"].append({"simkl_id": 1019622, "date": "2026-12-03T15:00:00Z",
+                                 "episode": {"episode": 1}})
+        [record] = await self._read(SHOWS_NEW, anime=body)
+        self.assertIsNone(record.season)
+
+    async def test_an_entry_not_saying_whether_its_time_is_known_is_read(self):
+        """Older months leave `has_time` out."""
+        body = self._file({"episode": {"season": 1, "episode": 1}}, {})
+        del body["calendar"][0]["has_time"]
+        self.assertEqual(len(await self._read(SHOWS, tv=body)), 1)
+
+    async def test_an_entry_whose_title_is_missing_costs_only_itself(self):
+        body = self._file({"episode": {"season": 1, "episode": 1}}, {})
+        body["calendar"].append({**body["calendar"][0], "simkl_id": 5})
+        self.assertEqual([r.id for r in await self._read(SHOWS, tv=body)], ["1019622"])
+
+    async def test_an_answer_of_another_shape_is_a_failure_and_never_an_empty_month(self):
+        """An empty month is stored as fact and takes the month's listings off."""
+        url = simkl_calendar._archive_url(2026, 12, "tv.json")
+        listing = {"simkl_id": 1, "date": "2026-12-01T05:00:00Z"}
+        for body in ([], [listing], {}, {"calendar": []}, {"metadata": {}}, None, "x",
+                     {"calendar": {}, "metadata": {}}, {"calendar": [], "metadata": []},
+                     {"calendar": [listing], "metadata": {}}):
+            with self.subTest(body=body):
+                await self._refused(url, body)
+                self.assertEqual(await cache.source_file_validator(
+                    simkl_calendar._validator_key(url, "shows")), ("", ""),
+                    "a refused answer's version was remembered as read")
+
+    async def test_the_old_files_answer_for_the_months_v2_does_not_reach(self):
+        """v2 starts at July 2024 and answers 404 before it, which reads as a
+        month nothing aired in."""
+        self.assertEqual(simkl_calendar._archive_url(2024, 7, "tv.json"),
+                         "https://data.simkl.in/calendar/v2/2024/7/tv.json")
+        self.assertEqual(simkl_calendar._archive_url(2024, 6, "tv.json"),
+                         "https://data.simkl.in/calendar/2024/6/tv.json")
+        entry = _tv_entry(when="2024-06-03T20:00:00-04:00")
+        records = await self._read(SHOWS, date(2024, 6, 3), tv=[entry], anime=[])
+        self.assertEqual([r.title for r in records], ["A Show"])
+        await self._refused(simkl_calendar._archive_url(2024, 6, "tv.json"), _v2([entry]))
 
 
 if __name__ == "__main__":  # pragma: no cover

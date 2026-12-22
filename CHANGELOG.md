@@ -2,7 +2,17 @@
 
 All notable changes to this project are documented here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
-## 🏷️ [1.3.2] - Unreleased
+## 🏷️ [1.3.3] - 2026-12-22
+
+### Fixed
+- 📅 **Simkl's calendar keeps updating after 1 February 2027.** Simkl moved its calendar to new files and stops updating the old ones that day. The old files would still have loaded, so new shows would have quietly stopped appearing. Upgrade before then.
+- 🎬 **Specials that Simkl lists now appear on All Episodes.** They are never shown as premieres.
+- 🛟 **An answer from Simkl's calendar that the app can't read no longer empties the month.** What was already there stays, and the app tries again later.
+- 👀 **The tracker no longer asks about dozens of shows you watched years ago.** Trakt had been giving old history entries new ids, and each looked like something just watched. They are recognised now, and the tracker only asks about adding a season you watched in the last 30 days. Old questions already waiting are cleared.
+- 🏷️ **Those questions name the show** instead of saying "You watched Something".
+- ✋ **Pressing ✗ twice on a question no longer silences that season for good.**
+
+## 🏷️ [1.3.2] - 2026-12-11
 
 ### Added
 - 🪪 **Sign in with your own identity provider (OpenID Connect)** — Authentik, Keycloak, Authelia, Pocket ID or any standards-compliant provider. Set it up under Settings > Single sign-on; Test connection checks it before you save. It can let anybody the provider signs in have an account (optionally only members of one group), make members of an administrator group administrators, sign out at the provider too, and sign people out here when their session ends at the provider (back-channel logout) or their account is disabled there. An existing account can link it from the account page, which can also send people to the provider's own page for their sign-in options (set **Account page URL**). See "Single sign-on (OpenID Connect)" in the README.
@@ -16,9 +26,6 @@ All notable changes to this project are documented here. Format loosely follows 
 - 🔐 **The recovery screen for a wrong key first suggests the likely slip** — a key changed without the old one kept as `ENCRYPTION_KEY_PREVIOUS` — before offering the reset.
 
 ### Fixed
-- 👀 **The tracker no longer asks about dozens of shows you watched years ago.** Trakt had been giving old history entries new ids, and each looked like something just watched. They are recognised now, and the tracker only asks about adding a season you watched in the last 30 days. Old questions already waiting are cleared.
-- 🏷️ **Those questions name the show** instead of saying "You watched Something".
-- ✋ **Pressing ✗ twice on a question no longer silences that season for good.**
 - 🛡️ **Signing in with Simkl now checks that the answer came from Simkl** (the `iss` Simkl sends back), as Simkl's documentation asks.
 - 🛡️ **Signing in now ends the session the browser was already holding**, whichever way you sign in, so a copy of the old session cookie stops working.
 - 🛡️ **Connecting Trakt or Simkl to your account can no longer be started by another website**, which together with a forged sign-in at the service could have connected someone else's account to yours.

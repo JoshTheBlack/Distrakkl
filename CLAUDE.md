@@ -1474,8 +1474,9 @@ between rendering a chip and reading it back.
 **A source's calendar records may arrive incomplete, and `simkl_titles` is the
 one place that completes them.** The schema is `app/db.py`'s like every other
 table's, but what goes into it, the read-time overlay and the background drain
-are all `app/calendar/enrich.py`'s; Simkl's CDN calendar carries no
-genres, network, country, certification, runtime, status or overview, so its
+are all `app/calendar/enrich.py`'s; `app/providers/simkl/
+calendar.py` takes no genres, network, country, certification, runtime, status or
+overview from Simkl's CDN files (v2 carries some, never all), so its
 Records land with `enriched=False` and are filled in afterwards. Nothing on the
 fill path may do that lookup inline — a busy window names hundreds of titles
 against a 10 GET/second ceiling — and a record the overlay cannot answer for is

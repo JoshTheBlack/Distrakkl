@@ -1,11 +1,13 @@
 """Simkl calendar enrichment: the background drain that fills in the fields
-Simkl's calendar CDN files never carry (genres, network, country,
+nothing takes from Simkl's calendar CDN files (genres, network, country,
 certification, runtime, status, overview), and the write-time application of
 what it found.
 
 WHY THIS EXISTS. app/providers/simkl/calendar.py's Records arrive with every one
-of those fields at its default and `enriched=False` — the calendar CDN files
-simply do not carry them at all, verified against the live files. Doing the
+of those fields at its default and `enriched=False`: the old calendar files do
+not carry them, and v2's carry some (genres, network, country, runtime, status)
+but no certification and no overview, so the lookup is needed either way and
+stays the one place they come from. Doing the
 lookup inline, on the fill or the read path, does not scale: a busy window can
 reference several hundred distinct titles and Simkl's rate ceiling is 10
 GET/second, so a viewer loading a month would wait on it. Instead:
@@ -602,8 +604,8 @@ def _apply(record: Record, fields: dict[str, Any]) -> None:
     record.runtime = value["runtime"]
     record.status = value["status"]
     record.overview = value["overview"]
-    # THE THREE THE CALENDAR FILES NEVER CARRY AND THE CARD ALREADY DRAWS. Simkl's
-    # calendar CDN entries have no language, no year and no rating at all, so a
+    # THREE MORE THE CALENDAR READ DOES NOT GIVE AND THE CARD ALREADY DRAWS. A
+    # Record built from Simkl's calendar files has no language, year or rating, so a
     # Simkl card showed none of them — the fields were there and nothing filled
     # them in. Each stays at its own default when the payload has no answer.
     record.language = value["language"]

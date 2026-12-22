@@ -261,8 +261,8 @@ class _SimklProvider:
     source = Source.SIMKL
     label = "Simkl"
     capabilities = Capabilities(
-        # 'shows/finales' is not PUBLISHED — nothing in Simkl's calendar or
-        # catalog flags a season or series finale — so it is DRAWN (below).
+        # 'shows/finales' is not PUBLISHED — calendar.py does not read the
+        # finale mark Simkl's v2 files carry — so it is DRAWN (below).
         # The four here are what the CDN archive answers; see
         # app/providers/simkl/calendar.py for the derivation each one uses.
         endpoints=frozenset({"shows/new", "shows/premieres", "shows", "movies"}),

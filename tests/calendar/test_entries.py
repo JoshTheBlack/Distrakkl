@@ -513,14 +513,13 @@ class ASiblingEndpointStillGetsItsRowsTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         db.close_thread_connection()
 
-    ENTRY = {"title": "A Show", "poster": "19/a", "date": "2026-07-08T20:00:00-04:00",
-             "release_date": "2026-07-08",
-             "ids": {"simkl_id": 1, "slug": "a-show", "tmdb": "111"},
-             "url": "https://simkl.com/tv/1/a-show",
-             "episode": {"season": 1, "episode": 1}}
+    FILE = {"calendar": [{"simkl_id": 1, "date": "2026-07-09T00:00:00Z", "has_time": True,
+                          "episode": {"season": 1, "episode": 1}}],
+            "metadata": {"1": {"title": "A Show", "poster": "19/a", "url": "/tv/1/a-show",
+                               "ids": {"simkl_id": 1, "slug": "a-show", "tmdb": "111"}}}}
 
     def _client(self):
-        entry = self.ENTRY
+        listed = self.FILE
 
         class _Resp:
             def __init__(self, data=None, status=200, headers=None):
@@ -537,7 +536,7 @@ class ASiblingEndpointStillGetsItsRowsTests(unittest.IsolatedAsyncioTestCase):
                 if (headers or {}).get("If-None-Match"):
                     self.conditional += 1
                     return _Resp(status=304)
-                return _Resp([entry] if "tv.json" in url else [],
+                return _Resp(listed if "tv.json" in url else {"calendar": [], "metadata": {}},
                              headers={"ETag": '"v1"'})
 
         return _Client()
