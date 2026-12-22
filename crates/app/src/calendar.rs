@@ -10,6 +10,7 @@ use crate::{
 use distrakkl_rules::{
     day,
     filter::{Facts as Seen, Filter, Why},
+    ics,
     text::sort_key,
 };
 use distrakkl_store::{Stmt, Val, vals};
@@ -127,13 +128,9 @@ pub fn as_date<S: serde::Serializer>(d: &i64, s: S) -> Result<S::Ok, S::Error> {
 }
 
 impl Card {
-    /// Such as `S03E01`, or `S03E01–10` for a whole season at once.
+    /// Which episodes, or how a film is released.
     pub fn code(&self) -> String {
-        if self.movie {
-            return self.release.into();
-        }
-        let first = format!("S{:02}E{:02}", self.season, self.first);
-        if self.episodes > 1 { format!("{first}–{:02}", self.last) } else { first }
+        if self.movie { self.release.into() } else { ics::numbers(self.season, self.first, self.last, self.episodes) }
     }
 
     /// What is special about it, if anything.
@@ -173,10 +170,11 @@ pub struct Marks {
 
 impl Marks {
     pub fn of(&self, title: i64) -> Mark {
-        if self.watching.contains(&title) {
-            Mark::Watching
-        } else if self.hidden.contains(&title) {
+        // Something hidden can still be on Distrakt, which hiding never changes.
+        if self.hidden.contains(&title) {
             Mark::Hidden
+        } else if self.watching.contains(&title) {
+            Mark::Watching
         } else {
             Mark::None
         }
@@ -195,6 +193,10 @@ impl App {
             };
         }
         Ok(m)
+    }
+
+    pub async fn mark_of(&self, person: i64, title: i64) -> Res<Mark> {
+        Ok(self.marks(person).await?.of(title))
     }
 
     fn region(&self) -> String {

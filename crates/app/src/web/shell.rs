@@ -18,11 +18,8 @@ pub enum At {
     Elsewhere,
 }
 
-fn document(title: &str, csrf: &str, scripts: bool, body: Html) -> Html {
+fn head(title: &str, csrf: &str) -> Html {
     html! {
-        (DOCTYPE)
-        html lang="en" {
-            head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 meta name="theme-color" content="#0a0c10";
@@ -31,15 +28,14 @@ fn document(title: &str, csrf: &str, scripts: bool, body: Html) -> Html {
                 title { (title) " · Distrakkl" }
                 link rel="icon" href=(assets::url("icon.svg"));
                 link rel="stylesheet" href=(assets::url("app.css"));
-                @if scripts {
-                    script defer src=(assets::url("htmx.js")) {}
-                    script defer src=(assets::url("sortable.js")) {}
-                    script defer src=(assets::url("app.js")) {}
-                }
-            }
-            body { (body) }
-        }
+                script defer src=(assets::url("htmx.js")) {}
+                script defer src=(assets::url("sortable.js")) {}
+                script defer src=(assets::url("app.js")) {}
     }
+}
+
+fn document(title: &str, csrf: &str, body: Html) -> Html {
+    html! { (DOCTYPE) html lang="en" { head { (head(title, csrf)) } body { (body) } } }
 }
 
 pub fn page(app: &App, u: &User, title: &str, at: At, width: &str, body: Html) -> Html {
@@ -47,7 +43,6 @@ pub fn page(app: &App, u: &User, title: &str, at: At, width: &str, body: Html) -
     document(
         title,
         &u.csrf,
-        true,
         html! {
             header.top {
                 a.brand href="/" { img src=(assets::url("wordmark.svg")) alt="Distrakkl" height="34"; }
@@ -91,9 +86,32 @@ fn outside(title: &str, body: Html) -> Html {
     document(
         title,
         "",
-        true,
         html! { main.narrow.stack { a.brand href="/" { img src=(assets::url("wordmark.svg")) alt="Distrakkl" height="34"; } div.panel.stack { (body) } } div id="notices" role="status" {} },
     )
+}
+
+/// A page for anyone, with what other sites need to show a preview of it.
+pub fn public(title: &str, about: &str, picture: Option<&str>, address: &str, body: Html) -> Html {
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            head {
+                (head(title, ""))
+                meta name="robots" content="noindex";
+                meta property="og:title" content=(title);
+                meta property="og:description" content=(about);
+                meta property="og:url" content=(address);
+                meta property="og:site_name" content="Distrakkl";
+                @if let Some(p) = picture { meta property="og:image" content=(p); }
+            }
+            body {
+                header.top { a.brand href="/" { img src=(assets::url("wordmark.svg")) alt="Distrakkl" height="34"; } }
+                main { (body) }
+                dialog id="panel" aria-label="Details" {}
+                div id="notices" role="status" {}
+            }
+        }
+    }
 }
 
 /// One short message on its own page. Parts of pages that fail show the same text as a notice.

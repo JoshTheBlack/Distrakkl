@@ -41,6 +41,16 @@ pub fn month_name(month: i64) -> String {
     format!("{:04}-{:02}", month.div_euclid(12), month.rem_euclid(12) + 1)
 }
 
+/// `October 2026`.
+pub fn month_label(month: i64) -> String {
+    format!("{} {}", MONTHS[month.rem_euclid(12) as usize], month.div_euclid(12))
+}
+
+/// The first moment of a day in `zone`.
+pub fn begins(day: i64, zone: &TimeZone) -> i64 {
+    date(day).to_zoned_datetime(zone.clone()).map_or(day * 86_400, |z| z.timestamp().as_second())
+}
+
 pub fn parse_month(s: &str) -> Option<i64> {
     let (y, m) = s.split_once('-')?;
     let (y, m): (i64, i64) = (y.parse().ok()?, m.parse().ok()?);

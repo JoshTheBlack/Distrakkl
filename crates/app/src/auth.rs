@@ -63,7 +63,7 @@ impl User {
     }
 }
 
-const PERSON: &str = "p.id, p.name, p.admin, p.zone, p.picture, p.prefs, p.disabled";
+pub const PERSON: &str = "p.id, p.name, p.admin, p.zone, p.picture, p.prefs, p.disabled";
 
 fn user(r: &Row, at: usize) -> User {
     let zone = r.text(at + 3);
@@ -168,7 +168,7 @@ pub struct Ticket {
     pub name: String,
 }
 
-type Cookie = (HeaderName, String);
+pub type Cookie = (HeaderName, String);
 
 /// The secret of a new one-time link, and the link.
 pub fn ticket_for(cfg: &crate::config::Config) -> (String, String) {
@@ -407,6 +407,10 @@ impl App {
     }
 
     /// The secret that names the session a request belongs to.
+    pub async fn user(&self, id: i64) -> Res<Option<User>> {
+        Ok(self.db.row(&format!("SELECT {PERSON} FROM person p WHERE p.id = ?"), &vals![id]).await?.map(|r| user(&r, 0)))
+    }
+
     pub fn session_secret(&self, headers: &HeaderMap) -> Option<String> {
         cookie(headers, self.session_cookie())
     }
@@ -415,7 +419,7 @@ impl App {
         if self.cfg.https() { "__Host-login" } else { "login" }
     }
 
-    fn set_cookie(&self, name: &str, value: &str, age: i64) -> Cookie {
+    pub fn set_cookie(&self, name: &str, value: &str, age: i64) -> Cookie {
         let secure = if self.cfg.https() { "; Secure" } else { "" };
         (header::SET_COOKIE, format!("{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={age}{secure}"))
     }

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Builds the app and runs it at http://localhost:8090 with the data folder /target/run/$1.
+# With OLD_ENV set to the previous version's .env, its key is passed on without being printed, so
+# that an app.db placed in that folder can be brought over. Further arguments go to docker run.
+set -e
+name=${1:?a name for the data folder}; shift
+if [ -n "$OLD_ENV" ]; then ENCRYPTION_KEY=$(sed -n 's/^ENCRYPTION_KEY=//p' "$OLD_ENV" | tr -d '"\r'\'); else ENCRYPTION_KEY=only-for-trying-things-on-this-machine; fi
+export ENCRYPTION_KEY MSYS_NO_PATHCONV=1
+docker exec -e RUST_BACKTRACE=0 d2-build sh -c "cargo build --profile quick -p distrakkl 2>&1 | grep -E '^(error|warning: unused)' -A9; mkdir -p /target/run/$name; test -x /target/quick/distrakkl"
+docker rm -f d2-app >/dev/null 2>&1 || true
+docker run -d --name d2-app --network d2-dev -p 127.0.0.1:8090:8080 -v d2-target:/target -w /tmp \
+  -e ENCRYPTION_KEY -e APP_URL="${APP_URL:-http://localhost:8090}" -e DATA_DIR="/target/run/$name" "$@" \
+  distrakkl-dev /target/quick/distrakkl >/dev/null
+sleep "${WAIT:-2}"; docker logs d2-app 2>&1 | tail -25

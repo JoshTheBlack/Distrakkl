@@ -200,8 +200,9 @@ pub const TABLES: &[Table] = &[
     // --- calendar ---
     table("hidden", "person, title", &[("person", Int), ("title", Int), ("created", Int)]),
     table("view", "id", &[("id", Int), ("person", Int), ("name", Text), ("query", Text), ("position", Int)]).index(&["person"]),
-    table("share", "id", &[("id", Int), ("hash", Key), ("person", Int), ("query", Text), ("picks", Text), ("created", Int)])
-        .unique(&["hash"])
+    // Not secret: its owner has to be able to see it again, and gives it to others.
+    table("share", "id", &[("id", Int), ("path", Key), ("person", Int), ("query", Text), ("picks", Text), ("created", Int)])
+        .unique(&["path"])
         .index(&["person"]),
     // --- Distrakt ---
     table(
@@ -210,11 +211,7 @@ pub const TABLES: &[Table] = &[
         &[("person", Int), ("title", Int), ("season", Int), ("number", Int), ("at", Int), ("service", Key), ("ref", Key)],
     ),
     // The seasons someone is following.
-    table(
-        "tracked",
-        "person, title, season",
-        &[("person", Int), ("title", Int), ("season", Int), ("added", Int), ("state", Key), ("version", Int)],
-    ),
+    table("tracked", "person, title, season", &[("person", Int), ("title", Int), ("season", Int), ("added", Int), ("state", Key)]),
     table("to_watch", "person, title", &[("person", Int), ("title", Int), ("added", Int)]),
     // One line of one month's posts. Months are numbered year * 12 + month - 1.
     table(

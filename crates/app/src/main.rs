@@ -3,18 +3,24 @@ mod auth;
 mod calendar;
 mod config;
 mod crypto;
+mod distrakt;
 mod error;
 mod facts;
+mod feeds;
+mod history;
 mod ids;
 mod images;
 mod import;
 mod invite;
 mod jobs;
+mod links;
+mod lookup;
 mod net;
 mod passkey;
 mod people;
 mod pictures;
 mod settings;
+mod shares;
 mod sources;
 mod storage;
 mod titles;
@@ -30,7 +36,7 @@ use config::Config;
 use crypto::Vault;
 use distrakkl_store::Db;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex as SyncMutex, RwLock},
     time::Duration,
@@ -55,6 +61,12 @@ pub struct App {
     pub storing: Mutex<()>,
     /// Tells the background work to look again at once.
     pub wake: tokio::sync::Notify,
+    /// Held while a login at a service is renewed.
+    pub renewing: Mutex<()>,
+    /// Simkl wants one request at a time.
+    pub simkl_turn: Mutex<()>,
+    /// Whose history is being read right now, and from where.
+    pub busy: SyncMutex<HashSet<(i64, links::Service)>>,
     provider: Mutex<Option<auth::Provider>>,
     recheck: Mutex<()>,
     guessing: Mutex<()>,
@@ -169,6 +181,9 @@ async fn run() -> Result<(), String> {
         paces: Default::default(),
         storing: Default::default(),
         wake: Default::default(),
+        renewing: Default::default(),
+        simkl_turn: Default::default(),
+        busy: Default::default(),
         provider: Default::default(),
         recheck: Default::default(),
         guessing: Default::default(),

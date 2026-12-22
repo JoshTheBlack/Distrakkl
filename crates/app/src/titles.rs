@@ -6,7 +6,7 @@
 use crate::{
     App,
     error::Res,
-    facts::{home_zone, source},
+    facts::{home_zone, only_a_day, source},
     ids::{self, now},
     settings::words,
 };
@@ -101,6 +101,10 @@ struct Kept {
 fn settle(old: Option<&Kept>, new: &Airing, from: i64, zone: &TimeZone, listed: i64) -> Option<Kept> {
     let there = |at: i64| day::of_moment(at, zone);
     let near = |a: i64, b: i64| (a - b).abs() <= 1;
+    let mut new = new.clone();
+    if let Some(at) = new.at.filter(|at| only_a_day(*at, zone)) {
+        (new.at, new.day) = (None, new.day.or(Some(there(at))));
+    }
     let mut k = match old {
         Some(k) => k.clone(),
         None => Kept { day: 0, at: None, finale: 0, name: String::new(), runtime: None, source: from, listed },

@@ -3,7 +3,12 @@
 pub mod account;
 pub mod admin;
 pub mod assets;
+pub mod calendar;
+pub mod distrakt;
+pub mod names;
+pub mod share;
 pub mod shell;
+pub mod title;
 
 use crate::{App, api, auth, error::Fail};
 use axum::{
@@ -20,6 +25,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/", get(|| async { Redirect::to("/calendar") }))
         .merge(account::routes())
         .merge(admin::routes())
+        .merge(calendar::routes())
+        .merge(title::routes())
+        .merge(distrakt::routes())
+        .merge(share::routes())
         .route("/login", get(auth::login_page))
         .route("/logout", post(auth::logout))
         .route("/welcome", get(auth::welcome).post(auth::welcome_done))

@@ -8,7 +8,7 @@
 
 use crate::{
     crypto::{self, Vault},
-    facts::{home_zone, source, status},
+    facts::{home_zone, only_a_day, source, status},
     ids, passkey,
 };
 use aws_lc_rs::{
@@ -334,8 +334,10 @@ fn airings(c: &Connection, b: &mut Batch, names: &Names, countries: &HashMap<i64
         };
         let at = timed("trakt").or_else(|| full("trakt")).map(|t| (t, source::TRAKT));
         let at = at.or_else(|| timed("simkl").filter(|t| !a_guess(*t)).map(|t| (t, source::SIMKL)));
+        let whole_day = at.map(|a| a.0).filter(|t| only_a_day(*t, zone)).map(|t| day::of_moment(t, zone));
+        let at = at.filter(|_| whole_day.is_none());
         let there = at.map(|(t, _)| day::of_moment(t, zone));
-        let said = best(dated).or_else(|| timed("simkl").map(|t| day::of_moment(t, zone)));
+        let said = best(dated).or(whole_day).or_else(|| timed("simkl").map(|t| day::of_moment(t, zone)));
         // A day more than one away from a known time belongs to an older schedule.
         let Some(on) = said.filter(|d| there.is_none_or(|t| (t - d).abs() <= 1)).or(there) else { return Ok(()) };
         if !seen.insert((id, season, number)) {
@@ -387,8 +389,9 @@ fn people(c: &Connection, b: &mut Batch, report: &mut Report, vault: &Vault, key
         linked.insert(n(r, "user_id"));
         Ok(())
     })?;
-    let sql = "SELECT u.*, p.endpoint, p.tv_genres, p.tv_languages, p.tv_countries, p.tv_missing, p.network_filter_json, d.network_emojis_json, d.default_network_emoji
-        FROM users u LEFT JOIN user_prefs p ON p.user_id = u.id LEFT JOIN distrakt_prefs d ON d.user_id = u.id";
+    let sql = "SELECT u.*, p.endpoint, p.tv_genres, p.tv_languages, p.tv_countries, p.tv_missing, p.network_filter_json, d.network_emojis_json, d.default_network_emoji,
+        CASE COALESCE(l.post_link_kind, l.preferred_kind) WHEN 'token' THEN 's/' || l.token WHEN 'username' THEN 'u/' || lower(u.username) WHEN 'slug' THEN 'c/' || lower(l.custom_slug) END AS post_link
+        FROM users u LEFT JOIN share_links l ON l.user_id = u.id LEFT JOIN user_prefs p ON p.user_id = u.id LEFT JOIN distrakt_prefs d ON d.user_id = u.id";
     each(c, sql, |r| {
         let id = n(r, "id");
         let handle = s(r, "username");
@@ -412,6 +415,7 @@ fn people(c: &Connection, b: &mut Batch, report: &mut Report, vault: &Vault, key
             "filter": filter,
             "emoji": j(r, "network_emojis_json"),
             "default_emoji": Some(s(r, "default_network_emoji")).filter(|v| !v.is_empty()).unwrap_or(":tv:".into()),
+            "link": s(r, "post_link"),
         });
         // Someone who already signs in through the provider never needs the old password again.
         let password = Some(s(r, "password_hash")).filter(|v| !v.is_empty() && !linked.contains(&id));
@@ -501,7 +505,7 @@ fn people(c: &Connection, b: &mut Batch, report: &mut Report, vault: &Vault, key
     })
 }
 
-/// Addresses people have already given out keep working. Each is kept as a hash of its path.
+/// Addresses people have already given out keep working.
 fn shares(c: &Connection, b: &mut Batch) -> Res<()> {
     let sql = "SELECT l.*, lower(u.username) AS handle FROM share_links l JOIN users u ON u.id = l.user_id";
     let mut seen = HashSet::new();
@@ -510,9 +514,9 @@ fn shares(c: &Connection, b: &mut Batch) -> Res<()> {
         for (on, path, name) in [("enabled_token", "s", "token"), ("enabled_username", "u", "handle"), ("enabled_slug", "c", "custom_slug")]
         {
             let name = s(r, name);
-            let hash = crypto::hash(&format!("{path}/{name}"));
-            if n(r, on) == Some(1) && !name.is_empty() && seen.insert(hash.clone()) {
-                b.add("share", vals![ids::next(), hash, person, "", "", n(r, "created_at").unwrap_or(0)]);
+            let path = format!("{path}/{name}");
+            if n(r, on) == Some(1) && !name.is_empty() && seen.insert(path.clone()) {
+                b.add("share", vals![ids::next(), path, person, "", "", n(r, "created_at").unwrap_or(0)]);
             }
         }
         Ok(())
@@ -554,7 +558,18 @@ fn tracker(c: &Connection, b: &mut Batch, report: &mut Report, names: &Names) ->
         let row = (n(r, "user_id"), t, n(r, "season").unwrap_or(0), n(r, "number").unwrap_or(0), n(r, "watched_at").unwrap_or(0));
         // The same viewing reported by two services at the same second is one viewing.
         if seen.insert(row) {
-            b.add("play", vals![row.0, row.1, row.2, row.3, row.4, s(r, "source"), s(r, "play_id")]);
+            b.add(
+                "play",
+                vals![
+                    row.0,
+                    row.1,
+                    row.2,
+                    row.3,
+                    row.4,
+                    if s(r, "source") == "local" { "here".into() } else { s(r, "source") },
+                    s(r, "play_id")
+                ],
+            );
         }
         Ok(())
     })?;
@@ -566,8 +581,9 @@ fn tracker(c: &Connection, b: &mut Batch, report: &mut Report, names: &Names) ->
             return Ok(());
         };
         let season = n(r, "season").unwrap_or(1);
-        if seen.insert((n(r, "user_id"), t, season)) {
-            b.add("tracked", vals![n(r, "user_id"), t, season, n(r, "created_at").unwrap_or(0), "watching", 1]);
+        // Specials have no end, so they could never be finished.
+        if season > 0 && seen.insert((n(r, "user_id"), t, season)) {
+            b.add("tracked", vals![n(r, "user_id"), t, season, n(r, "created_at").unwrap_or(0), "watching"]);
         }
         Ok(())
     })?;

@@ -87,7 +87,7 @@ dialog::backdrop { background: rgb(4 5 8 / .75); }
 .day.today > h2 { color: var(--gold); }
 .cards { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); }
 .card { display: grid; grid-template-columns: 84px minmax(0, 1fr); background: var(--card); border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; min-height: 126px; position: relative; }
-.card.mine { border-color: var(--gold); } .card.hid { opacity: .5; }
+.card:has(.w.on) { border-color: var(--gold); } .card.hid { opacity: .5; }
 .poster { width: 84px; height: 126px; object-fit: cover; background: var(--raised); } a.poster:hover { text-decoration: none; }
 .poster.none { display: grid; place-items: center; text-align: center; color: var(--faint); font-size: .72rem; padding: 6px; overflow-wrap: anywhere; }
 .card .in { padding: 9px 11px 38px; display: grid; gap: 2px; align-content: start; }
@@ -96,6 +96,8 @@ dialog::backdrop { background: rgb(4 5 8 / .75); }
 .month { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; }
 .month a, .month div { min-height: 84px; padding: 10px; border-radius: var(--r); background: var(--card); border: 1px solid var(--line); color: var(--text); display: grid; align-content: space-between; }
 .month a.today { border-color: var(--gold); } .month .off { opacity: .35; } .month h3 { color: var(--faint); font-size: .8rem; text-align: center; }
+.moves { margin: 14px 0 10px; } .week { margin-bottom: 10px; } .filterbar { margin-bottom: 8px; } .filterbar > .stack { margin-top: 12px; } .filters > details { padding: 10px 14px; } .filters .chips { max-height: 260px; overflow: auto; }
+.filters > details[open] { grid-column: 1 / -1; } input.short { width: 180px; }
 .filters { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; } .chips label { display: inline-flex; align-items: center; gap: 6px; background: var(--raised); border: 1px solid var(--line); border-radius: 99px; padding: 4px 12px; color: var(--text); cursor: pointer; }
 .chips label:has(:checked) { border-color: var(--gold); color: var(--gold); }
@@ -105,9 +107,17 @@ dialog::backdrop { background: rgb(4 5 8 / .75); }
 @media (max-width: 620px) { .title-top { grid-template-columns: 100px minmax(0, 1fr); gap: 12px; } .title-top .poster { width: 100px; height: 150px; } }
 .eps { display: grid; } .eps li { display: grid; grid-template-columns: 62px minmax(0, 1fr) auto; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--line); align-items: center; }
 
+.tags { gap: 5px; } .marks .acts { display: flex; gap: 6px; }
+.cast { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); margin-top: 10px; } .cast li { display: grid; align-content: start; font-size: .82rem; }
+.video { width: 100%; aspect-ratio: 16 / 9; border: 0; border-radius: var(--r); margin: 10px 0; }
+
 /* --- tracker --- */
 .lines li { display: flex; gap: 10px; align-items: center; padding: 6px 4px; border-bottom: 1px solid var(--line); }
 .lines .poster { width: 34px; height: 51px; border-radius: 4px; flex: none; }
+.lines .poster.none { font-size: 0; }
+/* A long list is easier to take in side by side than as one column. */
+.cols > .panel:has(.lines > li:nth-child(16)) { grid-column: 1 / -1; } .cols > .panel:has(.lines > li:nth-child(16)) .lines { columns: 340px; column-gap: 24px; } .lines li { break-inside: avoid; }
+.count { gap: 4px 10px; } .post { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 70vh; overflow: auto; } .emoji { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); } .preview { position: sticky; top: 72px; }
 .bar { height: 5px; border-radius: 9px; background: var(--raised); overflow: hidden; min-width: 70px; } .bar i { display: block; height: 100%; background: var(--gold); }
 progress { appearance: none; height: 5px; width: 90px; border: 0; border-radius: 9px; overflow: hidden; background: var(--raised); }
 progress::-webkit-progress-bar { background: var(--raised); } progress::-webkit-progress-value { background: var(--gold); } progress::-moz-progress-bar { background: var(--gold); }

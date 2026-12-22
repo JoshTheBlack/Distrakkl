@@ -1,6 +1,6 @@
 //! Calendar feeds, in the format Google Calendar and others subscribe to (RFC 5545).
 
-use crate::{day, text::sort_key};
+use crate::day;
 use jiff::Timestamp;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -16,47 +16,21 @@ pub struct Entry {
     pub link: String,
 }
 
-pub struct Episode {
-    pub title_id: i64,
-    pub title: String,
-    pub season: i64,
-    pub number: i64,
-    pub name: String,
-    pub day: i64,
-    pub at: Option<i64>,
-    pub minutes: Option<i64>,
-    pub network: String,
+/// Which episodes an entry is about: `S03E01`, `S03, episodes 1–10` or `S03, 2 episodes`.
+pub fn numbers(season: i64, first: i64, last: i64, count: i64) -> String {
+    if count <= 1 {
+        format!("S{season:02}E{first:02}")
+    } else if last - first == count - 1 {
+        format!("S{season:02}, episodes {first}–{last}")
+    } else {
+        format!("S{season:02}, {count} episodes")
+    }
 }
 
-/// One entry for each show and season on each day, so that a whole season landing at once is one
-/// entry and not ten.
-pub fn entries(mut episodes: Vec<Episode>, link: &dyn Fn(i64) -> String) -> Vec<Entry> {
-    episodes.sort_by_cached_key(|e| (e.day, sort_key(&e.title), e.title_id, e.season, e.number));
-    episodes
-        .chunk_by(|a, b| (a.day, a.title_id, a.season) == (b.day, b.title_id, b.season))
-        .map(|group| {
-            let (first, last) = (&group[0], &group[group.len() - 1]);
-            let numbers = if group.len() == 1 {
-                format!("S{:02}E{:02}", first.season, first.number)
-            } else if last.number - first.number == group.len() as i64 - 1 {
-                format!("S{:02}, episodes {}–{}", first.season, first.number, last.number)
-            } else {
-                format!("S{:02}, {} episodes", first.season, group.len())
-            };
-            let name = if group.len() == 1 { first.name.trim() } else { "" };
-            let notes = [first.network.trim(), name].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
-            Entry {
-                key: format!("{}-{}-{}", first.title_id, first.season, first.number),
-                title: format!("{} {numbers}", first.title),
-                day: first.day,
-                at: group.iter().filter_map(|e| e.at).min(),
-                // Episodes shown back to back fill the evening; a whole season doesn't fill ten hours.
-                minutes: (first.minutes.unwrap_or(30) * (group.len() as i64).min(2)).clamp(5, 240),
-                notes,
-                link: link(first.title_id),
-            }
-        })
-        .collect()
+/// How long to show an entry for. Episodes shown back to back fill the evening; a whole season
+/// arriving at once doesn't fill ten hours.
+pub fn minutes(each: Option<i64>, count: i64) -> i64 {
+    (each.unwrap_or(30) * count.min(2)).clamp(5, 240)
 }
 
 /// `now` stamps the file. `host` makes the entries' names unique in the world.
@@ -141,33 +115,17 @@ fn fold(out: &mut String, s: &str) {
 mod tests {
     use super::*;
 
-    fn ep(number: i64, on: i64, at: Option<i64>) -> Episode {
-        Episode {
-            title_id: 7,
-            title: "Silo".into(),
-            season: 3,
-            number,
-            name: "Name".into(),
-            day: on,
-            at,
-            minutes: Some(50),
-            network: "Apple TV".into(),
-        }
-    }
-
     #[test]
-    fn a_season_on_one_day_is_one_entry() {
-        let e = entries((1..=10).map(|n| ep(n, 100, None)).collect(), &|id| format!("https://x/{id}"));
-        assert_eq!(e.len(), 1);
-        assert_eq!((e[0].title.as_str(), e[0].link.as_str()), ("Silo S03, episodes 1–10", "https://x/7"));
-        let e = entries(vec![ep(2, 107, None), ep(1, 100, None)], &|_| String::new());
-        assert_eq!(e.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["Silo S03E01", "Silo S03E02"]);
-        assert_eq!(entries(vec![ep(1, 100, None), ep(3, 100, None)], &|_| String::new())[0].title, "Silo S03, 2 episodes");
+    fn episodes_of_one_day_are_named_together() {
+        assert_eq!(numbers(3, 1, 1, 1), "S03E01");
+        assert_eq!(numbers(3, 1, 10, 10), "S03, episodes 1–10");
+        assert_eq!(numbers(3, 1, 3, 2), "S03, 2 episodes");
+        assert_eq!((minutes(Some(50), 1), minutes(Some(50), 10), minutes(None, 1)), (50, 100, 30));
     }
 
     #[test]
     fn timed_when_known_and_all_day_otherwise() {
-        let e = entries(vec![ep(1, 20728, Some(1_790_989_200))], &|_| String::new());
+        let e = [Entry { title: "Silo".into(), day: 20728, at: Some(1_790_989_200), minutes: 50, ..Entry::default() }];
         let timed = write("Mine", "x.example", &e, false, 0);
         assert!(timed.contains("DTSTART:20261003T010000Z\r\nDTEND:20261003T015000Z\r\n"), "{timed}");
         assert!(timed.contains("DTSTAMP:19700101T000000Z"));

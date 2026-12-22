@@ -26,6 +26,8 @@ pub struct Prefs {
     pub nitro: bool,
     /// How their posts are written. None means the way the app writes them.
     pub layout: Option<Layout>,
+    /// The shared page written under their posts, as in its address.
+    pub link: String,
     /// The introductions they've finished: calendar, distrakt, ranker.
     pub seen: BTreeSet<String>,
     /// Emails they've asked for.

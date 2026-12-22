@@ -3,18 +3,20 @@
 use super::shell::{self, At, act, ask, csrf, page};
 use crate::{
     App,
-    auth::{Posted, User, check_csrf},
+    auth::{Posted, User, check_csrf, cookie},
     error::{Fail, Res},
+    links::Service,
 };
 use axum::{
     Router,
-    extract::{Multipart, Path, State},
+    extract::{Multipart, Path, Query, State},
     http::{HeaderMap, header},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use distrakkl_rules::day;
 use maud::{Html, html};
+use serde::Deserialize;
 use std::sync::Arc;
 
 pub fn routes() -> Router<Arc<App>> {
@@ -28,6 +30,10 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/account/passkeys/remove", post(remove_passkey))
         .route("/account/sessions/end", post(end_sessions))
         .route("/account/delete", post(delete))
+        .route("/account/links", get(links))
+        .route("/account/links/start", get(start_link))
+        .route("/account/links/do", post(change_link))
+        .route("/auth/{service}/callback", get(finish_link))
         .route("/pictures/{name}", get(serve_picture))
 }
 
@@ -91,6 +97,11 @@ async fn show(State(app): State<Arc<App>>, u: User) -> Res<Html> {
                     div.row { input.grow name="label" placeholder="What to call it, such as Phone" maxlength="60" aria-label="Name for the passkey"; button data-passkey="create" { "Add a passkey" } }
                 }
                 (act(&u, "/account/sessions/end", &[], "small", "Sign out everywhere else"))
+            }
+            section.panel.stack {
+                h2 { "Your other accounts" }
+                p.dim { "Trakt and Simkl, so that Distrakt knows what you've watched." }
+                p { a.btn href="/account/links" { "Linked accounts" } }
             }
             section.panel.stack {
                 h2 { "API keys" }
@@ -180,4 +191,96 @@ async fn delete(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
 async fn serve_picture(State(app): State<Arc<App>>, Path(name): Path<String>) -> Res<Response> {
     let body = app.files.get(&name).await?.ok_or_else(|| Fail::missing("picture"))?;
     Ok(([(header::CONTENT_TYPE, "image/webp"), (header::CACHE_CONTROL, "private, max-age=31536000, immutable")], body).into_response())
+}
+
+// ---- Accounts at other services ----
+
+fn service(name: &str) -> Res<Service> {
+    Service::parse(name).ok_or_else(|| Fail::missing("service"))
+}
+
+async fn links(State(app): State<Arc<App>>, u: User) -> Res<Html> {
+    let all = app.links(u.id).await?;
+    let busy = |s: Service| app.busy.lock().unwrap_or_else(|e| e.into_inner()).contains(&(u.id, s));
+    let body = html! {
+        h1 { "Linked accounts" }
+        p { "What you've watched is read from here, at most once an hour while you're using Distrakkl. Nothing is ever changed there." }
+        @if app.cfg.rehearsal { p.panel { "This is a rehearsal copy, so linked accounts aren't used here." } }
+        @if all.is_empty() { div.panel { p { "An administrator hasn't set up Trakt or Simkl here yet." } } }
+        @for l in &all {
+            section.panel.stack {
+                h2 { (l.service.label()) }
+                @if l.linked {
+                    p {
+                        "Linked to " b { (l.name) } ". "
+                        @if busy(l.service) { "Reading your history now: " (super::calendar::number(l.plays as usize)) " plays so far." }
+                        @else if l.read > 0 { (super::calendar::number(l.plays as usize)) " plays, last read " (when(&u, l.read)) "." }
+                        @else { "Your history is read when you open Distrakt." }
+                    }
+                    @if l.broken { p.bad { (l.service.label()) " no longer accepts this login. Link it again to carry on." } a.btn.main href={ "/account/links/start?service=" (l.service.name()) } { "Link again" } }
+                    div.row {
+                        (act(&u, "/account/links/do", &[("do", "read"), ("service", l.service.name())], "small", "Read everything again"))
+                        (ask(&u, "/account/links/do", &[("do", "unlink"), ("service", l.service.name())], "Unlink", "What was read stays here. You can delete it afterwards.", "Unlink"))
+                    }
+                } @else {
+                    @if l.offered { p { a.btn.main href={ "/account/links/start?service=" (l.service.name()) } { "Link " (l.service.label()) } } }
+                    @if l.plays > 0 {
+                        p { (super::calendar::number(l.plays as usize)) " plays read from there earlier are still here." }
+                        (ask(&u, "/account/links/do", &[("do", "forget"), ("service", l.service.name())], "Delete them", "Distrakt will no longer know about these. Nothing changes there.", "Delete them"))
+                    }
+                }
+            }
+        }
+    };
+    Ok(page(&app, &u, "Linked accounts", At::Account, "narrow stack", body))
+}
+
+#[derive(Deserialize)]
+struct Start {
+    service: String,
+}
+
+async fn start_link(State(app): State<Arc<App>>, u: User, Query(q): Query<Start>) -> Res<Response> {
+    if app.cfg.rehearsal {
+        return Err(Fail::bad("Accounts can't be linked on a rehearsal copy."));
+    }
+    let (to, sealed) = app.start_link(&u, service(&q.service)?)?;
+    Ok(([app.set_cookie("linking", &sealed, 900)], Redirect::to(&to)).into_response())
+}
+
+#[derive(Deserialize)]
+struct Back {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    state: String,
+}
+
+async fn finish_link(
+    State(app): State<Arc<App>>,
+    u: User,
+    Path(name): Path<String>,
+    Query(q): Query<Back>,
+    headers: HeaderMap,
+) -> Res<Response> {
+    let s = service(&name)?;
+    let clear = [app.set_cookie("linking", "", 0)];
+    if q.code.is_empty() {
+        // They pressed "no" there, which is an answer and not a fault.
+        return Ok((clear, Redirect::to("/account/links")).into_response());
+    }
+    app.finish_link(&u, s, &cookie(&headers, "linking").unwrap_or_default(), &q.state, &q.code).await?;
+    app.read_history_soon(&u).await?;
+    Ok((clear, Redirect::to("/account/links")).into_response())
+}
+
+async fn change_link(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
+    let s = service(p.form.get("service"))?;
+    match p.form.get("do") {
+        "read" if !app.cfg.rehearsal => app.read_all_again(p.user.id, s),
+        "unlink" => app.unlink(&p.user, s, false).await?,
+        "forget" => app.unlink(&p.user, s, true).await?,
+        _ => return Err(Fail::bad("That can't be done here.")),
+    }
+    Ok(p.done())
 }
