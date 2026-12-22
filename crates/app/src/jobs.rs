@@ -224,11 +224,11 @@ impl App {
             return Ok("Nothing to do".into());
         }
         let (d, week) = (today(), now() - 7 * 86_400);
-        // First what people follow, then what is on soon, then the rest that was never described.
+        // First what has no name yet and what people follow, then what is on soon, then the rest that was never described.
         let sql = "SELECT t.id, t.movie, MIN(r.ref) FROM title t JOIN title_ref r ON r.title = t.id AND r.source = 'tmdb' AND r.movie = t.movie
             WHERE t.described <= 1 OR (t.described < ? AND t.status <> 'ended' AND (t.id IN (SELECT title FROM tracked) OR t.id IN (SELECT title FROM airing WHERE day BETWEEN ? AND ?)))
-            GROUP BY t.id, t.movie, t.described
-            ORDER BY CASE WHEN t.id IN (SELECT title FROM tracked) THEN 0 WHEN t.id IN (SELECT title FROM airing WHERE number = 1 AND day BETWEEN ? AND ?) THEN 1 WHEN t.id IN (SELECT title FROM airing WHERE day BETWEEN ? AND ?) THEN 2 ELSE 3 END, t.described
+            GROUP BY t.id, t.movie, t.name, t.described
+            ORDER BY CASE WHEN t.name = '' OR t.id IN (SELECT title FROM tracked) THEN 0 WHEN t.id IN (SELECT title FROM airing WHERE number = 1 AND day BETWEEN ? AND ?) THEN 1 WHEN t.id IN (SELECT title FROM airing WHERE day BETWEEN ? AND ?) THEN 2 ELSE 3 END, t.described
             LIMIT ?";
         let args = vals![week, d - 2, d + 30, d - 14, d + 45, d - 14, d + 45, most];
         let due: Vec<(i64, bool, String)> =

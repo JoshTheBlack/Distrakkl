@@ -9,6 +9,7 @@ use crate::{
     auth::{Admin, Posted, User},
     error::{Fail, Res},
     ids::now,
+    libraries::Kind as Library,
     settings::{Kind, PAGES, SETTINGS},
 };
 use axum::{
@@ -20,7 +21,9 @@ use axum::{
 };
 use distrakkl_store::vals;
 use maud::{Html, html};
+use serde::Serialize;
 use std::sync::Arc;
+use utoipa::ToSchema;
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -63,13 +66,61 @@ fn frame(app: &App, u: &User, here: &str, title: &str, body: Html) -> Html {
     )
 }
 
+/// What came of trying one thing out.
+#[derive(Serialize, ToSchema)]
+pub struct Tried {
+    pub what: &'static str,
+    pub works: bool,
+    pub said: String,
+}
+
 /// Something an administrator should look at, and where.
+#[derive(Serialize, ToSchema)]
 pub struct Attention {
     pub text: String,
     pub to: &'static str,
 }
 
 impl App {
+    /// Tries out what is saved on a settings page. None when there is nothing to try there.
+    pub async fn try_settings(&self, u: &User, page: &str) -> Res<Option<Vec<Tried>>> {
+        let mut out = vec![];
+        let mut add = |what, r: Res<String>| {
+            out.push(match r {
+                Ok(said) => Tried { what, works: true, said },
+                Err(f) => {
+                    f.log();
+                    Tried { what, works: false, said: f.message }
+                }
+            });
+        };
+        match page {
+            "email" => add("Email", self.test_mail(u).await),
+            "titles" => self.test_sources().await.into_iter().for_each(|(what, r)| add(what, r)),
+            "libraries" => {
+                let have =
+                    |what: &str, all: &[String]| if all.is_empty() { String::new() } else { format!(" {what}: {}.", all.join(", ")) };
+                for kind in Library::ALL {
+                    if let Some(r) = self.test_shared(kind).await {
+                        add(
+                            kind.label(),
+                            r.map(|c| {
+                                format!(
+                                    "Version {} answers.{}{}",
+                                    c.version,
+                                    have("Quality profiles", &c.profiles),
+                                    have("Folders", &c.folders)
+                                )
+                            }),
+                        );
+                    }
+                }
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(out))
+    }
+
     pub async fn attention(&self) -> Res<Vec<Attention>> {
         let mut out = vec![];
         let mut add = |text: &str, to| out.push(Attention { text: text.into(), to });
@@ -372,34 +423,15 @@ async fn run_job(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
 /// Tries out what is saved on a settings page, and says what came of each part.
 async fn test(State(app): State<Arc<App>>, Path(which): Path<String>, p: Posted) -> Res<Html> {
     let p = p.admin()?;
-    let mut results: Vec<(&str, Res<String>)> = vec![];
-    match which.as_str() {
-        "email" => results.push(("Email", app.test_mail(&p.user).await)),
-        "titles" => results = app.test_sources().await,
-        "libraries" => {
-            for kind in crate::libraries::Kind::ALL {
-                if let Some(r) = app.test_shared(kind).await {
-                    let say = |c: crate::libraries::Choices| {
-                        let have = |what: &str, all: &[String]| {
-                            if all.is_empty() { String::new() } else { format!(" {what}: {}.", all.join(", ")) }
-                        };
-                        format!("Version {} answers.{}{}", c.version, have("Quality profiles", &c.profiles), have("Folders", &c.folders))
-                    };
-                    results.push((kind.label(), r.map(say)));
-                }
-            }
-        }
-        _ => return Err(Fail::missing("page")),
-    }
+    let results = app.try_settings(&p.user, &which).await?.ok_or_else(|| Fail::missing("page"))?;
     let back = format!("/admin/settings/{which}");
     let body = html! {
         section.panel.stack {
             @if results.is_empty() { p { "Nothing is filled in yet." } }
-            ul.lines { @for (name, r) in &results { li { b { (name) } @match r { Ok(t) => span.grow.good { (t) }, Err(f) => span.grow.bad { (f.message) } } } } }
+            ul.lines { @for r in &results { li { b { (r.what) } span.grow.good[r.works].bad[!r.works] { (r.said) } } } }
         }
         p { a.btn href=(back) { "Back to the settings" } }
     };
-    results.iter().filter_map(|r| r.1.as_ref().err()).for_each(Fail::log);
     Ok(frame(&app, &p.user, &back, "Test", body))
 }
 

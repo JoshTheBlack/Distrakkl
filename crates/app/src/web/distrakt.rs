@@ -467,15 +467,7 @@ async fn settings(State(app): State<Arc<App>>, u: User) -> Res<Html> {
 async fn save_settings(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
     let mut prefs = p.user.prefs.clone();
     prefs.nitro = p.form.has("nitro");
-    let tidy = |s: &str| s.trim().chars().filter(|c| !c.is_control() && !c.is_whitespace()).take(80).collect::<String>();
-    prefs.default_emoji = tidy(p.form.get("default"));
-    for (n, v) in p.form.0.iter().filter_map(|(n, v)| Some((n.strip_prefix("e:")?, tidy(v)))).take(500) {
-        if v.is_empty() {
-            prefs.emoji.remove(n)
-        } else {
-            prefs.emoji.insert(n.chars().take(100).collect(), v)
-        };
-    }
+    prefs.set_emoji(Some(p.form.get("default")), p.form.0.iter().filter_map(|(n, v)| Some((n.strip_prefix("e:")?, v.as_str()))));
     app.save_prefs(&p.user, &prefs).await?;
     Ok(p.done())
 }

@@ -143,3 +143,12 @@ progress::-webkit-progress-bar { background: var(--raised); } progress::-webkit-
 .sortable-ghost { opacity: .35; }
 .duel { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 18px; align-items: center; text-align: center; } .duel .poster { width: min(220px, 34vw); height: min(330px, 51vw); margin: auto; border-radius: var(--r); }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+
+/* The API page */
+.api ul { margin: 0; padding-left: 1.2rem; }
+.api h3 { margin: .4rem 0 0; font-size: 1rem; }
+.api summary { cursor: pointer; overflow-wrap: anywhere; }
+.api { margin-top: 1rem; }
+.api details { padding: .5rem 0; border-top: 1px solid var(--line); }
+.api details > div { margin: .8rem 0; }
+pre { overflow-x: auto; }

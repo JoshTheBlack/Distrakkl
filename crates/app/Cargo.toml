@@ -29,5 +29,5 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "syn
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
 url = "2.5"
-utoipa = "6"
+utoipa = { version = "6", features = ["axum_extras"] }
 utoipa-axum = "0.3"

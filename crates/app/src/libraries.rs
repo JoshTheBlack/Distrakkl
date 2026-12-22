@@ -122,8 +122,10 @@ impl App {
         if let Some(b) = body {
             ask = ask.json(b);
         }
-        let private = if r.trust == Trust::Person { " If it's on a private network, an administrator has to approve its name first." } else { "" };
-        let mut answer = ask.send().await.map_err(|e| Fail::new(502, format!("{label} can't be reached.{private}")).detail(e.without_url()))?;
+        let private =
+            if r.trust == Trust::Person { " If it's on a private network, an administrator has to approve its name first." } else { "" };
+        let mut answer =
+            ask.send().await.map_err(|e| Fail::new(502, format!("{label} can't be reached.{private}")).detail(e.without_url()))?;
         let status = answer.status().as_u16();
         let mut text = vec![];
         while let Some(part) =

@@ -1,0 +1,141 @@
+//! Distrakt: the monthly tracker and its posts.
+
+use super::{Answer, Asked, Body, DONE, Done, month_of};
+use crate::{
+    App,
+    auth::KeyUser,
+    distrakt::{Month, Written},
+    error::Fail,
+};
+use axum::{
+    Json,
+    extract::{Path, State},
+};
+use distrakkl_rules::{day, post::Layout};
+use serde::Deserialize;
+use std::sync::Arc;
+use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+pub fn routes() -> OpenApiRouter<Arc<App>> {
+    OpenApiRouter::new()
+        .routes(routes!(months))
+        .routes(routes!(month))
+        .routes(routes!(posts))
+        .routes(routes!(change))
+        .routes(routes!(drop_line))
+        .routes(routes!(layout, save_layout, usual_layout))
+}
+
+/// The months you have a record of, latest first.
+#[utoipa::path(get, path = "/api/v1/months", tag = "Distrakt", responses((status = 200, body = Vec<String>)))]
+async fn months(State(app): State<Arc<App>>, KeyUser(u): KeyUser) -> Answer<Vec<String>> {
+    Ok(Json(app.months(u.id).await?.into_iter().map(day::month_name).collect()))
+}
+
+/// A month of your tracker. For the current one, linked accounts are read first when that's due.
+#[utoipa::path(get, path = "/api/v1/months/{month}", tag = "Distrakt", responses((status = 200, body = Month)))]
+async fn month(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(m): Path<String>) -> Answer<Month> {
+    app.read_history_soon(&u).await?;
+    Ok(Json(app.month(&u, month_of(&m)?).await?))
+}
+
+#[derive(Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+struct Length {
+    /// Allow 4,000 characters in each message instead of 2,000. Your own setting when left out.
+    nitro: Option<bool>,
+}
+
+/// The posts for a month, each cut into messages that fit in Discord.
+#[utoipa::path(get, path = "/api/v1/months/{month}/posts", tag = "Distrakt", params(("month" = String, Path), Length), responses((status = 200, body = Vec<Written>)))]
+async fn posts(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(m): Path<String>, Asked(l): Asked<Length>) -> Answer<Vec<Written>> {
+    let month = app.month(&u, month_of(&m)?).await?;
+    let link = app.post_link(&u).await?;
+    let layout = u.prefs.layout.clone().unwrap_or_default();
+    Ok(Json(app.posts(&u, &month, &layout, l.nitro.unwrap_or(u.prefs.nitro), link.as_deref())?))
+}
+
+#[derive(Clone, Copy, Deserialize, ToSchema)]
+#[serde(rename_all = "kebab-case")]
+enum What {
+    /// Put it on your list.
+    Track,
+    /// Take it off, and don't ask about it again.
+    Drop,
+    /// Start it again. Only what you see from now on counts.
+    WatchAgain,
+    /// Give up on it.
+    Abandon,
+    /// Carry on with one you gave up on.
+    Resume,
+    /// File a finished season under the month it was finished in, although that has no record.
+    File,
+    /// Mark the next episode as seen. Only without linked accounts.
+    SawNext,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct Change {
+    what: What,
+    title: i64,
+    season: i64,
+    /// Only for resume: the month you gave up on it in. This month when left out.
+    month: Option<String>,
+}
+
+/// Do something with a season on your list.
+#[utoipa::path(post, path = "/api/v1/tracker", tag = "Distrakt", request_body = Change, responses((status = 204)))]
+async fn change(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Body(c): Body<Change>) -> Done {
+    let (t, s) = (c.title, c.season);
+    match c.what {
+        What::Track => app.watch(&u, t, Some(s), true).await?,
+        What::Drop => app.drop_season(&u, t, s).await?,
+        What::WatchAgain => app.watch_again(&u, t, s, None).await?,
+        What::Abandon => app.abandon(&u, t, s).await?,
+        What::Resume => app.resume(&u, c.month.as_deref().map_or(Ok(day::month_of(u.today())), month_of)?, t, s).await?,
+        What::File => app.file(&u, t, s).await?,
+        What::SawNext => app.saw_next(&u, t, s).await?,
+    }
+    DONE
+}
+
+/// Remove one line from a month's record. `part` is new, returning, completed, abandoned or movies.
+#[utoipa::path(delete, path = "/api/v1/months/{month}/{part}/{title}/{season}", tag = "Distrakt", responses((status = 204)))]
+async fn drop_line(
+    State(app): State<Arc<App>>,
+    KeyUser(u): KeyUser,
+    Path((m, part, title, season)): Path<(String, String, i64, i64)>,
+) -> Done {
+    if !["new", "returning", "completed", "abandoned", "movies"].contains(&part.as_str()) {
+        return Err(Fail::missing("part of a month").into());
+    }
+    app.drop_line(&u, month_of(&m)?, title, season, &part).await?;
+    DONE
+}
+
+/// How your posts are written.
+#[utoipa::path(get, path = "/api/v1/layout", tag = "Distrakt", responses((status = 200, body = Object)))]
+async fn layout(KeyUser(u): KeyUser) -> Json<Layout> {
+    Json(u.prefs.layout.unwrap_or_default())
+}
+
+/// Change how your posts are written: send back what reading it gives, with your changes.
+#[utoipa::path(put, path = "/api/v1/layout", tag = "Distrakt", request_body = Object, responses((status = 204)))]
+async fn save_layout(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Body(l): Body<Layout>) -> Done {
+    l.check().map_err(Fail::bad)?;
+    let mut p = u.prefs.clone();
+    p.layout = Some(l).filter(|l| *l != Layout::default());
+    app.save_prefs(&u, &p).await?;
+    DONE
+}
+
+/// Write your posts the usual way again.
+#[utoipa::path(delete, path = "/api/v1/layout", tag = "Distrakt", responses((status = 204)))]
+async fn usual_layout(State(app): State<Arc<App>>, KeyUser(u): KeyUser) -> Done {
+    let mut p = u.prefs.clone();
+    p.layout = None;
+    app.save_prefs(&u, &p).await?;
+    DONE
+}

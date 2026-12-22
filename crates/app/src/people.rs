@@ -49,6 +49,20 @@ impl Prefs {
         self
     }
 
+    /// Changes the emoji for some networks. An empty one goes back to the usual.
+    pub fn set_emoji<'a>(&mut self, usual: Option<&str>, some: impl Iterator<Item = (&'a str, &'a str)>) {
+        let tidy = |s: &str| s.chars().filter(|c| !c.is_control() && !c.is_whitespace()).take(80).collect::<String>();
+        if let Some(e) = usual {
+            self.default_emoji = tidy(e);
+        }
+        for (network, e) in some.take(500) {
+            match tidy(e) {
+                e if e.is_empty() => self.emoji.remove(network),
+                e => self.emoji.insert(network.chars().take(200).collect(), e),
+            };
+        }
+    }
+
     pub fn emoji_for(&self, network: &str) -> String {
         let usual = if self.default_emoji.is_empty() { ":tv:" } else { &self.default_emoji };
         self.emoji.get(network).filter(|e| !e.is_empty()).map_or(usual, |e| e).to_string()

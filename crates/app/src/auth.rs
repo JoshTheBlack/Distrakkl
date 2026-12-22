@@ -401,6 +401,13 @@ impl App {
         Ok(Some((user(&row, 3), row.flag(1))))
     }
 
+    /// When the key of a request stops working; 0 for never.
+    pub async fn key_ends(&self, headers: &HeaderMap) -> Res<i64> {
+        let key = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
+        let row = self.db.row("SELECT expires FROM api_key WHERE hash = ?", &vals![hash(key)]).await?;
+        Ok(row.ok_or_else(|| Fail::missing("key"))?.int(0))
+    }
+
     /// The `__Host-` prefix makes browsers refuse the cookie unless it is secure and tied to this exact host.
     fn session_cookie(&self) -> &'static str {
         if self.cfg.https() { "__Host-session" } else { "session" }

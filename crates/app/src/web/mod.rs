@@ -5,6 +5,7 @@ pub mod admin;
 pub mod assets;
 pub mod calendar;
 pub mod distrakt;
+mod docs;
 pub mod names;
 pub mod ranker;
 pub mod share;
@@ -44,6 +45,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/auth/passkey/login", post(auth::passkey_login))
         .route("/assets/{version}/{file}", get(assets::serve))
         .route("/health", get(|| async { "ok" }))
+        .merge(docs::routes())
         .merge(api::router())
         .fallback(|| async { Fail::new(404, "There's nothing at this address.") })
         .layer(DefaultBodyLimit::max(6 << 20))
