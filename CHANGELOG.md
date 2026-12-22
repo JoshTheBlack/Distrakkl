@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
-## 🏷️ [1.3.3] - Unreleased
+## 🏷️ [1.3.3] - 2026-12-22
 
 ### Fixed
 - 📅 **Simkl's calendar keeps updating after 1 February 2027.** Simkl moved its calendar to new files and stops updating the old ones that day. The old files would still have loaded, so new shows would have quietly stopped appearing. Upgrade before then.
