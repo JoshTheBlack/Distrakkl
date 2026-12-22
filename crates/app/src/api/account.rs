@@ -28,6 +28,7 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(me, change_me, delete_me))
         .routes(routes!(set_picture, remove_picture))
         .routes(routes!(settings, change_settings))
+        .routes(routes!(undo_filter))
         .routes(routes!(keys, make_key))
         .routes(routes!(remove_key))
         .routes(routes!(passkeys))
@@ -98,6 +99,21 @@ async fn remove_picture(State(app): State<Arc<App>>, KeyUser(u): KeyUser) -> Don
     DONE
 }
 
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct Which {
+    /// The filter for films instead of the other one.
+    #[serde(default)]
+    films: bool,
+}
+
+/// Take back the last change to one of your usual filters. The latest 20 changes to each are kept.
+#[utoipa::path(post, path = "/api/v1/me/filter/undo", tag = "Account", request_body = Which, responses((status = 204)))]
+async fn undo_filter(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Body(w): Body<Which>) -> Done {
+    app.undo_filter(&u, w.films).await?;
+    DONE
+}
+
 #[derive(Serialize, ToSchema)]
 struct Settings {
     /// Your usual calendar filter, by kind of fact, such as `{"genre": "-news,-soap", "language": "en"}`.
@@ -161,10 +177,10 @@ struct NewSettings {
 async fn change_settings(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Body(n): Body<NewSettings>) -> Done {
     let mut p = u.prefs.clone();
     if let Some(f) = n.filter {
-        p = p.with_filter(&read_filter(&f));
+        p = p.refilter(false, Some(&read_filter(&f)));
     }
     if let Some(f) = n.film_filter {
-        p = p.with_films((!f.is_empty()).then(|| read_filter(&f)).as_ref());
+        p = p.refilter(true, (!f.is_empty()).then(|| read_filter(&f)).as_ref());
     }
     p.paused = n.filter_off.unwrap_or(p.paused);
     p.posters = n.posters.unwrap_or(p.posters);
@@ -332,7 +348,7 @@ async fn read_again(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(s): P
     if app.cfg.rehearsal {
         return Err(ApiFail(Fail::bad("Linked accounts aren't used on a rehearsal copy.")));
     }
-    app.read_all_again(u.id, s);
+    app.read_all_again(u.id, s).await?;
     DONE
 }
 

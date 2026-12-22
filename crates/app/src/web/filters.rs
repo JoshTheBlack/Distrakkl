@@ -1,10 +1,10 @@
 //! The panel beside the calendar that says what it leaves out.
 //!
-//! A change is shown at once, as a filter in the page's address, and is only kept when someone
-//! saves it.
+//! Every press is kept at once, and can be taken back. On a page with a filter of its own, such as
+//! a saved view, it changes only that page's address.
 
 use super::{
-    calendar::{Q, number},
+    calendar::{Q, Side, number},
     names,
     shell::{self, csrf},
 };
@@ -21,7 +21,10 @@ type Words = Vec<(String, String)>;
 
 /// The parts of the panel that change with every press. The lists stay, with whatever was typed
 /// or scrolled in them.
-const LIVE: &str = "#top,#filters-now,#filters-end,#sum-genre,#sum-country,#sum-language,#sum-network,#sum-age,#sum-form,#sum-status,#sum-keyword,#sum-service,#sum-market,#sum-release,#sum-more";
+const LIVE: &str = "#top,#filters-on,#filters-now,#filters-end,#sum-genre,#sum-country,#sum-language,#sum-network,#sum-age,#sum-form,#sum-status,#sum-keyword,#sum-service,#sum-market,#sum-release,#sum-more";
+
+/// Everything, for what changes the lists themselves.
+const ALL: &str = "#top,#filters";
 
 /// Lists that aren't complete, where something can be added by typing it.
 const OPEN: [&str; 7] = ["genre", "country", "language", "network", "age", "keyword", "market"];
@@ -144,7 +147,6 @@ pub fn panel(u: &User, q: &Q, found: &Found, all: &Found, networks: &[String]) -
     let films = q.films();
     let kept = u.prefs.kept(films);
     let f = if q.own { &q.filter } else { &kept };
-    let changed = *f != kept;
     let paused = u.prefs.paused && !q.own;
     let counts = counts(all);
     let cut = |w: &str| found.left_out.get(w).copied().unwrap_or(0);
@@ -172,8 +174,8 @@ pub fn panel(u: &User, q: &Q, found: &Found, all: &Found, networks: &[String]) -
     let left: usize = found.left_out.values().sum();
     let with = |filter: Filter, own: bool, left_out: bool| Q { filter, own, left_out, find: None, ..*q }.here();
     html! {
-        header { h2 { "Filters" } span.grow {} (stay(&Q { panel: false, filter: q.filter.clone(), ..*q }.here(), html! { "✕" span.sr { "Close" } }, "btn small plain")) }
-        form.switch method="post" action="/calendar/look" {
+        header { h2 { "Filters" } span.grow {} (stay(&q.beside(Side::Nothing), html! { "✕" span.sr { "Close" } }, "btn small plain")) }
+        form.switch id="filters-on" method="post" action="/calendar/look" {
             (csrf(u))
             button name="paused" value=(if u.prefs.paused { "no" } else { "yes" }) role="switch" aria-checked=(if u.prefs.paused { "false" } else { "true" }) {
                 span.grow { @if u.prefs.paused { "Your filters are off" } @else { "Your filters are on" } }
@@ -184,7 +186,7 @@ pub fn panel(u: &User, q: &Q, found: &Found, all: &Found, networks: &[String]) -
             a href=(q.to(if films { Kind::Premieres } else { q.kind }, None, q.on)) aria-current=[(!films).then_some("page")] { "📺 TV" }
             a href=(q.to(Kind::Movies, None, q.on)) aria-current=[films.then_some("page")] { "🎬 Films" }
         }
-        form id="filters-form" method="post" action="/calendar/filter" hx-post="/calendar/filter" hx-trigger="change" hx-target="main" hx-select="main" hx-select-oob=(LIVE) hx-swap="outerHTML show:none" hx-replace-url="true" hx-sync="this:replace" {
+        form id="filters-form" method="post" action="/calendar/filter" hx-post="/calendar/filter" hx-trigger="change" hx-target="main" hx-select="main" hx-select-oob=(LIVE) hx-swap="outerHTML show:none" hx-replace-url="true" hx-sync="this:queue last" {
             (csrf(u))
             input type="hidden" name="kind" value=(q.kind.slug());
             input type="hidden" name="back" value=(q.here().replacen("/calendar?", "", 1));
@@ -220,13 +222,14 @@ pub fn panel(u: &User, q: &Q, found: &Found, all: &Found, networks: &[String]) -
             }
             p.faint { "Titles you are watching, or have watched before, are always shown." }
             footer id="filters-end" {
-                @if changed {
-                    span.grow { "Not saved" }
-                    (stay(&q.usual(), html! { "Undo" }, "btn small"))
-                    button.small.main type="submit" name="save" value="yes" hx-post="/calendar/filter" { "Save" }
+                @if q.own {
+                    span.grow { "This page has a filter of its own." }
+                    (stay(&q.usual(), html! { "Use mine" }, "btn small"))
+                    button.small type="submit" name="keep" value="yes" hx-post="/calendar/filter" hx-select-oob=(ALL) { "Keep as mine" }
                 } @else {
-                    span.grow.faint { "This is your saved filter." }
-                    @if !f.is_empty() { (stay(&with(Filter::default(), true, false), html! { "Clear all" }, "btn small plain")) }
+                    span.grow.faint { "Saved as you go." }
+                    @if u.prefs.can_go_back(films) { button.small type="submit" name="undo" value="yes" hx-post="/calendar/filter" hx-select-oob=(ALL) { "Undo" } }
+                    @if !f.is_empty() { button.small.plain type="submit" name="clear" value="yes" hx-post="/calendar/filter" hx-select-oob=(ALL) { "Clear all" } }
                 }
             }
         }

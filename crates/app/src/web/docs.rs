@@ -195,7 +195,10 @@ mod tests {
         ("/admin/invite", &["post /admin/invitations"]),
         ("/admin/invite/cancel", &["post /admin/invitations/cancel"]),
         ("/admin/settings/{page}", &["patch /admin/settings"]),
-        ("/calendar/filter", &["patch /me/settings"]),
+        // Trying one means signing in with it, which takes a browser.
+        ("/admin/provider/try", &[]),
+        ("/admin/provider/leave", &["delete /admin/provider"]),
+        ("/calendar/filter", &["patch /me/settings", "post /me/filter/undo"]),
         ("/calendar/look", &["patch /me/settings"]),
         ("/calendar/send", &["post /servers/{kind}/titles"]),
         ("/calendar/start", &["patch /me/settings"]),

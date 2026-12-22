@@ -18,7 +18,7 @@ pub struct Config {
     pub port: u16,
     pub data_dir: String,
     pub database_url: String,
-    /// The provider people sign in with. Without one, Distrakkl keeps passkeys itself.
+    /// The provider people sign in with, when it is set here instead of in the app.
     pub oidc: Option<Oidc>,
     pub invites: Option<invite::Settings>,
     /// Where uploaded files go. Without it they go in the data folder.
@@ -28,6 +28,7 @@ pub struct Config {
     pub rehearsal: bool,
 }
 
+#[derive(Clone)]
 pub struct Oidc {
     pub issuer: String,
     pub client_id: String,
@@ -126,7 +127,7 @@ impl Config {
             port: number("PORT", 8080)?,
             database_url: var("DATABASE_URL")?.unwrap_or_else(|| format!("sqlite:{data_dir}/distrakkl.db")),
             data_dir,
-            invites: if oidc.is_some() { invites(https)? } else { None },
+            invites: invites(https)?,
             rehearsal: var("REHEARSAL")?.as_deref() == Some("true"),
             old_keys: old,
             past_keys,

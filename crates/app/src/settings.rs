@@ -47,6 +47,11 @@ const fn rare(mut s: Setting) -> Setting {
 }
 
 pub const PAGES: &[(&str, &str, &str)] = &[
+    (
+        "signin",
+        "Signing in",
+        "People sign in with passkeys, unless you use a sign-in provider of your own, such as Authentik, Pocket ID or Keycloak.",
+    ),
     ("titles", "Title information", "Where shows and films, their dates and their pictures come from. Everybody shares what is fetched."),
     ("content", "What is kept", "Anything switched off here is never stored, for anybody. Shows someone already follows are always kept."),
     (
@@ -59,6 +64,22 @@ pub const PAGES: &[(&str, &str, &str)] = &[
 ];
 
 pub const SETTINGS: &[Setting] = &[
+    s(
+        "signin",
+        "oidc_issuer",
+        Kind::Address,
+        "Issuer",
+        "The provider's address for this app, such as https://login.example.com/application/o/distrakkl/.",
+    ),
+    s("signin", "oidc_client_id", Kind::Text, "Client ID", "From the client you make for Distrakkl at the provider."),
+    s("signin", "oidc_client_secret", Kind::Secret, "Client secret", "From the same place. Leave it empty for a public client."),
+    s(
+        "signin",
+        "oidc_admin_group",
+        Kind::Text,
+        "Administrators' group",
+        "Members of this group at the provider are administrators here, and nobody else is. Leave it empty to choose them here.",
+    ),
     s(
         "titles",
         "tmdb_api_key",
@@ -323,7 +344,9 @@ impl App {
         let mut protected = list("protected_domains");
         protected.push(self.cfg.host().to_string());
         *self.net.names.write().unwrap_or_else(|e| e.into_inner()) = Names { protected, approved: list("approved_names") };
+        let on = self.cfg.oidc.is_some() || all.get(crate::auth::PROVIDER_ON).is_some_and(|v| v == "yes");
         *self.settings.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(all);
+        *self.sign_in.write().unwrap_or_else(|e| e.into_inner()) = self.oidc_entered().filter(|_| on).map(Arc::new);
         Ok(())
     }
 
@@ -342,6 +365,11 @@ impl App {
         }
         if rows.is_empty() {
             return Ok(());
+        }
+        // Everyone's sign-in hangs on these, so they only change while passkeys work.
+        let held = ["oidc_issuer", "oidc_client_id", "oidc_admin_group"];
+        if self.cfg.oidc.is_none() && self.oidc().is_some() && changed.iter().any(|c| held.contains(c)) {
+            return Err(Fail::bad("The provider is in use. Go back to passkeys first, then change it and try it again."));
         }
         // A saved secret must never follow to another address. Otherwise somebody who took over an
         // administrator's session could have it sent to a server of their own.
@@ -379,8 +407,13 @@ impl App {
 }
 
 /// Which address each secret is sent to.
-const SENT_TO: [(&str, &str); 4] =
-    [("sonarr_url", "sonarr_api_key"), ("radarr_url", "radarr_api_key"), ("seer_url", "seer_api_key"), ("smtp_host", "smtp_password")];
+const SENT_TO: [(&str, &str); 5] = [
+    ("oidc_issuer", "oidc_client_secret"),
+    ("sonarr_url", "sonarr_api_key"),
+    ("radarr_url", "radarr_api_key"),
+    ("seer_url", "seer_api_key"),
+    ("smtp_host", "smtp_password"),
+];
 
 /// The work that has something new to do after a setting changed.
 const FEEDS: &[(&[&str], &[&str])] = &[

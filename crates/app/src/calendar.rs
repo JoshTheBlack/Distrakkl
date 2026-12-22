@@ -671,10 +671,18 @@ impl App {
 
     /// Makes the filter in use the one someone's calendar always starts with.
     pub async fn save_filter(&self, u: &User, kind: Kind, f: &Filter) -> Res<()> {
-        let p = u.prefs.clone();
-        let mut p = if kind == Kind::Movies { p.with_films(Some(f)) } else { p.with_filter(f) };
+        let mut p = u.prefs.clone().refilter(kind == Kind::Movies, Some(f));
         // Nobody saves a filter in order not to use it.
         p.paused = false;
+        self.save_prefs(u, &p).await
+    }
+
+    /// Takes back the last change to the filter for films, or to the other one.
+    pub async fn undo_filter(&self, u: &User, films: bool) -> Res<()> {
+        let mut p = u.prefs.clone();
+        if !p.go_back(films) {
+            return Err(Fail::bad("There is nothing left to undo."));
+        }
         self.save_prefs(u, &p).await
     }
 

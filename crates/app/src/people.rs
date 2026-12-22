@@ -23,6 +23,8 @@ pub struct Prefs {
     pub films: Option<BTreeMap<String, String>>,
     /// Their usual filters are kept, but not used for now.
     pub paused: bool,
+    /// What the filters were before the latest changes, the last one last.
+    pub past: Vec<Past>,
     /// Posters only, instead of a poster with the facts beside it.
     pub posters: bool,
     /// The calendar they see first, by its name in an address. Empty for all premieres.
@@ -44,7 +46,48 @@ pub struct Prefs {
     pub news: String,
 }
 
+/// A filter as it was: the one for films, or the other.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Past {
+    films: bool,
+    was: Option<BTreeMap<String, String>>,
+}
+
+/// How many steps back a filter can go.
+const STEPS: usize = 20;
+
 impl Prefs {
+    /// Changes a filter and keeps what it was. `None` lets films follow the other one.
+    pub fn refilter(mut self, films: bool, f: Option<&Filter>) -> Self {
+        let was = if films { self.films.clone() } else { Some(self.filter.clone()) };
+        self = if films { self.with_films(f) } else { self.with_filter(f.unwrap_or(&Filter::default())) };
+        if was != if films { self.films.clone() } else { Some(self.filter.clone()) } {
+            self.past.push(Past { films, was });
+            if self.past.iter().filter(|p| p.films == films).count() > STEPS
+                && let Some(i) = self.past.iter().position(|p| p.films == films)
+            {
+                self.past.remove(i);
+            }
+        }
+        self
+    }
+
+    pub fn can_go_back(&self, films: bool) -> bool {
+        self.past.iter().any(|p| p.films == films)
+    }
+
+    /// The filter as it was before the last change. False when nothing is remembered.
+    pub fn go_back(&mut self, films: bool) -> bool {
+        let Some(i) = self.past.iter().rposition(|p| p.films == films) else { return false };
+        let was = self.past.remove(i).was;
+        if films {
+            self.films = was
+        } else {
+            self.filter = was.unwrap_or_default()
+        }
+        true
+    }
+
     /// What a new person starts with.
     pub fn fresh() -> Self {
         Self { default_emoji: ":tv:".into(), news: env!("CARGO_PKG_VERSION").into(), ..Self::default() }.with_filter(&Filter::starting())
@@ -214,7 +257,7 @@ impl App {
                 last_seen: r.int(7),
                 not_switched: r.opt_text(8).is_some(),
                 // An old way in only counts in the kind of installation it belongs to.
-                can_sign_in: r.opt_text(8).is_some() || r.int(if self.cfg.oidc.is_some() { 9 } else { 10 }) > 0,
+                can_sign_in: r.opt_text(8).is_some() || r.int(if self.oidc().is_some() { 9 } else { 10 }) > 0,
                 picture: r.opt_text(11).map(String::from),
             })
             .collect();
@@ -247,7 +290,7 @@ impl App {
 
     pub async fn set_admin(&self, by: &User, id: i64, on: bool) -> Res<()> {
         by.needs_admin()?;
-        if self.cfg.oidc.as_ref().is_some_and(|o| o.admin_group.is_some()) {
+        if self.oidc().is_some_and(|o| o.admin_group.is_some()) {
             return Err(Fail::bad("Administrators are the members of a group at the sign-in provider. Change it there."));
         }
         let name = self.person_name(id).await?;
@@ -372,7 +415,7 @@ impl App {
         by.needs_admin()?;
         let who = match person {
             Some(id) => self.person_name(id).await?,
-            None if self.cfg.oidc.is_some() => return Err(Fail::bad("New people sign in through the provider, so invite them there.")),
+            None if self.oidc().is_some() => return Err(Fail::bad("New people sign in through the provider, so invite them there.")),
             None => tidy(name, 100),
         };
         let link =

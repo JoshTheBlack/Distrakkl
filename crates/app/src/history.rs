@@ -53,6 +53,15 @@ struct Progress {
     resume: Option<(String, usize)>,
 }
 
+pub type Turns = HashMap<(i64, Service), Arc<tokio::sync::Mutex<()>>>;
+
+/// How far a read is, in words for the person whose it is.
+#[derive(Clone)]
+pub struct Reading {
+    pub busy: bool,
+    pub says: String,
+}
+
 impl App {
     /// Starts reading someone's history if it's due, and waits a moment for it, because usually
     /// there is little to read and the page can then show it.
@@ -74,40 +83,73 @@ impl App {
         Ok(())
     }
 
-    /// Starts reading everything again, for when what's here doesn't match the service.
-    pub fn read_all_again(self: &Arc<Self>, person: i64, service: Service) {
+    /// Starts reading everything again, for when what's here doesn't match the service. That it's
+    /// wanted is written down first, so that it still happens if the app is stopped halfway.
+    pub async fn read_all_again(self: &Arc<Self>, person: i64, service: Service) -> Res<()> {
+        let sql = "UPDATE link SET synced = 0, progress = '{}' WHERE person = ? AND service = ?";
+        if self.db.run(Stmt::new(sql, vals![person, service.name()])).await? == 0 {
+            return Err(Fail::missing("link"));
+        }
+        self.reading_says(person, service, "Starting", true);
         let app = self.clone();
         tokio::spawn(async move { app.read_history(person, service, true).await });
+        Ok(())
     }
 
-    async fn read_history(&self, person: i64, service: Service, whole: bool) {
-        let me = (person, service);
-        if !self.busy.lock().unwrap_or_else(|e| e.into_inner()).insert(me) {
-            return;
+    fn reading_says(&self, person: i64, service: Service, says: impl Into<String>, busy: bool) {
+        self.reading.lock().unwrap_or_else(|e| e.into_inner()).insert((person, service), Reading { busy, says: says.into() });
+    }
+
+    async fn read_history(&self, person: i64, service: Service, claimed: bool) {
+        {
+            // Dropped before anything is waited for.
+            let mut all = self.reading.lock().unwrap_or_else(|e| e.into_inner());
+            if !claimed && all.get(&(person, service)).is_some_and(|r| r.busy) {
+                return;
+            }
+            all.insert((person, service), Reading { busy: true, says: "Starting".into() });
         }
+        // Two at once would do everything twice.
+        let turn = self.turns.lock().unwrap_or_else(|e| e.into_inner()).entry((person, service)).or_default().clone();
+        let _turn = turn.lock().await;
         let started = now();
-        match self.read_service(person, service, whole).await {
+        let mut read = self.read_service(person, service).await;
+        if read.as_ref().is_err_and(|f| f.status == 424) {
+            // Services end a login before its time now and then, such as when another app renewed
+            // it. Renewing says for certain whether it still counts.
+            let sql = "UPDATE link SET expires = 0 WHERE person = ? AND service = ? AND secret <> '' AND expires > 0";
+            if self.db.run(Stmt::new(sql, vals![person, service.name()])).await.is_ok_and(|n| n > 0) {
+                read = self.read_service(person, service).await;
+            }
+        }
+        let seconds = now() - started;
+        let said = match read {
             Ok(changed) => {
-                tracing::info!(person, service = service.name(), seconds = now() - started, "history read; {changed} plays changed")
+                tracing::info!(person, service = service.name(), seconds, "history read; {changed} plays changed");
+                let took = if seconds > 2 { format!(" It took {}.", crate::web::admin::span(seconds)) } else { String::new() };
+                match changed {
+                    0 => format!("Read. Nothing had changed.{took}"),
+                    1 => format!("Read. 1 play changed.{took}"),
+                    n => format!("Read. {} plays changed.{took}", crate::web::calendar::number(n)),
+                }
             }
             Err(f) => {
+                let said = f.message.clone();
                 f.log();
                 // Tried again in ten minutes, not on the very next page.
                 let sql = "UPDATE link SET synced = ? WHERE person = ? AND service = ? AND synced > 0";
                 let _ = self.db.run(Stmt::new(sql, vals![now() - EVERY + 600, person, service.name()])).await;
+                format!("Reading stopped: {said}")
             }
-        }
-        self.busy.lock().unwrap_or_else(|e| e.into_inner()).remove(&me);
+        };
+        self.reading_says(person, service, said, false);
     }
 
-    async fn read_service(&self, person: i64, service: Service, whole: bool) -> Res<usize> {
+    async fn read_service(&self, person: i64, service: Service) -> Res<usize> {
         let sql = "SELECT progress, synced FROM link WHERE person = ? AND service = ?";
         let r = self.db.row(sql, &vals![person, service.name()]).await?.ok_or_else(|| Fail::missing("link"))?;
         let mut p: Progress = serde_json::from_str(r.text(0)).unwrap_or_default();
-        let first = whole || r.int(1) == 0;
-        if whole {
-            p = Progress::default();
-        }
+        let first = r.int(1) == 0;
         let login = self.login_for(person, service).await?;
         let changed = match (service, first) {
             (Service::Trakt, true) => self.trakt_whole(person, &login, &mut p).await?,
@@ -220,13 +262,14 @@ impl App {
 
     async fn trakt_whole(&self, person: i64, login: &str, p: &mut Progress) -> Res<usize> {
         if p.resume.is_none() {
+            self.reading_says(person, Service::Trakt, "Asking Trakt what you've watched", true);
             // Taken before reading, so that whatever changes meanwhile is news to the next pass.
             p.gate = self.trakt_gate(login).await?;
             p.counts = self.trakt_counts(login).await?;
         }
         let from_the_start = p.resume.is_none();
         let (mut end, mut page) = p.resume.clone().unwrap_or((String::new(), 1));
-        let (mut seen, mut changed) = (HashSet::new(), 0);
+        let (mut seen, mut changed, mut all) = (HashSet::new(), 0, 0);
         loop {
             // Pages are asked for up to a moment. By number alone, a play removed during the read
             // would move everything up and one would be skipped.
@@ -235,6 +278,10 @@ impl App {
             let oldest = rows.iter().map(|r| s(&r["watched_at"])).min();
             let plays: Vec<Play> = rows.iter().filter_map(trakt_play).collect();
             seen.extend(plays.iter().map(|p| p.id.clone()));
+            // The first answer says how many pages there are, and later ones only what is left.
+            all = all.max(pages * PAGE);
+            let far = crate::web::calendar::number;
+            self.reading_says(person, Service::Trakt, format!("{} of about {} plays read", far(seen.len()), far(all)), true);
             changed += self.keep_plays(person, Service::Trakt, plays, |_, _| false).await?;
             let Some(oldest) = oldest.filter(|_| page < pages) else { break };
             // A whole page can share one moment, when many were marked at once.
@@ -339,6 +386,7 @@ impl App {
     }
 
     async fn simkl_whole(&self, person: i64, login: &str, p: &mut Progress) -> Res<usize> {
+        self.reading_says(person, Service::Simkl, "Waiting for Simkl's list", true);
         // Before reading, for the same reason as at Trakt.
         let gate = self.simkl("sync/activities", &[], login).await?;
         let all = self
@@ -348,6 +396,7 @@ impl App {
                 login,
             )
             .await?;
+        self.reading_says(person, Service::Simkl, "Comparing it with what's here", true);
         let items = simkl_items(&all, "");
         let own: HashSet<String> = items.iter().filter(|i| !i.plays.is_empty() || !i.itemised).map(|i| i.own.clone()).collect();
         let itemised: HashSet<String> = items.iter().filter(|i| i.itemised).map(|i| i.own.clone()).collect();

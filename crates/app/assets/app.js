@@ -70,6 +70,10 @@
   });
 
   // --- filters ---
+  // A list that was open is still open after the panel is drawn again.
+  let open = [];
+  document.addEventListener('htmx:beforeSwap', () => { open = all('#filters details[open]').map(d => $('[id]', d)?.id); });
+  document.addEventListener('htmx:afterSettle', () => { open.forEach(i => { const d = i && document.getElementById(i)?.closest('details'); if (d && !d.open) d.open = true; }); open = []; });
   // Something is either let in or kept out, and typing in a list isn't a change to the filter yet.
   document.addEventListener('change', e => {
     if (e.target.matches('[data-narrow]')) return e.stopPropagation();

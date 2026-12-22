@@ -6,7 +6,7 @@
 use super::{
     assets::{self, icon},
     filters::{self, stay},
-    names,
+    names, share,
     shell::{self, At, Bar, csrf, page, page_with},
 };
 use crate::{
@@ -57,6 +57,14 @@ pub enum View {
     Month,
 }
 
+/// What can stay open beside a calendar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Nothing,
+    Filters,
+    Share,
+}
+
 /// The state of a page, read from its address.
 pub struct Q {
     pub kind: Kind,
@@ -72,8 +80,8 @@ pub struct Q {
     pub left_out: bool,
     /// The title someone came here for.
     pub find: Option<i64>,
-    /// The filters are open beside it.
-    pub panel: bool,
+    /// What is open beside it.
+    pub side: Side,
 }
 
 impl Q {
@@ -103,7 +111,11 @@ impl Q {
             filter: if own || !filter.is_empty() { filter } else { u.prefs.usual(kind == Kind::Movies) },
             hidden: get("hidden").is_some(),
             left_out: get("left_out").is_some(),
-            panel: get("filters").is_some(),
+            side: match (get("filters"), get("share")) {
+                (Some(_), _) => Side::Filters,
+                (_, Some(_)) => Side::Share,
+                _ => Side::Nothing,
+            },
             find: get("find").and_then(|f| f.parse().ok()),
         }
     }
@@ -151,8 +163,10 @@ impl Q {
         if self.left_out {
             q.append_pair("left_out", "yes");
         }
-        if self.panel {
-            q.append_pair("filters", "open");
+        match self.side {
+            Side::Nothing => {}
+            Side::Filters => drop(q.append_pair("filters", "open")),
+            Side::Share => drop(q.append_pair("share", "open")),
         }
         // A filter for films says nothing about a calendar of shows, and the other way round.
         if self.own && self.films() == (kind == Kind::Movies) {
@@ -164,6 +178,11 @@ impl Q {
 
     pub fn here(&self) -> String {
         self.to(self.kind, Some(self.view), self.on)
+    }
+
+    /// The same page with something else open beside it.
+    pub fn beside(&self, side: Side) -> String {
+        Self { side, filter: self.filter.clone(), ..*self }.here()
     }
 
     /// The same address for another page about this one.
@@ -205,7 +224,9 @@ async fn show(State(app): State<Arc<App>>, u: User, RawQuery(raw): RawQuery) -> 
         app.note_tally(&u, q.kind, q.month(), found.titles() as i64, &tallies).await?;
     }
     let send = !overview && found.cards.iter().any(|c| c.mark == Mark::Watching) && !app.servers_of(&u).await?.is_empty();
-    let side = if q.panel {
+    let side = if q.side == Side::Share {
+        share::panel(&app, &u, &q).await?
+    } else if q.side == Side::Filters {
         let all = app.calendar(&u, &Ask { hidden: true, left_out: true, ..q.ask() }).await?;
         filters::panel(&u, &q, &found, &all, &app.networks(u.today()).await?)
     } else {
@@ -221,13 +242,7 @@ async fn show(State(app): State<Arc<App>>, u: User, RawQuery(raw): RawQuery) -> 
             @let with = Q { hidden: !q.hidden, filter: q.filter.clone(), ..q };
             a.pill.on[!q.hidden] href=(with.here()) title=(if q.hidden { "Leave out what you hid" } else { "Show what you hid as well" }) { @if q.hidden { (shell::label("👁️", "Showing all")) } @else { (shell::label("🚫", "Hiding")) } }
             @if send { a.pill href=(q.at("send")) { (shell::label("📥", "Add all")) } }
-            details.menu {
-                summary.pill { (shell::label("🔗", "Share")) }
-                div {
-                    a href={ "/shares?kind=" (q.kind.slug()) } { "🔗 Share a page" }
-                    a href={ "/calendar/feeds?" (write_query(q.kind, &q.filter)) } { "🗓️ Subscribe in another calendar" }
-                }
-            }
+            (stay(&q.beside(if q.side == Side::Share { Side::Nothing } else { Side::Share }), shell::label("🔗", "Share"), if q.side == Side::Share { "pill on" } else { "pill" }))
         },
     };
     let body = html! {
@@ -344,7 +359,7 @@ fn stats(u: &User, q: &Q, found: &Found, earlier: &[Tally]) -> Html {
             hr;
             p { span { "👀 Watching:" } b { (number(watching)) } }
             @if found.hidden > 0 { p { span { "🚫 Hidden:" } b { (number(found.hidden)) } } }
-            @if left > 0 { p.bad title=(why.join(", ")) { (stay(&Q { panel: true, filter: q.filter.clone(), ..*q }.here(), html! { "🎚️ Filtered:" }, "")) b { (number(left)) } } }
+            @if left > 0 { p.bad title=(why.join(", ")) { (stay(&q.beside(Side::Filters), html! { "🎚️ Filtered:" }, "")) b { (number(left)) } } }
             @if before.len() > 1 { hr; div.history { "History:" @for t in before.iter().take(5) { p { span { (brief(t.day)) } span { (number(t.titles as usize)) " items" } } } } }
         }
     }
@@ -390,7 +405,7 @@ fn filter_pill(u: &User, q: &Q) -> Html {
     let on = !q.filter.is_empty();
     let paused = u.prefs.paused && !q.own;
     let class = format!("pill{}{}", if on { " on" } else { "" }, if paused { " paused" } else { "" });
-    let to = Q { panel: !q.panel, filter: q.filter.clone(), ..*q }.here();
+    let to = q.beside(if q.side == Side::Filters { Side::Nothing } else { Side::Filters });
     stay(&to, shell::label("🎚️", if on { "Filtered" } else { "Filters" }), &class)
 }
 
@@ -776,17 +791,22 @@ async fn save_filter(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
         return Ok(if p.form.has("stay") { p.done() } else { Redirect::to(&format!("/calendar?kind={}", kind.slug())).into_response() });
     }
     let kind = Kind::parse(p.form.get("kind")).ok_or_else(|| Fail::bad("Say which calendar this filter is for."))?;
-    let filter = filters::asked(&p.form.0)?;
+    let films = kind == Kind::Movies;
     let mut q = Q::read(p.form.get("back"), &p.user);
-    if q.films() != (kind == Kind::Movies) {
+    if q.films() != films {
         q = Q { kind, view: View::Month, ..q };
     }
-    if p.form.has("save") {
-        app.save_filter(&p.user, kind, &filter).await?;
+    if p.form.has("undo") {
+        app.undo_filter(&p.user, films).await?;
         return Ok(Redirect::to(&q.usual()).into_response());
     }
-    let same = !p.user.prefs.paused && filter == p.user.prefs.kept(kind == Kind::Movies);
-    Ok(Redirect::to(&if same { q.usual() } else { Q { filter, own: true, ..q }.here() }).into_response())
+    let filter = if p.form.has("clear") { Filter::default() } else { filters::asked(&p.form.0)? };
+    // A page with a filter of its own, such as a saved view, leaves the usual one alone.
+    if q.own && !p.form.has("keep") {
+        return Ok(Redirect::to(&Q { filter, ..q }.here()).into_response());
+    }
+    app.save_filter(&p.user, kind, &filter).await?;
+    Ok(Redirect::to(&q.usual()).into_response())
 }
 
 async fn save_view(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
@@ -890,46 +910,53 @@ async fn feeds(State(app): State<Arc<App>>, u: User, RawQuery(raw): RawQuery) ->
     let raw = raw.unwrap_or_default();
     let chosen = parse_query(&raw).ok().map(|(k, f)| (k, write_query(k, &f)));
     let list = app.feeds(&u).await?;
+    let views = app.views(&u).await?;
     let body = html! {
+        p { a href="/calendar" { "‹ Calendar" } }
         h1 { "Calendars elsewhere" }
-        p { "Google Calendar, Apple Calendar, Outlook and others can show any of these calendars and keep them up to date." }
-        section.panel.stack {
-            h2 { "Add one" }
-            form.stack method="post" action="/calendar/feeds" {
-                (csrf(&u))
-                label { "What it shows"
-                    select name="query" {
-                        @if let Some((k, q)) = &chosen { option value=(q) { "What you were just looking at: " (k.label()) } }
-                        option value="kind=watching" { "Everything you're watching" }
-                        @for (k, _, label) in Kind::EVERY.iter().filter(|k| k.0 != Kind::Watching) { option value=(write_query(*k, &u.prefs.usual(*k == Kind::Movies))) { (label) ", with your usual filter" } }
-                        @for v in app.views(&u).await? { option value=(v.query) { "Saved view: " (v.name) } }
-                    }
-                }
-                label { "Name" input name="name" maxlength="60" value="Distrakkl" required; }
-                fieldset {
-                    legend { "How entries look" }
-                    label.check { input type="radio" name="days" value="no" checked; span { "At the time it airs, in your own time zone" } }
-                    label.check { input type="radio" name="days" value="yes"; span { "At the top of the day, without a time" } }
-                }
-                p.faint { "When a whole season arrives on one day, it's a single entry." }
-                p { button.main { "Make the calendar" } }
-            }
-        }
-        @if !list.is_empty() {
-            section.panel.stack {
-                h2 { "Yours" }
-                ul.lines {
-                    @for f in &list {
-                        li {
-                            span.grow { b { (f.name) } br; span.faint { (f.shows) @if f.all_day { ", without times" } ", last read " (super::account::when(&u, f.last_used)) } }
-                            (shell::ask(&u, "/calendar/feeds/remove", &[("id", &f.id.to_string())], "Remove", "The calendar that uses it will stop updating.", "Remove it"))
-                        }
-                    }
-                }
-            }
-        }
+        section.panel.stack { h2 { "Add one" } (feed_form(&u, chosen, &views)) }
+        @if !list.is_empty() { section.panel.stack { h2 { "Yours" } (feed_list(&u, &list)) } }
     };
     Ok(page(&app, &u, "Calendars elsewhere", At::Calendar, "narrow stack", body))
+}
+
+/// Makes a calendar for other programs. `chosen` is what is being looked at now.
+pub fn feed_form(u: &User, chosen: Option<(Kind, String)>, views: &[crate::calendar::View]) -> Html {
+    html! {
+        p.dim { "Google Calendar, Apple Calendar, Outlook and others can show any of these calendars and keep them up to date." }
+        form.stack method="post" action="/calendar/feeds" {
+            (csrf(u))
+            label { "What it shows"
+                select name="query" {
+                    @if let Some((k, q)) = &chosen { option value=(q) { "What you're looking at: " (k.label()) } }
+                    option value="kind=watching" { "Everything you're watching" }
+                    @for (k, _, label) in Kind::EVERY.iter().filter(|k| k.0 != Kind::Watching) { option value=(write_query(*k, &u.prefs.usual(*k == Kind::Movies))) { (label) ", with your usual filter" } }
+                    @for v in views { option value=(v.query) { "Saved view: " (v.name) } }
+                }
+            }
+            label { "Name" input name="name" maxlength="60" value="Distrakkl" required; }
+            fieldset {
+                legend { "How entries look" }
+                label.check { input type="radio" name="days" value="no" checked; span { "At the time it airs, in your own time zone" } }
+                label.check { input type="radio" name="days" value="yes"; span { "At the top of the day, without a time" } }
+            }
+            p.faint { "When a whole season arrives on one day, it's a single entry." }
+            p { button.main { "Make the calendar" } }
+        }
+    }
+}
+
+pub fn feed_list(u: &User, list: &[crate::feeds::Feed]) -> Html {
+    html! {
+        ul.lines {
+            @for f in list {
+                li {
+                    span.grow { b { (f.name) } br; span.faint { (f.shows) @if f.all_day { ", without times" } ", last read " (super::account::when(u, f.last_used)) } }
+                    (shell::ask(u, "/calendar/feeds/remove", &[("id", &f.id.to_string())], "Remove", "The calendar that uses it will stop updating.", "Remove it"))
+                }
+            }
+        }
+    }
 }
 
 async fn make_feed(State(app): State<Arc<App>>, p: Posted) -> Res<Html> {

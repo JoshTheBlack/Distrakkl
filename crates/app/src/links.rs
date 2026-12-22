@@ -86,6 +86,10 @@ pub struct Link {
     pub watchlist: bool,
     /// Titles still to be put on it.
     pub waiting: i64,
+    /// Its history is being read right now.
+    pub busy: bool,
+    /// How far that is, or what came of the last time since the app started.
+    pub reading: Option<String>,
 }
 
 /// What comes back with the browser, and what has to match when it does.
@@ -146,10 +150,12 @@ impl App {
         let sql = "SELECT l.service, l.name, l.secret, l.synced, l.lists, (SELECT COUNT(*) FROM (SELECT person, title FROM tracked WHERE state <> 'dismissed' UNION SELECT person, title FROM to_watch) w WHERE w.person = l.person AND NOT EXISTS (SELECT 1 FROM listed x WHERE x.person = l.person AND x.service = l.service AND x.title = w.title)) FROM link l WHERE l.person = ?";
         let rows = self.db.rows(sql, &vals![person]).await?;
         let counts = self.db.rows("SELECT service, COUNT(*) FROM play WHERE person = ? GROUP BY service", &vals![person]).await?;
+        let reading = self.reading.lock().unwrap_or_else(|e| e.into_inner());
         Ok(Service::ALL
             .into_iter()
             .map(|service| {
                 let r = rows.iter().find(|r| r.text(0) == service.name());
+                let read = reading.get(&(person, service)).filter(|_| r.is_some()).cloned();
                 Link {
                     service,
                     offered: self.offers(service),
@@ -160,6 +166,8 @@ impl App {
                     plays: counts.iter().find(|c| c.text(0) == service.name()).map_or(0, |c| c.int(1)),
                     watchlist: r.is_some_and(|r| r.flag(4)),
                     waiting: r.filter(|r| r.flag(4)).map_or(0, |r| r.int(5)),
+                    busy: read.as_ref().is_some_and(|r| r.busy),
+                    reading: read.map(|r| r.says),
                 }
             })
             .filter(|l| l.offered || l.linked || l.plays > 0)

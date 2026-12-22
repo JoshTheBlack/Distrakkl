@@ -42,6 +42,8 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/admin/invite", post(invite))
         .route("/admin/invite/cancel", post(cancel_invite))
         .route("/admin/settings/{page}", get(settings).post(save_settings))
+        .route("/admin/provider/try", post(crate::auth::try_provider))
+        .route("/admin/provider/leave", post(leave_provider))
         .route("/view-as", post(view_as))
 }
 
@@ -180,10 +182,10 @@ impl App {
         if old > 0 {
             add(&format!("{old} people haven't switched from their old password yet."), "/admin/people");
         }
-        if let Some(o) = &self.cfg.oidc
+        if let Some(o) = self.oidc()
             && o.admin_group.is_none()
         {
-            add("Administrators are chosen here. Set OIDC_ADMIN_GROUP to use a group at your sign-in provider instead.", "/admin/people");
+            add("Administrators are chosen here. You can use a group at your sign-in provider instead.", "/admin/settings/signin");
         }
         for r in self.db.rows("SELECT name, note FROM job WHERE failed > 2", &[]).await? {
             add(&format!("The job \"{}\" keeps failing: {}", r.text(0), r.text(1)), "/admin");
@@ -307,7 +309,7 @@ async fn people(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
         }
         section.panel.stack {
             h2 { "Add someone" }
-            @if app.cfg.invites.is_some() {
+            @if app.invites().is_some() {
                 p.dim { "The sign-in provider makes an invitation that works once. They create their account there and arrive here signed in." }
                 form.stack method="post" action="/admin/invite" {
                     (csrf(&u))
@@ -315,7 +317,7 @@ async fn people(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
                     @if app.mails_invites() { (super::shell::check("send", "yes", true, html! { "Email it to them" })) }
                     p { button.main { "Invite" } }
                 }
-            } @else if app.cfg.oidc.is_some() {
+            } @else if app.oidc().is_some() {
                 p { "Anyone your sign-in provider lets through can sign in here. To add someone, give them access there. If your provider is Authentik or Pocket ID, invitations can be made from this page once INVITE_PROVIDER is set." }
             } @else {
                 p.dim { "Makes a link that works once, for a week. They choose a name and add a passkey." }
@@ -333,7 +335,8 @@ async fn person(State(app): State<Arc<App>>, Admin(u): Admin, Path(id): Path<i64
         .db
         .rows("SELECT service, name, synced FROM link WHERE person = ? AND service IN ('trakt', 'simkl') ORDER BY service", &vals![id])
         .await?;
-    let grouped = app.cfg.oidc.as_ref().and_then(|o| o.admin_group.as_deref());
+    let provider = app.oidc();
+    let grouped = provider.as_ref().and_then(|o| o.admin_group.as_deref());
     let body = html! {
         p { a href="/admin/people" { "← People" } }
         div.cols {
@@ -514,13 +517,56 @@ async fn settings(State(app): State<Arc<App>>, Admin(u): Admin, Path(which): Pat
         p.dim { (intro) }
         form.panel.stack method="post" {
             (csrf(&u))
-            @for s in here.filter(|s| !s.advanced) { (field(s)) }
+            fieldset disabled[*id == "signin" && app.cfg.oidc.is_some()] { @for s in here.filter(|s| !s.advanced) { (field(s)) } }
             @if !rare.is_empty() { details { summary { "Advanced" } div.stack { @for s in &rare { (field(s)) } } } }
             p { button.main { "Save" } }
         }
+        @if *id == "signin" { (provider(&app, &u).await?) }
         @if ["libraries", "email", "titles"].contains(id) { (act(&u, &format!("/admin/test/{id}"), &[], "", "Test what is saved")) }
     };
     Ok(frame(&app, &u, &format!("/admin/settings/{id}"), title, body))
+}
+
+/// Which way people sign in now, how to change it, and what the provider has to be told.
+async fn provider(app: &App, u: &User) -> Res<Html> {
+    let (on, fixed) = (app.oidc().is_some(), app.cfg.oidc.is_some());
+    // They'd be taken for someone new the next time.
+    let sql = "SELECT COUNT(*) FROM person p WHERE p.disabled = 0 AND p.id <> ? AND p.old_password IS NULL AND NOT EXISTS (SELECT 1 FROM identity i WHERE i.person = p.id)";
+    let unknown = app.db.count(sql, &vals![u.id]).await?;
+    Ok(html! {
+        section.panel.stack {
+            h2 { @if on { "The provider is in use" } @else { "Passkeys are in use" } }
+            @if fixed { p { "The provider is set with the OIDC_ values where the server is started, so it can't be changed here." } }
+            @else if on {
+                p { "Everyone signs in with the provider." }
+                (ask(u, "/admin/provider/leave", &[], "Go back to passkeys", "Everyone needs a passkey again. People who have none need a one-time link from the People page.", "Go back to passkeys"))
+            }
+            @else if app.oidc_entered().is_some() {
+                p { "Sign in with the provider once to start using it. If that doesn't work, nothing changes." }
+                @if unknown > 0 { p.dim { (unknown) @if unknown == 1 { " other person hasn't" } @else { " other people haven't" } " signed in with it before. Send each a one-time link from the " a href="/admin/people" { "People" } " page after switching. Without one they'd get a new, empty account." } }
+                (act(u, "/admin/provider/try", &[], "main", "Sign in with it and switch over"))
+            }
+            @else { p.dim { "To use a provider, make a client for Distrakkl there, then fill in and save the form above." } }
+        }
+        section.panel.stack {
+            h2 { "What the provider needs to know" }
+            dl.facts-list {
+                @for (what, path) in [("Redirect address", "/auth/callback"), ("Address after signing out", "/login"), ("Back-channel logout address", "/auth/backchannel-logout")] {
+                    dt { (what) } dd { code { (app.cfg.link(path)) } }
+                }
+                dt { "Scopes" } dd { code { "openid profile email groups offline_access" } }
+                dt { "Grant types" } dd { "Authorization code and refresh token" }
+            }
+        }
+    })
+}
+
+async fn leave_provider(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
+    let p = p.admin()?;
+    Ok(match app.leave_provider(&p.user).await? {
+        Some(link) => Redirect::to(&link).into_response(),
+        None => p.done(),
+    })
 }
 
 async fn save_settings(State(app): State<Arc<App>>, Path(which): Path<String>, p: Posted) -> Res<Response> {

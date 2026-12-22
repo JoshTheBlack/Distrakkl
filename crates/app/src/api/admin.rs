@@ -44,6 +44,7 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(cancel_invite))
         .routes(routes!(settings, save_settings))
         .routes(routes!(test))
+        .routes(routes!(leave_provider))
 }
 
 /// What needs an administrator's attention.
@@ -282,6 +283,18 @@ async fn settings(State(app): State<Arc<App>>, KeyAdmin(_u): KeyAdmin) -> Json<V
 async fn save_settings(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Body(new): Body<BTreeMap<String, String>>) -> Done {
     app.save_settings(&u.name, &new.into_iter().collect::<Vec<_>>()).await?;
     DONE
+}
+
+#[derive(Serialize, ToSchema)]
+struct Way {
+    /// A one-time link to make a passkey with, if you have none.
+    link: Option<String>,
+}
+
+/// Go back from the sign-in provider to passkeys. Switching to one takes a browser: open `/admin/settings/signin`.
+#[utoipa::path(delete, path = "/api/v1/admin/provider", tag = "Administration", responses((status = 200, body = Way)))]
+async fn leave_provider(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin) -> Answer<Way> {
+    Ok(Json(Way { link: app.leave_provider(&u).await? }))
 }
 
 /// Try out the settings of one page: titles, libraries or email.

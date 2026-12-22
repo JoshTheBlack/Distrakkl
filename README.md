@@ -26,7 +26,7 @@ You need Docker, a free [TMDB key](https://www.themoviedb.org/settings/api), and
 
 There are no passwords.
 
-**With a sign-in provider.** Any OpenID Connect provider works; Authentik and Pocket ID are tested. Set the `OIDC_` values in `.env` and create a client there with:
+**With a sign-in provider.** Any OpenID Connect provider works; Authentik and Pocket ID are tested. Create a client there with the values below, then enter it under **Admin**, **Signing in** and sign in with it once to switch over. You can also set the `OIDC_` values in `.env`, which can't then be changed in the app.
 
 | | |
 |---|---|
@@ -35,13 +35,13 @@ There are no passwords.
 | Back-channel logout address | `https://<your address>/auth/backchannel-logout` |
 | Scopes | `openid`, `profile`, `email`, `groups`, `offline_access` |
 
-Everyone the provider lets in can use the app, so limit access there. Members of the group in `OIDC_ADMIN_GROUP` are administrators. The app checks with the provider every five minutes, so losing the group or the account takes effect within that time.
+Everyone the provider lets in can use the app, so limit access there. Members of the administrators' group are administrators. The app checks with the provider every five minutes, so losing the group or the account takes effect within that time.
 
 In Authentik, the provider also needs the grant types *authorization code* and *refresh token*, and the `offline_access` scope.
 
 **Without one.** People sign in with passkeys, and administrators make links to invite others.
 
-**Nobody can get in any more?** `docker compose exec distrakkl /distrakkl sign-in-link <user name>` prints a link that adds a new passkey. Without a user name, it makes a new administrator. With a provider, fix the access there.
+**Nobody can get in any more?** `docker compose exec distrakkl /distrakkl sign-in-link <user name>` prints a link that adds a new passkey. Without a user name, it makes a new administrator. With a provider, fix the access there. If the provider itself is gone and it was entered in the app, `/distrakkl use-passkeys` and a restart go back to passkeys.
 
 ### Inviting people
 

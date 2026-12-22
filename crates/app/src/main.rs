@@ -46,7 +46,7 @@ use config::Config;
 use crypto::Vault;
 use distrakkl_store::Db;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex as SyncMutex, RwLock, atomic::AtomicI64},
     time::Duration,
@@ -64,6 +64,8 @@ pub struct App {
     pub net: net::Net,
     pub files: Box<dyn storage::Files>,
     pub settings: RwLock<settings::Values>,
+    /// The provider people sign in with, while there is one.
+    pub sign_in: RwLock<Option<Arc<config::Oidc>>>,
     pub challenges: passkey::Challenges,
     pub proxy: images::Proxy,
     pub paces: sources::Paces,
@@ -78,8 +80,10 @@ pub struct App {
     /// One picture is drawn or read at a time, because each can take a lot of memory.
     pub drawing: Mutex<()>,
     pub cards: drawing::Cards,
-    /// Whose history is being read right now, and from where.
-    pub busy: SyncMutex<HashSet<(i64, links::Service)>>,
+    /// How far reading someone's history from a service is, or what came of the last time.
+    pub reading: SyncMutex<HashMap<(i64, links::Service), history::Reading>>,
+    /// Held while a history is read, so that it isn't read twice at once.
+    pub turns: SyncMutex<history::Turns>,
     provider: Mutex<Option<auth::Provider>>,
     recheck: Mutex<()>,
     /// Until when the sign-in provider is taken to be out of reach.
@@ -222,7 +226,9 @@ async fn run() -> Result<(), String> {
         simkl_turn: Default::default(),
         drawing: Default::default(),
         cards: Default::default(),
-        busy: Default::default(),
+        sign_in: Default::default(),
+        reading: Default::default(),
+        turns: Default::default(),
         provider: Default::default(),
         recheck: Default::default(),
         provider_away: Default::default(),
@@ -292,6 +298,19 @@ async fn emergency(handle: Option<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// For when the provider entered in the app is gone, and with it every way to sign in.
+async fn use_passkeys() -> Result<(), String> {
+    let cfg = Config::load()?;
+    if cfg.oidc.is_some() {
+        return Err("The provider is set with OIDC_ISSUER, so take that out instead.".into());
+    }
+    let db = Db::connect(&cfg.database_url).await.map_err(|e| e.to_string())?;
+    let sql = "DELETE FROM setting WHERE name = ?";
+    db.run(distrakkl_store::Stmt::new(sql, distrakkl_store::vals![auth::PROVIDER_ON])).await.map_err(|e| e.to_string())?;
+    println!("People sign in with passkeys again once Distrakkl is restarted. For one without a passkey, use sign-in-link <user name>.");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let mut args = std::env::args().skip(1);
@@ -304,7 +323,8 @@ async fn main() -> std::process::ExitCode {
     let outcome = match command.as_deref() {
         None => run().await,
         Some("sign-in-link") => emergency(args.next()).await,
-        Some(other) => Err(format!("there is no command \"{other}\"; try: health, sign-in-link [user name]")),
+        Some("use-passkeys") => use_passkeys().await,
+        Some(other) => Err(format!("there is no command \"{other}\"; try: health, sign-in-link [user name], use-passkeys")),
     };
     match outcome {
         Ok(()) => 0.into(),

@@ -6,7 +6,9 @@
 //! provider could come back in with an old passkey.
 
 use crate::{
-    App, crypto,
+    App,
+    config::Oidc,
+    crypto,
     crypto::{disguise, hash, same, token, undisguise},
     error::{ApiFail, Fail, Res},
     ids::{self, now},
@@ -106,6 +108,8 @@ struct Discovery {
 
 #[derive(Clone)]
 pub struct Provider {
+    /// The issuer as it was entered.
+    asked: String,
     meta: Discovery,
     keys: JwkSet,
     keys_at: i64,
@@ -119,6 +123,8 @@ struct PendingLogin {
     next: String,
     /// The one-time link this sign-in came from, if any.
     ticket: String,
+    /// The administrator who is trying out a provider with it.
+    trial: Option<i64>,
     expires: i64,
 }
 
@@ -196,21 +202,84 @@ pub fn keep_ticket(secret: &str, t: &Ticket, days: i64) -> Stmt {
     )
 }
 
+/// Says that the provider entered in the app is in use.
+pub const PROVIDER_ON: &str = "oidc_on";
+
 impl App {
-    fn oidc(&self) -> Res<&crate::config::Oidc> {
-        self.cfg.oidc.as_ref().ok_or_else(|| Fail::missing("page"))
+    /// The provider people sign in with, or nothing while they use passkeys.
+    pub fn oidc(&self) -> Option<Arc<Oidc>> {
+        self.sign_in.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn must_oidc(&self) -> Res<Arc<Oidc>> {
+        self.oidc().ok_or_else(|| Fail::missing("page"))
+    }
+
+    /// The provider that is filled in, whether or not it's in use. What the server was started
+    /// with goes before what is entered in the app.
+    pub fn oidc_entered(&self) -> Option<Oidc> {
+        if let Some(o) = &self.cfg.oidc {
+            return Some(o.clone());
+        }
+        Some(Oidc {
+            issuer: self.setting("oidc_issuer")?,
+            client_id: self.setting("oidc_client_id")?,
+            client_secret: self.setting("oidc_client_secret"),
+            admin_group: self.setting("oidc_admin_group"),
+        })
+    }
+
+    /// Goes back to passkeys. Whoever does it has to be able to get in afterwards, so without a
+    /// passkey they get a link to make one.
+    pub async fn leave_provider(&self, u: &User) -> Res<Option<String>> {
+        if self.cfg.oidc.is_some() {
+            return Err(Fail::bad("The provider is set where the server is started, so it can only be taken out there."));
+        }
+        if self.oidc().is_none() {
+            return Err(Fail::bad("People already sign in with passkeys."));
+        }
+        let keys = self.db.count("SELECT COUNT(*) FROM passkey WHERE person = ?", &vals![u.id]).await?;
+        let link = if keys == 0 { Some(self.make_ticket(&Ticket { person: Some(u.id), ..Default::default() }, 1).await?) } else { None };
+        self.save_note(PROVIDER_ON, "").await?;
+        self.load_settings().await?;
+        self.record(&u.name, "Went back to passkeys").await;
+        Ok(link)
+    }
+
+    /// Starts using the provider, now that this administrator has signed in with it.
+    async fn use_provider(&self, headers: &HeaderMap, person: i64, who: &Newcomer, by_group: Option<bool>) -> Res<Cookie> {
+        let me = self.session_user(headers).await?.filter(|u| u.id == person && u.admin);
+        let me = me.ok_or_else(|| Fail::new(403, "You were signed out here meanwhile. Sign in again, and try the provider once more."))?;
+        if by_group == Some(false) {
+            return Err(Fail::bad(
+                "The provider let you in, but you aren't in the administrators' group you entered, so you'd have lost your rights here. Nothing was changed. The provider also has to pass on the groups.",
+            ));
+        }
+        let sql = "SELECT person FROM identity WHERE issuer = ? AND subject = ?";
+        let known = self.db.row(sql, &vals![&who.issuer, &who.subject]).await?.map(|r| r.int(0));
+        if known.is_some_and(|k| k != me.id) {
+            return Err(Fail::bad("That account at the provider belongs to someone else here. Nothing was changed."));
+        }
+        if known.is_none() {
+            let sql = "INSERT INTO identity (issuer, subject, person, created) VALUES (?, ?, ?, ?)";
+            self.db.run(Stmt::new(sql, vals![&who.issuer, &who.subject, me.id, now()])).await?;
+        }
+        self.save_note(PROVIDER_ON, "yes").await?;
+        self.load_settings().await?;
+        self.record(&me.name, "Switched to the sign-in provider").await;
+        self.start_session(me.id, &who.sid, &who.tokens).await
     }
 
     fn site(&self) -> (String, String) {
         (self.cfg.host().into(), self.cfg.origin())
     }
 
-    async fn provider(&self) -> Res<Provider> {
+    async fn provider(&self, o: &Oidc) -> Res<Provider> {
         let mut slot = self.provider.lock().await;
-        if let Some(p) = &*slot {
+        let issuer = &o.issuer;
+        if let Some(p) = slot.as_ref().filter(|p| p.asked == *issuer) {
             return Ok(p.clone());
         }
-        let issuer = &self.oidc()?.issuer;
         let url = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
         let meta: Discovery = self.get_provider_json(&url).await?;
         if meta.issuer.trim_end_matches('/') != issuer.trim_end_matches('/') {
@@ -224,7 +293,7 @@ impl App {
             }
         }
         let keys = self.get_provider_json(&meta.jwks_uri).await?;
-        let p = Provider { meta, keys, keys_at: now() };
+        let p = Provider { asked: issuer.clone(), meta, keys, keys_at: now() };
         *slot = Some(p.clone());
         Ok(p)
     }
@@ -235,13 +304,13 @@ impl App {
     }
 
     /// Checks the signature, issuer, audience and (when it must have one) expiry of a provider's token.
-    async fn verify_token(&self, jwt: &str, need_expiry: bool) -> Res<Value> {
+    async fn verify_token(&self, o: &Oidc, jwt: &str, need_expiry: bool) -> Res<Value> {
         let head = jsonwebtoken::decode_header(jwt).map_err(login_failed)?;
         // Only public-key signatures. Accepting shared-secret ones would let the client secret forge sign-ins.
         if matches!(head.alg, Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512) {
             return Err(login_failed("token uses a shared-secret signature"));
         }
-        let mut p = self.provider().await?;
+        let mut p = self.provider(o).await?;
         let find = |p: &Provider| match &head.kid {
             Some(kid) => p.keys.find(kid).cloned(),
             None if p.keys.keys.len() == 1 => p.keys.keys.first().cloned(),
@@ -257,7 +326,7 @@ impl App {
         }
         let key = key.ok_or_else(|| login_failed("token signed by an unknown key"))?;
         let mut rules = Validation::new(head.alg);
-        rules.set_audience(&[&self.oidc()?.client_id]);
+        rules.set_audience(&[&o.client_id]);
         rules.set_issuer(&[&p.meta.issuer]);
         rules.set_required_spec_claims(if need_expiry { &["exp", "iss", "aud", "sub"][..] } else { &["iss", "aud"][..] });
         rules.leeway = 60;
@@ -266,8 +335,7 @@ impl App {
     }
 
     /// `Ok(None)` means the provider answered and refused.
-    async fn ask_for_tokens(&self, meta: &Discovery, form: &[(&str, &str)]) -> Res<Option<TokenReply>> {
-        let o = self.oidc()?;
+    async fn ask_for_tokens(&self, o: &Oidc, meta: &Discovery, form: &[(&str, &str)]) -> Res<Option<TokenReply>> {
         let mut form = form.to_vec();
         let mut req = self.net.trusted().post(&meta.token_endpoint).timeout(PATIENCE);
         let methods = &meta.token_endpoint_auth_methods_supported;
@@ -288,14 +356,14 @@ impl App {
         r.error_for_status().map_err(provider_down)?.json().await.map(Some).map_err(provider_down)
     }
 
-    async fn confirm(&self, subjects: &[String], t: &Tokens) -> Check {
-        let Ok(p) = self.provider().await else { return Check::Unreachable(None) };
+    async fn confirm(&self, o: &Oidc, subjects: &[String], t: &Tokens) -> Check {
+        let Ok(p) = self.provider(o).await else { return Check::Unreachable(None) };
         let mut access = t.access.clone();
         let mut renewed = None;
         // Renewing is what proves somebody is still allowed in: some providers keep answering
         // questions about a person who has been switched off for as long as the old token lasts.
         if let Some(refresh) = &t.refresh {
-            match self.ask_for_tokens(&p.meta, &[("grant_type", "refresh_token"), ("refresh_token", refresh)]).await {
+            match self.ask_for_tokens(o, &p.meta, &[("grant_type", "refresh_token"), ("refresh_token", refresh)]).await {
                 Ok(Some(r)) => {
                     access = r.access_token.clone();
                     renewed = Some(Tokens {
@@ -311,7 +379,7 @@ impl App {
         let Some(url) = &p.meta.userinfo_endpoint else {
             // Then the renewed ID token has to say it.
             let Some(t) = renewed else { return Check::Ended };
-            return match self.verify_token(&t.id, true).await {
+            return match self.verify_token(o, &t.id, true).await {
                 Ok(claims) => Check::Valid(Some(t), claims),
                 Err(_) => Check::Ended,
             };
@@ -328,8 +396,8 @@ impl App {
     }
 
     /// Whether the provider says this person is an administrator. None when it's left to the app.
-    fn admin_by_group(&self, claims: &Value) -> Option<bool> {
-        let wanted = self.cfg.oidc.as_ref()?.admin_group.as_ref()?;
+    fn admin_by_group(o: &Oidc, claims: &Value) -> Option<bool> {
+        let wanted = o.admin_group.as_ref()?;
         // Some providers leave the list out for somebody who is in no group at all, so a missing
         // list has to count as an empty one. Otherwise the last group could never be taken away.
         let groups = &claims["groups"];
@@ -377,24 +445,24 @@ impl App {
     async fn recheck_session(&self, id: &str, row: &Row) -> Res<bool> {
         let person = row.int(5);
         let mut changes = vec![Stmt::new("UPDATE person SET seen = ? WHERE id = ?", vals![now(), person])];
-        if let Some(o) = &self.cfg.oidc {
+        if let Some(o) = &self.oidc() {
             let tokens = self.vault.open("session", row.text(1)).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
             let sql = "SELECT subject FROM identity WHERE person = ? AND issuer = ?";
-            let issuer = self.provider().await.map(|p| p.meta.issuer).unwrap_or(o.issuer.clone());
+            let issuer = self.provider(o).await.map(|p| p.meta.issuer).unwrap_or(o.issuer.clone());
             let subjects: Vec<String> = self.db.rows(sql, &vals![person, issuer]).await?.iter().map(|r| r.text(0).into()).collect();
             let keep = |t: &Tokens| {
                 let sealed = self.vault.seal("session", &serde_json::to_string(t).unwrap_or_default());
                 Stmt::new("UPDATE session SET tokens = ? WHERE hash = ?", vals![sealed, id])
             };
             let answer =
-                if now() < self.provider_away.load(Relaxed) { Check::Unreachable(None) } else { self.confirm(&subjects, &tokens).await };
+                if now() < self.provider_away.load(Relaxed) { Check::Unreachable(None) } else { self.confirm(o, &subjects, &tokens).await };
             if matches!(answer, Check::Unreachable(_)) {
                 self.provider_away.fetch_max(now() + AWAY, Relaxed);
             }
             match answer {
                 Check::Valid(renewed, claims) => {
                     changes.extend(renewed.as_ref().map(keep));
-                    if let Some(admin) = self.admin_by_group(&claims) {
+                    if let Some(admin) = Self::admin_by_group(o, &claims) {
                         changes.push(Stmt::new("UPDATE person SET admin = ? WHERE id = ?", vals![admin, person]));
                     }
                 }
@@ -444,10 +512,10 @@ impl App {
         let sql = format!(
             "SELECT k.id, k.writes, k.used, {PERSON} FROM api_key k JOIN person p ON p.id = k.person WHERE k.hash = ? AND (k.expires = 0 OR k.expires > ?) AND p.disabled = 0 AND p.seen > ?"
         );
-        let limit = if self.cfg.oidc.is_some() { now() - KEY_OWNER_LIMIT } else { -1 };
+        let limit = if self.oidc().is_some() { now() - KEY_OWNER_LIMIT } else { -1 };
         let find = || async { self.db.row(&sql, &vals![hash(key), now(), limit]).await };
         let Some(mut row) = find().await? else { return Ok(None) };
-        if self.cfg.oidc.is_some() {
+        if self.oidc().is_some() {
             if !self.recheck_owner(row.int(3)).await? {
                 return Ok(None);
             }
@@ -494,7 +562,7 @@ impl App {
 
     /// Where the provider lives, which the browser must be allowed to send people to.
     pub fn provider_origin(&self) -> Option<String> {
-        url::Url::parse(&self.cfg.oidc.as_ref()?.issuer).ok().map(|u| u.origin().ascii_serialization())
+        url::Url::parse(&self.oidc()?.issuer).ok().map(|u| u.origin().ascii_serialization())
     }
 
     async fn start_session(&self, person: i64, sid: &str, tokens: &Tokens) -> Res<Cookie> {
@@ -559,7 +627,7 @@ impl App {
     /// administrator. Reading the log takes access to the server, which is the proof needed.
     pub async fn first_run(&self) -> Res<()> {
         let sql = "SELECT COUNT(*) FROM person WHERE admin = 1 AND disabled = 0";
-        if self.db.count(sql, &[]).await? > 0 || self.cfg.oidc.as_ref().is_some_and(|o| o.admin_group.is_some()) {
+        if self.db.count(sql, &[]).await? > 0 || self.oidc().is_some_and(|o| o.admin_group.is_some()) {
             return Ok(());
         }
         let link = self.make_ticket(&Ticket { admin: true, ..Default::default() }, 1).await?;
@@ -751,17 +819,38 @@ pub async fn login_page(State(app): State<Arc<App>>, Query(q): Query<Next>, head
         return Ok(Redirect::to(next).into_response());
     }
     let old = app.old_passwords().await? > 0;
-    Ok(shell::login(next, app.cfg.oidc.is_some(), old).into_response())
+    Ok(shell::login(next, app.oidc().is_some(), old).into_response())
 }
 
 pub async fn start(State(app): State<Arc<App>>, Query(q): Query<Next>) -> Res<Response> {
-    let p = app.provider().await?;
+    let o = app.must_oidc()?;
+    go_to_provider(&app, &o, q, None).await
+}
+
+/// An administrator signs in with a provider that isn't in use yet. When that works it is from then on.
+pub async fn try_provider(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
+    let p = p.admin()?;
+    if app.oidc().is_some() {
+        return Err(Fail::bad("The provider is in use already."));
+    }
+    let o = app.oidc_entered().ok_or_else(|| Fail::bad("Enter and save at least the issuer and the client ID first."))?;
+    if app.cfg.https() && !o.issuer.starts_with("https://") {
+        // Without encryption, anyone on the way could read the client secret and forge sign-ins.
+        return Err(Fail::bad("The issuer has to start with https://."));
+    }
+    let next = Next { next: "/admin/settings/signin".into(), ticket: String::new() };
+    go_to_provider(&app, &o, next, Some(p.user.id)).await
+}
+
+async fn go_to_provider(app: &App, o: &Oidc, q: Next, trial: Option<i64>) -> Res<Response> {
+    let p = app.provider(o).await?;
     let login = PendingLogin {
         state: token(),
         nonce: token(),
         verifier: token(),
         next: safe_next(&q.next).into(),
         ticket: q.ticket.chars().take(100).collect(),
+        trial,
         expires: now() + LOGIN_LIFE,
     };
     let mut scope = "openid email profile".to_string();
@@ -775,7 +864,7 @@ pub async fn start(State(app): State<Arc<App>>, Query(q): Query<Next>) -> Res<Re
     let mut url = url::Url::parse(&p.meta.authorization_endpoint).map_err(provider_down)?;
     url.query_pairs_mut().extend_pairs([
         ("response_type", "code"),
-        ("client_id", &app.oidc()?.client_id),
+        ("client_id", &o.client_id),
         ("redirect_uri", &app.cfg.link("/auth/callback")),
         ("scope", &scope),
         ("state", &login.state),
@@ -815,16 +904,17 @@ pub async fn callback(State(app): State<Arc<App>>, Query(q): Query<Callback>, he
     if let Some(e) = q.error {
         return Err(login_failed(format!("provider answered {e:?}")));
     }
-    let p = app.provider().await?;
+    let o = if login.trial.is_some() { Arc::new(app.oidc_entered().ok_or_else(|| Fail::missing("provider"))?) } else { app.must_oidc()? };
+    let p = app.provider(&o).await?;
     let form = [
         ("grant_type", "authorization_code"),
         ("code", q.code.as_deref().unwrap_or_default()),
         ("redirect_uri", &app.cfg.link("/auth/callback")),
         ("code_verifier", &login.verifier),
     ];
-    let reply = app.ask_for_tokens(&p.meta, &form).await?.ok_or_else(|| login_failed("code refused"))?;
+    let reply = app.ask_for_tokens(&o, &p.meta, &form).await?.ok_or_else(|| login_failed("code refused"))?;
     let id_token = reply.id_token.ok_or_else(|| login_failed("no ID token"))?;
-    let mut claims = app.verify_token(&id_token, true).await?;
+    let mut claims = app.verify_token(&o, &id_token, true).await?;
     if !same(claims["nonce"].as_str().unwrap_or_default(), &login.nonce) {
         return Err(login_failed("nonce does not match"));
     }
@@ -844,7 +934,7 @@ pub async fn callback(State(app): State<Arc<App>>, Query(q): Query<Callback>, he
             .json()
             .await
             .map_err(provider_down)?;
-        if app.admin_by_group(&claims) == Some(true) && info["groups"].is_null() {
+        if App::admin_by_group(&o, &claims) == Some(true) && info["groups"].is_null() {
             tracing::warn!(
                 "The sign-in provider names someone's groups when they sign in, but not when asked again. Administrators will lose that role within minutes. Have it include the groups in its user information too."
             );
@@ -864,13 +954,17 @@ pub async fn callback(State(app): State<Arc<App>>, Query(q): Query<Callback>, he
         name: claims["name"].as_str().unwrap_or(&handle).chars().take(100).collect(),
         handle,
         email: email.filter(|_| verified),
-        admin: app.admin_by_group(&claims).unwrap_or(false),
+        admin: App::admin_by_group(&o, &claims).unwrap_or(false),
         sid,
         tokens: Tokens { access: reply.access_token, refresh: reply.refresh_token, id: id_token },
         next: login.next,
         expires: now() + LOGIN_LIFE,
     };
     let clear = app.set_cookie(app.login_cookie(), "", 0);
+    if let Some(person) = login.trial {
+        let session = app.use_provider(&headers, person, &who, App::admin_by_group(&o, &claims)).await?;
+        return go(&who.next, [session, clear]);
+    }
 
     let sql = "SELECT p.id, p.disabled, p.name FROM identity i JOIN person p ON p.id = i.person WHERE i.issuer = ? AND i.subject = ?";
     if let Some(r) = app.db.row(sql, &vals![&who.issuer, &who.subject]).await? {
@@ -881,7 +975,7 @@ pub async fn callback(State(app): State<Arc<App>>, Query(q): Query<Callback>, he
             "UPDATE person SET email = COALESCE(?, email), old_password = NULL WHERE id = ?",
             vals![who.email.clone(), r.int(0)],
         )];
-        if let Some(admin) = app.admin_by_group(&claims) {
+        if let Some(admin) = App::admin_by_group(&o, &claims) {
             changes.push(Stmt::new("UPDATE person SET admin = ? WHERE id = ?", vals![admin, r.int(0)]));
         }
         app.db.batch(&changes).await?;
@@ -1037,14 +1131,14 @@ pub async fn join(State(app): State<Arc<App>>, Path(secret): Path<String>) -> Re
         }
         None => t.name.clone(),
     };
-    Ok(shell::join(&secret, &name, t.person.is_some(), app.cfg.oidc.is_some()).into_response())
+    Ok(shell::join(&secret, &name, t.person.is_some(), app.oidc().is_some()).into_response())
 }
 
 // ---- Passkeys ----
 
 impl App {
     fn passkeys_on(&self, headers: &HeaderMap) -> Res<()> {
-        if self.cfg.oidc.is_some() {
+        if self.oidc().is_some() {
             return Err(Fail::bad("People sign in with the provider here, not with passkeys."));
         }
         if from_here(self, headers) { Ok(()) } else { Err(login_failed("request from another site")) }
@@ -1173,8 +1267,8 @@ pub async fn logout(State(app): State<Arc<App>>, headers: HeaderMap, _p: Posted)
         let row = app.db.row("SELECT tokens FROM session WHERE hash = ?", &vals![&id]).await?;
         app.db.run(Stmt::new("DELETE FROM session WHERE hash = ?", vals![&id])).await?;
         let tokens: Option<Tokens> = row.and_then(|r| app.vault.open("session", r.text(0))).and_then(|t| serde_json::from_str(&t).ok());
-        if app.cfg.oidc.is_some()
-            && let (Some(t), Ok(p)) = (tokens.filter(|t| !t.id.is_empty()), app.provider().await)
+        if let Some(o) = app.oidc()
+            && let (Some(t), Ok(p)) = (tokens.filter(|t| !t.id.is_empty()), app.provider(&o).await)
             && let Some(mut url) = p.meta.end_session_endpoint.as_deref().and_then(|u| url::Url::parse(u).ok())
         {
             url.query_pairs_mut().extend_pairs([("id_token_hint", t.id.as_str()), ("post_logout_redirect_uri", &app.cfg.link("/login"))]);
@@ -1193,7 +1287,7 @@ pub struct LogoutNotice {
 /// no cookie is involved.
 pub async fn backchannel_logout(State(app): State<Arc<App>>, Form(f): Form<LogoutNotice>) -> Response {
     let outcome = async {
-        let c = app.verify_token(&f.logout_token, false).await?;
+        let c = app.verify_token(&*app.must_oidc()?, &f.logout_token, false).await?;
         let recent = c["iat"].as_f64().is_some_and(|t| (now() as f64 - t).abs() < 600.0);
         let is_logout = c["events"]["http://schemas.openid.net/event/backchannel-logout"].is_object();
         // The nonce rule stops an ordinary ID token from being passed off as a logout notice.

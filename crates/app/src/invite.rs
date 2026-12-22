@@ -103,6 +103,11 @@ impl Settings {
 }
 
 impl App {
+    /// How to invite people at the provider, while there is one.
+    pub fn invites(&self) -> Option<&Settings> {
+        self.cfg.invites.as_ref().filter(|_| self.oidc().is_some())
+    }
+
     async fn invite_call(&self, i: &Settings, method: Method, path: &str, body: Option<Value>) -> Res<Value> {
         let mut r = self.net.trusted().request(method, format!("{}/{path}", i.url.as_str().trim_end_matches('/')));
         r = match i.provider {
@@ -130,7 +135,7 @@ impl App {
 
     /// Asks the provider for an invitation that works once.
     pub async fn invite(&self, email: &str, send: bool) -> Res<Invited> {
-        let Some(i) = &self.cfg.invites else { return Err(Fail::bad("Invitations aren't set up.")) };
+        let Some(i) = self.invites() else { return Err(Fail::bad("Invitations aren't set up.")) };
         let email = email.trim();
         if email.len() > 190
             || !email.split_once('@').is_some_and(|(a, b)| !a.is_empty() && b.contains('.'))
@@ -162,7 +167,7 @@ impl App {
 
     /// Whether anything here can email an invitation. Pocket ID can't.
     pub fn mails_invites(&self) -> bool {
-        self.sends_mail() || self.cfg.invites.as_ref().is_some_and(|i| i.provider == Provider::Authentik)
+        self.sends_mail() || self.invites().is_some_and(|i| i.provider == Provider::Authentik)
     }
 
     async fn mail_invite(&self, i: &Settings, email: &str, link: &str, id: &str) -> Res<()> {
@@ -183,7 +188,7 @@ impl App {
 
     /// Cancels an invitation that hasn't been used yet.
     pub async fn cancel_invite(&self, sealed: &str) -> Res<()> {
-        let (Some(i), Some(id)) = (&self.cfg.invites, self.vault.open("invite", sealed)) else { return Err(Fail::missing("invitation")) };
+        let (Some(i), Some(id)) = (self.invites(), self.vault.open("invite", sealed)) else { return Err(Fail::missing("invitation")) };
         self.delete_remote(i, &id).await
     }
 

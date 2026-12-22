@@ -1,14 +1,15 @@
 //! Shared pages: making them, and what visitors see.
 
 use super::{
-    calendar::{brief, card, day_of, strip},
+    calendar::{Q, Side, brief, card, day_of, feed_form, feed_list, strip},
+    filters::stay,
     shell::{self, At, Bar, act, csrf, page},
     title,
 };
 use crate::{
     App,
     auth::{Posted, User},
-    calendar::{Kind, Mark},
+    calendar::{Kind, Mark, write_query},
     drawing::Preview,
     error::{Fail, Res},
     shares::{MOST, Page, Share, Shared, Visit},
@@ -71,29 +72,68 @@ fn read(p: &Posted) -> Page {
 async fn list(State(app): State<Arc<App>>, u: User, Query(q): Query<Of>) -> Res<Html> {
     let fresh = Page { kind: Kind::parse(&q.kind).unwrap_or(Kind::Premieres), posters: u.prefs.posters, ..Page::default() };
     let all = app.shares(&u).await?;
-    let ending = html! { input name="ending" maxlength="40" pattern=r"[A-Za-z0-9\-]{3,40}" placeholder="my-calendar"; };
+    let ending = ending();
     let body = html! {
+        p { a href="/calendar" { "‹ Calendar" } }
         h1 { "Shared calendars" }
         p { "A shared page shows what you marked as watching to anyone who has its address. They don't need an account, and can't change anything." }
         section.panel.stack {
             h2 { "Share a calendar" }
-            form.stack method="post" action="/shares" {
-                (csrf(&u))
-                (fields(&fresh, &u))
-                label { "Ending of the address, if you want one that's easy to remember" (ending) }
-                p { button.main { "Share it" } }
-            }
+            (new(&u, &fresh, &ending))
         }
-        @for s in &all { (mine(&u, s, &ending)) }
+        @for s in &all { section.panel { (mine(&u, s, &ending)) } }
         (shell::zones())
     };
     Ok(page(&app, &u, "Shared calendars", At::Calendar, "mid stack", body))
 }
 
+fn ending() -> Html {
+    html! { input name="ending" maxlength="40" pattern=r"[A-Za-z0-9\-]{3,40}" placeholder="my-calendar"; }
+}
+
+fn new(u: &User, start: &Page, ending: &Html) -> Html {
+    html! {
+        form.stack method="post" action="/shares" {
+            (csrf(u))
+            (fields(start, u))
+            label { "Ending of the address, if you want one that's easy to remember" (ending) }
+            p { button.main { "Share it" } }
+        }
+    }
+}
+
+/// The same choices beside the calendar.
+pub async fn panel(app: &App, u: &User, q: &Q) -> Res<Html> {
+    let start = Page { kind: q.kind, posters: u.prefs.posters, ..Page::default() };
+    let (all, feeds, views, ending) = (app.shares(u).await?, app.feeds(u).await?, app.views(u).await?, ending());
+    Ok(html! {
+        header { h2 { "Share" } span.grow {} (stay(&q.beside(Side::Nothing), html! { "✕" span.sr { "Close" } }, "btn small plain")) }
+        p.dim { "A shared page shows what you marked as watching to anyone who has its address. They don't need an account, and can't change anything." }
+        @for s in &all {
+            details.fact name="fact" open[all.len() == 1] {
+                summary { span.grow { b { (s.page.kind.label()) } span.says { span.faint { (s.address.split_once("://").map_or("", |a| a.1)) } } } }
+                div.values { (mine(u, s, &ending)) }
+            }
+        }
+        details.fact name="fact" open[all.is_empty()] {
+            summary { span.grow { b { "Share a page" } span.says { span.faint { "Make a new address" } } } }
+            div.values { (new(u, &start, &ending)) }
+        }
+        details.fact name="fact" {
+            summary { span.grow { b { "Subscribe in another calendar" } span.says { span.faint { @if feeds.is_empty() { "Google, Apple, Outlook and others" } @else { (feeds.len()) " in use" } } } } }
+            div.values {
+                @if !feeds.is_empty() { (feed_list(u, &feeds)) }
+                (feed_form(u, Some((q.kind, write_query(q.kind, &q.filter))), &views))
+            }
+        }
+        (shell::zones())
+    })
+}
+
 fn mine(u: &User, s: &Share, ending: &Html) -> Html {
     let id = s.id.to_string();
     html! {
-        section.panel.stack {
+        div.stack {
             div.row {
                 span.grow { a href=(s.address) { (s.address) } br; span.faint { (s.page.kind.label()) @if s.page.seen { ", with what you've seen" } @if s.in_posts { ", written under your posts" } } }
                 input.sr id={ "s" (id) } value=(s.address) readonly tabindex="-1" aria-hidden="true";
@@ -128,7 +168,7 @@ fn mine(u: &User, s: &Share, ending: &Html) -> Html {
 
 async fn make(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
     app.make_share(&p.user, &read(&p), p.form.get("ending")).await?;
-    Ok(axum::response::Redirect::to("/shares").into_response())
+    Ok(p.done())
 }
 
 async fn change(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
@@ -227,9 +267,16 @@ fn path(form: &str, name: &str) -> Res<String> {
     Ok(format!("{form}/{}", if form == "s" { name.to_string() } else { name.to_lowercase() }))
 }
 
-async fn visit(State(app): State<Arc<App>>, Path((form, name)): Path<(String, String)>, Query(q): Query<Of>) -> Res<Html> {
+async fn visit(
+    State(app): State<Arc<App>>,
+    Path((form, name)): Path<(String, String)>,
+    Query(q): Query<Of>,
+    headers: HeaderMap,
+) -> Res<Html> {
     let path = path(&form, &name)?;
     app.watch_proxy();
+    // Someone who is signed in gets a way back to their own calendar.
+    let visitor = app.session_user(&headers).await.ok().flatten();
     let mut s = app.shared(&path, q.visit()).await?;
     app.dress(&s.owner, &mut s.cards).await?;
     let (u, today) = (&s.owner, s.owner.today());
@@ -270,7 +317,12 @@ async fn visit(State(app): State<Arc<App>>, Path((form, name)): Path<(String, St
             }
         },
         count: html! { "What " (u.name) " is watching · 📊 " (s.cards.iter().map(|c| c.title).collect::<BTreeSet<_>>().len()) },
-        acts: html! {},
+        acts: html! {
+            @if let Some(v) = &visitor {
+                @if v.id == u.id { a.pill href="/calendar?share=open" { (shell::label("🔗", "Change")) } }
+                a.pill href="/calendar" { (shell::label("📅", "My calendar")) }
+            }
+        },
     };
     let some: BTreeSet<i64> = s.cards.iter().map(|c| c.day).collect();
     let body = html! {

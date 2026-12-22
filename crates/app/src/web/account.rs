@@ -87,7 +87,7 @@ const TABS: [(&str, &str); 5] = [
 async fn show(State(app): State<Arc<App>>, u: User, Query(t): Query<Tab>) -> Res<Html> {
     let tab = TABS.iter().find(|x| x.0 == t.tab).map_or("profile", |x| x.0);
     let keys = app.keys(&u).await?;
-    let passkeys = if app.cfg.oidc.is_none() { app.passkeys(&u).await? } else { vec![] };
+    let passkeys = if app.oidc().is_none() { app.passkeys(&u).await? } else { vec![] };
     let linked: Vec<_> = app.links(u.id).await?.into_iter().filter(|l| l.linked && l.service != Service::Tmdb).collect();
     let email = app.own_email(&u).await?;
     let body = html! {
@@ -96,7 +96,7 @@ async fn show(State(app): State<Arc<App>>, u: User, Query(t): Query<Tab>) -> Res
             "sign-in" => {
             section.panel.stack {
                 h2 { "Signing in" }
-                @if app.cfg.oidc.is_some() {
+                @if app.oidc().is_some() {
                     p { "You sign in through your sign-in provider, which also looks after your password and devices." }
                 } @else {
                     ul.lines {
@@ -407,7 +407,6 @@ fn service(name: &str) -> Res<Service> {
 
 async fn links(State(app): State<Arc<App>>, u: User, Query(f): Query<From>) -> Res<Html> {
     let all = app.links(u.id).await?;
-    let busy = |s: Service| app.busy.lock().unwrap_or_else(|e| e.into_inner()).contains(&(u.id, s));
     let body = html! {
         (f.back())
         h1 { "Linked accounts" }
@@ -415,16 +414,18 @@ async fn links(State(app): State<Arc<App>>, u: User, Query(f): Query<From>) -> R
         @if app.cfg.rehearsal { p.panel { "This is a rehearsal copy, so linked accounts aren't used here." } }
         @if all.is_empty() { div.panel { p { "An administrator hasn't set up Trakt or Simkl here yet." } } }
         @for l in &all {
-            section.panel.stack {
+            // While something is being read this asks for itself again, until there is an outcome.
+            @let me = format!("link-{}", l.service.name());
+            section.panel.stack id=(me) hx-get=[l.busy.then_some("/account/links")] hx-trigger=[l.busy.then_some("every 2s")] hx-select=[l.busy.then(|| format!("#{me}"))] hx-swap=[l.busy.then_some("outerHTML")] {
                 h2 { (l.service.label()) }
                 @if l.linked {
                     p {
                         "Linked to " b { (l.name) } ". "
-                        @if busy(l.service) { "Reading your history now: " (super::calendar::number(l.plays as usize)) " plays so far." }
-                        @else if l.service == Service::Tmdb { "It is used for your watchlist only." }
+                        @if l.service == Service::Tmdb { "It is used for your watchlist only." }
                         @else if l.read > 0 { (super::calendar::number(l.plays as usize)) " plays, last read " (when(&u, l.read)) "." }
                         @else { "Your history is read when you open Distrakt." }
                     }
+                    @if let Some(says) = &l.reading { p role="status" { @if l.busy { span.spin aria-hidden="true" {} " " (says) "…" } @else { (says) } } }
                     @if l.broken { p.bad { (l.service.label()) " no longer accepts this login. Link it again to carry on." } a.btn.main href={ "/account/links/start?service=" (l.service.name()) (if l.watchlist { "&lists=yes" } else { "" }) } { "Link again" } }
                     @if l.watchlist {
                         p {
@@ -439,7 +440,7 @@ async fn links(State(app): State<Arc<App>>, u: User, Query(f): Query<From>) -> R
                         // Simkl gives permission to change things apart from permission to read.
                         @else if l.service == Service::Simkl { a.btn.small href="/account/links/start?service=simkl&lists=yes" { "Add what I'm watching to my watchlist there" } }
                         @else { (act(&u, "/account/links/do", &[("do", "lists-on"), ("service", l.service.name())], "small", "Add what I'm watching to my watchlist there")) }
-                        @if l.service != Service::Tmdb { (act(&u, "/account/links/do", &[("do", "read"), ("service", l.service.name())], "small", "Read everything again")) }
+                        @if l.service != Service::Tmdb && !l.busy { (act(&u, "/account/links/do", &[("do", "read"), ("service", l.service.name())], "small", "Read everything again")) }
                         (ask(&u, "/account/links/do", &[("do", "unlink"), ("service", l.service.name())], "Unlink", "What was read stays here. You can delete it afterwards.", "Unlink"))
                     }
                 } @else {
@@ -500,7 +501,7 @@ async fn finish_link(
 async fn change_link(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
     let s = service(p.form.get("service"))?;
     match p.form.get("do") {
-        "read" if !app.cfg.rehearsal => app.read_all_again(p.user.id, s),
+        "read" if !app.cfg.rehearsal => app.read_all_again(p.user.id, s).await?,
         "lists-on" => app.set_watchlist(&p.user, s, true).await?,
         "lists-off" => app.set_watchlist(&p.user, s, false).await?,
         "unlink" => app.unlink(&p.user, s, false).await?,
