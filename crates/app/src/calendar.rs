@@ -4,7 +4,7 @@ use crate::{
     App,
     auth::User,
     error::{Fail, Res},
-    ids,
+    ids::{self, now},
     titles::marks,
 };
 use distrakkl_rules::{
@@ -15,7 +15,10 @@ use distrakkl_rules::{
 };
 use distrakkl_store::{Stmt, Val, vals};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+};
 use utoipa::ToSchema;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -423,9 +426,17 @@ impl App {
     }
 
     /// Networks to offer in the filter: those with the most to show lately.
-    pub async fn networks(&self, today: i64) -> Res<Vec<String>> {
-        let sql = "SELECT t.network, COUNT(DISTINCT t.id) AS n FROM airing a JOIN title t ON t.id = a.title WHERE a.day BETWEEN ? AND ? AND t.network <> '' GROUP BY t.network ORDER BY n DESC LIMIT 250";
-        Ok(self.db.rows(sql, &vals![today - 15, today + 30]).await?.into_iter().map(|mut r| r.take(0)).collect())
+    pub async fn networks(&self, today: i64) -> Res<Arc<Vec<String>>> {
+        let known = || self.networks.lock().unwrap_or_else(|e| e.into_inner());
+        let (counted, list) = known().clone();
+        if now() - counted < 600 && !list.is_empty() {
+            return Ok(list);
+        }
+        let sql = "SELECT t.network, COUNT(*) AS n FROM (SELECT DISTINCT title FROM airing WHERE day BETWEEN ? AND ?) a JOIN title t ON t.id = a.title WHERE t.network <> '' GROUP BY t.network ORDER BY n DESC LIMIT 250";
+        let list: Arc<Vec<_>> =
+            Arc::new(self.db.rows(sql, &vals![today - 15, today + 30]).await?.into_iter().map(|mut r| r.take(0)).collect());
+        *known() = (now(), list.clone());
+        Ok(list)
     }
 }
 

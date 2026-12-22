@@ -91,7 +91,7 @@ async fn calendar(State(app): State<Arc<App>>, KeyUser(u): KeyUser, RawQuery(raw
 /// The networks with the most on these weeks, for filtering by.
 #[utoipa::path(get, path = "/api/v1/networks", tag = "Calendar", responses((status = 200, body = Vec<String>)))]
 async fn networks(State(app): State<Arc<App>>, KeyUser(u): KeyUser) -> Answer<Vec<String>> {
-    Ok(Json(app.networks(u.today()).await?))
+    Ok(Json(app.networks(u.today()).await?.to_vec()))
 }
 
 /// Your saved views.

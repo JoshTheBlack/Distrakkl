@@ -30,6 +30,7 @@ mod storage;
 mod titles;
 mod web;
 
+use axum::serve::ListenerExt;
 use axum::{
     extract::{Request, State},
     http::{HeaderValue, header},
@@ -78,6 +79,8 @@ pub struct App {
     guessing: Mutex<()>,
     guesses: SyncMutex<HashMap<String, (i64, u32)>>,
     usage: SyncMutex<HashMap<i64, (i64, u32)>>,
+    /// The networks offered in the calendar's filter, and when they were counted.
+    networks: SyncMutex<(i64, Arc<Vec<String>>)>,
 }
 
 /// Attached to a response whose page needs a browser rule loosened.
@@ -199,6 +202,7 @@ async fn run() -> Result<(), String> {
         guessing: Default::default(),
         guesses: Default::default(),
         usage: Default::default(),
+        networks: Default::default(),
     });
     let say = |f: error::Fail| format!("{} ({})", f.message, f.detail);
     app.load_settings().await.map_err(say)?;
@@ -209,6 +213,9 @@ async fn run() -> Result<(), String> {
     tokio::spawn(app.clone().run_jobs());
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.map_err(|e| format!("port {port}: {e}"))?;
     tracing::info!(port, "ready at {}", app.cfg.origin());
+    // Send the last part of a page at once: held back to be joined with more, it waits for the
+    // browser's receipt, which can take 40 ms.
+    let listener = listener.tap_io(|connection| drop(connection.set_nodelay(true)));
     axum::serve(listener, web::router(app)).with_graceful_shutdown(stop()).await.map_err(|e| e.to_string())
 }
 

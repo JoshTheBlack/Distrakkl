@@ -1,0 +1,5 @@
+# Only what the build needs goes in, so nothing else can end up in an image by accident.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
