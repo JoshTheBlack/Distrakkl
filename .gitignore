@@ -1,0 +1,27 @@
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Planning, handoffs and throwaway work
+PLAN.md
+Questions.md
+[Hh][Aa][Nn][Dd][Oo][Ff][Ff]*.md
+NOTES.md
+scratch/
+
+# Running data
+/data/
+*.db
+*.db-*
+*.sqlite*
+
+# Build output
+target/
+
+# Local tools
+.claude/
+.vscode/
+.lean-ctx/

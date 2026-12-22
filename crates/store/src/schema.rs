@@ -1,0 +1,293 @@
+//! Every table, in one place.
+//!
+//! Names must be ordinary words on every engine, since they are never quoted; the driver test
+//! catches one that isn't.
+//!
+//! The same list creates the database on every engine and copies one engine's data to another.
+
+use crate::Dialect;
+use Kind::*;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// Text that can be part of a key or index. 191 characters is the most every engine can index.
+    Key,
+    Text,
+    Int,
+    /// Like the above, but may hold no value.
+    OptKey,
+    OptInt,
+}
+
+pub struct Table {
+    pub name: &'static str,
+    pub columns: &'static [(&'static str, Kind)],
+    /// The primary key.
+    pub key: &'static str,
+    pub unique: &'static [&'static str],
+    pub index: &'static [&'static str],
+}
+
+const fn table(name: &'static str, key: &'static str, columns: &'static [(&'static str, Kind)]) -> Table {
+    Table { name, columns, key, unique: &[], index: &[] }
+}
+
+impl Table {
+    const fn unique(mut self, u: &'static [&'static str]) -> Self {
+        self.unique = u;
+        self
+    }
+    const fn index(mut self, i: &'static [&'static str]) -> Self {
+        self.index = i;
+        self
+    }
+}
+
+pub const TABLES: &[Table] = &[
+    // --- running the app ---
+    table("setting", "name", &[("name", Key), ("value", Text)]),
+    // Background work: when each job last ran and is next due.
+    table("job", "name", &[("name", Key), ("due", Int), ("ran", Int), ("failed", Int), ("note", Text)]),
+    table("audit", "id", &[("id", Int), ("at", Int), ("who", Text), ("what", Text)]).index(&["at"]),
+    // --- people ---
+    table(
+        "person",
+        "id",
+        &[
+            ("id", Int),
+            ("name", Key),
+            // Always lower case, so that one name can't be two people.
+            ("handle", Key),
+            ("email", OptKey),
+            ("admin", Int),
+            ("disabled", Int),
+            ("zone", Key),
+            ("picture", OptKey),
+            // Only ever filled by an import from the previous version, and emptied once the person
+            // has another way to sign in.
+            ("old_password", OptKey),
+            ("prefs", Text),
+            ("created", Int),
+            ("seen", Int),
+        ],
+    )
+    .unique(&["handle"]),
+    // Who a sign-in provider says someone is.
+    table("identity", "issuer, subject", &[("issuer", Key), ("subject", Key), ("person", Int), ("created", Int)]).index(&["person"]),
+    table("passkey", "id", &[("id", Key), ("person", Int), ("name", Text), ("data", Text), ("created", Int), ("used", Int)])
+        .index(&["person"]),
+    // Tokens are kept only as hashes, here and in the next three tables.
+    table(
+        "session",
+        "hash",
+        &[
+            ("hash", Key),
+            ("person", Int),
+            ("csrf", Key),
+            ("sid", OptKey),
+            ("tokens", Text),
+            ("checked", Int),
+            ("expires", Int),
+            ("viewing_as", OptInt),
+        ],
+    )
+    .index(&["person", "sid"]),
+    table(
+        "api_key",
+        "id",
+        &[("id", Int), ("hash", Key), ("person", Int), ("name", Text), ("writes", Int), ("created", Int), ("expires", Int), ("used", Int)],
+    )
+    .unique(&["hash"])
+    .index(&["person"]),
+    // Links that work once: joining, linking an account after an import, emergency sign-in.
+    table("ticket", "hash", &[("hash", Key), ("kind", Key), ("person", OptInt), ("data", Text), ("expires", Int)]),
+    table(
+        "feed",
+        "id",
+        &[("id", Int), ("hash", Key), ("person", Int), ("name", Text), ("query", Text), ("all_day", Int), ("created", Int), ("used", Int)],
+    )
+    .unique(&["hash"])
+    .index(&["person"]),
+    // A person's own Trakt, Simkl, Sonarr and so on. `secret` is encrypted.
+    table(
+        "link",
+        "person, service",
+        &[
+            ("person", Int),
+            ("service", Key),
+            ("remote", Key),
+            ("name", Text),
+            ("secret", Text),
+            ("expires", Int),
+            ("progress", Text),
+            ("synced", Int),
+        ],
+    ),
+    table("mail", "id", &[("id", Int), ("recipient", Text), ("subject", Text), ("body", Text), ("due", Int), ("tries", Int)])
+        .index(&["due"]),
+    // --- titles: facts shared by everyone ---
+    table(
+        "title",
+        "id",
+        &[
+            ("id", Int),
+            ("movie", Int),
+            ("name", Text),
+            // Lower case, accents and a leading "the" removed: for sorting and searching.
+            ("sort", Key),
+            ("year", OptInt),
+            ("language", Key),
+            ("country", Key),
+            ("network", Text),
+            ("status", Key),
+            // Each genre between bars, as in "|crime|drama|", so one can be searched for exactly.
+            ("genres", Text),
+            ("overview", Text),
+            ("poster", Text),
+            ("runtime", OptInt),
+            ("rating", OptInt),
+            // Which service described it (see the rank of a source), and when.
+            ("source", Int),
+            ("described", Int),
+        ],
+    )
+    .index(&["sort"]),
+    // What each service calls a title. One title can have several numbers at one service.
+    table("title_ref", "source, movie, ref", &[("source", Key), ("movie", Int), ("ref", Key), ("title", Int)]).index(&["title"]),
+    // One episode's place in the calendar.
+    table(
+        "airing",
+        "title, season, number",
+        &[
+            ("title", Int),
+            ("season", Int),
+            ("number", Int),
+            // The day it airs where it airs, and the moment when a service knows it.
+            ("day", Int),
+            ("at", OptInt),
+            // 0 ordinary, 1 mid-season finale, 2 season finale, 3 series finale.
+            ("finale", Int),
+            ("name", Text),
+            ("runtime", OptInt),
+            ("source", Int),
+            // When a service last listed it. An episode that drops off a full listing is removed.
+            ("listed", Int),
+        ],
+    )
+    .index(&["day", "at"]),
+    table(
+        "movie_release",
+        "title, region, kind",
+        &[("title", Int), ("region", Key), ("kind", Int), ("day", Int), ("source", Int), ("listed", Int)],
+    )
+    .index(&["day"]),
+    // The shape of a season: enough to say how far through it someone is.
+    table(
+        "season",
+        "title, number",
+        &[
+            ("title", Int),
+            ("number", Int),
+            ("episodes", Int),
+            ("first", OptInt),
+            ("last", OptInt),
+            ("name", Text),
+            ("poster", Text),
+            ("checked", Int),
+        ],
+    ),
+    // --- calendar ---
+    table("hidden", "person, title", &[("person", Int), ("title", Int), ("created", Int)]),
+    table("view", "id", &[("id", Int), ("person", Int), ("name", Text), ("query", Text), ("position", Int)]).index(&["person"]),
+    table("share", "id", &[("id", Int), ("hash", Key), ("person", Int), ("query", Text), ("picks", Text), ("created", Int)])
+        .unique(&["hash"])
+        .index(&["person"]),
+    // --- Distrakt ---
+    table(
+        "play",
+        "person, title, season, number, at",
+        &[("person", Int), ("title", Int), ("season", Int), ("number", Int), ("at", Int), ("service", Key), ("ref", Key)],
+    ),
+    // The seasons someone is following.
+    table(
+        "tracked",
+        "person, title, season",
+        &[("person", Int), ("title", Int), ("season", Int), ("added", Int), ("state", Key), ("version", Int)],
+    ),
+    table("to_watch", "person, title", &[("person", Int), ("title", Int), ("added", Int)]),
+    // One line of one month's posts. Months are numbered year * 12 + month - 1.
+    table(
+        "month_line",
+        "person, month, title, season",
+        &[
+            ("person", Int),
+            ("month", Int),
+            ("title", Int),
+            ("season", Int),
+            ("kind", Key),
+            ("watched", OptInt),
+            ("total", OptInt),
+            ("note", Text),
+            ("created", Int),
+        ],
+    ),
+    // --- Ranker ---
+    table("board", "id", &[("id", Int), ("person", Int), ("name", Text), ("version", Int), ("position", Int), ("created", Int)])
+        .index(&["person"]),
+    table("board_list", "id", &[("id", Int), ("board", Int), ("name", Text), ("rules", Text), ("position", Int)]).index(&["board"]),
+    table("tier", "id", &[("id", Int), ("list", Int), ("name", Text), ("colour", Key), ("position", Int)]).index(&["list"]),
+    // Season 0 means the whole show or a film; real specials are never ranked on their own.
+    // No tier means the title is still in the pool.
+    table(
+        "board_item",
+        "board, title, season",
+        &[
+            ("board", Int),
+            ("title", Int),
+            ("season", Int),
+            ("list", OptInt),
+            ("tier", OptInt),
+            ("position", Int),
+            ("added", Int),
+            ("removed", OptInt),
+        ],
+    )
+    .index(&["tier"]),
+];
+
+/// The statements that create everything, safe to run on a database that already has it.
+pub(crate) fn create(d: Dialect) -> Vec<String> {
+    let mut out = vec![];
+    for t in TABLES {
+        let mut parts: Vec<String> = t
+            .columns
+            .iter()
+            .map(|(name, kind)| {
+                let sql = match kind {
+                    Key | OptKey => "VARCHAR(191)",
+                    // MySQL's TEXT stops at 64 KB.
+                    Text if d == Dialect::Mysql => "MEDIUMTEXT",
+                    Text => "TEXT",
+                    Int | OptInt => "BIGINT",
+                };
+                let need = if matches!(kind, OptKey | OptInt) { "" } else { " NOT NULL" };
+                format!("{name} {sql}{need}")
+            })
+            .collect();
+        parts.push(format!("PRIMARY KEY ({})", t.key));
+        parts.extend(t.unique.iter().map(|u| format!("UNIQUE ({})", u)));
+        let end = match d {
+            // Without this, MySQL would treat "Silo" and "silo" as the same key.
+            Dialect::Mysql => " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+            // The primary key is the table itself, which saves an index and a lookup.
+            Dialect::Sqlite => " WITHOUT ROWID",
+            Dialect::Postgres => "",
+        };
+        out.push(format!("CREATE TABLE IF NOT EXISTS {} ({}){end}", t.name, parts.join(", ")));
+        for i in t.index {
+            let exists = if d == Dialect::Mysql { "" } else { "IF NOT EXISTS " };
+            out.push(format!("CREATE INDEX {exists}ix_{}_{i} ON {} ({})", t.name, t.name, i));
+        }
+    }
+    out
+}
