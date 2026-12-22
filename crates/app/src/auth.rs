@@ -135,7 +135,11 @@ struct Newcomer {
     subject: String,
     name: String,
     handle: String,
+    /// Only when the provider checked that it's theirs.
     email: Option<String>,
+    /// The address as the provider passed it on, which is no proof of anything.
+    #[serde(default)]
+    said: Option<String>,
     admin: bool,
     sid: String,
     tokens: Tokens,
@@ -954,6 +958,7 @@ pub async fn callback(State(app): State<Arc<App>>, Query(q): Query<Callback>, he
         subject,
         name: claims["name"].as_str().unwrap_or(&handle).chars().take(100).collect(),
         handle,
+        said: email.clone(),
         email: email.filter(|_| verified),
         admin: App::admin_by_group(&o, &claims).unwrap_or(false),
         sid,
@@ -1032,6 +1037,8 @@ impl App {
             "INSERT INTO identity (issuer, subject, person, created) VALUES (?, ?, ?, ?)",
             vals![&who.issuer, &who.subject, id, now()],
         ));
+        // Many providers never say an address was checked, and this only shortens a list.
+        steps.extend(who.said.as_deref().map(crate::invite::arrived));
         self.db.batch(&steps).await?;
         self.record(&who.name, if person.is_some() { "Linked their account to the sign-in provider" } else { "Joined" }).await;
         let session = self.start_session(id, &who.sid, &who.tokens).await?;

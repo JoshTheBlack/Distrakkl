@@ -11,7 +11,7 @@ use crate::{
     ids::now,
     libraries::Kind as Library,
     links::Service,
-    settings::{Kind, PAGES, SETTINGS},
+    settings::{Kind, PAGES, SETTINGS, choices},
 };
 use axum::{
     Router,
@@ -40,7 +40,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/admin/addresses", get(addresses).post(release))
         .route("/admin/upgrade", get(upgrade))
         .route("/admin/invite", post(invite))
-        .route("/admin/invite/cancel", post(cancel_invite))
+        .route("/admin/invite/do", post(change_invite))
         .route("/admin/settings/{page}", get(settings).post(save_settings))
         .route("/admin/provider/try", post(crate::auth::try_provider))
         .route("/admin/provider/leave", post(leave_provider))
@@ -131,6 +131,11 @@ impl App {
         };
         match page {
             "email" => add("Email", self.test_mail(u).await),
+            "invites" => {
+                if let Some(r) = self.test_invites().await {
+                    add("Invitations", r);
+                }
+            }
             "titles" => self.test_sources().await.into_iter().for_each(|(what, r)| add(what, r)),
             "libraries" => {
                 let have =
@@ -307,6 +312,22 @@ async fn people(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
                 }
             }
         }
+        @let invited = app.invited(&u).await?;
+        @if !invited.is_empty() {
+            section.panel.stack {
+                h2 { "Invited, not here yet" }
+                ul.lines {
+                    @for i in &invited {
+                        @let to = |what: &str, label: &str| act(&u, "/admin/invite/do", &[("do", what), ("id", &i.id)], "small", label);
+                        li {
+                            span.grow { b { (i.email) } br; @if i.expired { span.bad { "Ran out " (when(&u, i.expires)) } } @else { span.faint { "Works until " (when(&u, i.expires)) } } }
+                            @if i.expired { (to("again", "Invite again")) (to("cancel", "Take off the list")) }
+                            @else { (to("link", "Show the link")) @if app.mails_invites() { (to("email", "Email it again")) } (to("cancel", "Cancel")) }
+                        }
+                    }
+                }
+            }
+        }
         section.panel.stack {
             h2 { "Add someone" }
             @if app.invites().is_some() {
@@ -318,7 +339,8 @@ async fn people(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
                     p { button.main { "Invite" } }
                 }
             } @else if app.oidc().is_some() {
-                p { "Anyone your sign-in provider lets through can sign in here. To add someone, give them access there. If your provider is Authentik or Pocket ID, invitations can be made from this page once INVITE_PROVIDER is set." }
+                p { "Anyone your sign-in provider lets through can sign in here. To add someone, give them access there. " }
+                p.dim { "With Authentik or Pocket ID, you can invite people from this page. " a href="/admin/settings/invites" { "Set up invitations" } }
             } @else {
                 p.dim { "Makes a link that works once, for a week. They choose a name and add a passkey." }
                 form.row method="post" action="/admin/link" { (csrf(&u)) input.grow name="name" placeholder="Their name (they can change it)" maxlength="100" aria-label="Their name"; button.main { "Make a link" } }
@@ -458,22 +480,41 @@ async fn link(State(app): State<Arc<App>>, p: Posted) -> Res<Html> {
 }
 
 async fn invite(State(app): State<Arc<App>>, p: Posted) -> Res<Html> {
-    let p = p.admin()?;
-    let i = app.invite(p.form.get("email"), p.form.has("send")).await?;
-    app.record(&p.user.name, &format!("Invited {}", p.form.get("email"))).await;
+    let i = app.invite(&p.user, p.form.get("email"), p.form.has("send")).await?;
+    Ok(invitation(&app, &p.user, &i))
+}
+
+/// An invitation with its link, to send to someone.
+fn invitation(app: &App, u: &User, i: &crate::invite::Invited) -> Html {
     let body = html! {
         @if let Some(w) = &i.warning { p.bad { (w) } }
         @if i.emailed { p.good { "It is also on its way to them by email." } }
-        (once("Invitation", &i.link, &format!("It works once, until {}.", when(&p.user, i.expires))))
-        div.row { a.btn href="/admin/people" { "Done" } (act(&p.user, "/admin/invite/cancel", &[("cancel", &i.cancel)], "risky", "Cancel this invitation")) }
+        div.panel.stack {
+            p { "Send this to that person only: whoever opens it first can create the account." }
+            div.row { input.grow id="once" value=(i.link) readonly aria-label="Invitation"; button.main data-copy="#once" { "Copy" } }
+            p.dim { "It works once, until " (when(u, i.expires)) ". The People page shows it until they sign in." }
+        }
+        div.row { a.btn href="/admin/people" { "Done" } (act(u, "/admin/invite/do", &[("do", "cancel"), ("id", &i.id)], "risky", "Cancel this invitation")) }
     };
-    Ok(frame(&app, &p.user, "/admin/people", "Invitation", body))
+    frame(app, u, "/admin/people", "Invitation", body)
 }
 
-async fn cancel_invite(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
-    let p = p.admin()?;
-    app.cancel_invite(p.form.get("cancel")).await?;
-    app.record(&p.user.name, "Cancelled an invitation").await;
+async fn change_invite(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
+    let id = p.form.get("id");
+    match p.form.get("do") {
+        "link" => return Ok(invitation(&app, &p.user, &app.invite_link(&p.user, id).await?).into_response()),
+        "again" => {
+            let who = app.invited(&p.user).await?.into_iter().find(|i| i.id == id).ok_or_else(|| Fail::missing("invitation"))?;
+            return Ok(invitation(&app, &p.user, &app.invite(&p.user, &who.email, app.mails_invites()).await?).into_response());
+        }
+        "email" => {
+            let to = app.mail_invite_again(&p.user, id).await?;
+            let body = html! { p { "The invitation is on its way to " (to) "." } p { a.btn href="/admin/people" { "Done" } } };
+            return Ok(frame(&app, &p.user, "/admin/people", "Email sent", body).into_response());
+        }
+        "cancel" => app.cancel_invite(&p.user, id).await?,
+        _ => return Err(Fail::bad("Say what to do with it.")),
+    }
     Ok(Redirect::to("/admin/people").into_response())
 }
 
@@ -503,6 +544,11 @@ async fn settings(State(app): State<Arc<App>>, Admin(u): Admin, Path(which): Pat
                     @if !value.is_empty() { (super::shell::check(&format!("clear:{}", s.name), "yes", false, html! { span.faint { "Remove the saved one" } })) }
                 }
                 Kind::List => label { (s.label) textarea name=(s.name) rows="2" { (value) } span.faint { (s.help) (more(s.name)) } },
+                _ if !choices(s.name).is_empty() => label {
+                    (s.label)
+                    select name=(s.name) { option value="" { "Not chosen" } @for (v, l) in choices(s.name) { option value=(v) selected[value == *v] { (l) } } }
+                    span.faint { (s.help) (more(s.name)) }
+                }
                 _ => label {
                     (s.label)
                     input name=(s.name) value=(value) type=(match s.kind { Kind::Address => "url", Kind::Number => "number", _ => "text" });
@@ -512,17 +558,19 @@ async fn settings(State(app): State<Arc<App>>, Admin(u): Admin, Path(which): Pat
         }
     };
     let here = SETTINGS.iter().filter(|s| s.page == *id);
+    let fixed = (*id == "signin" && app.cfg.oidc.is_some()) || (*id == "invites" && app.cfg.invites.is_some());
     let rare: Vec<_> = here.clone().filter(|s| s.advanced).collect();
     let body = html! {
         p.dim { (intro) }
         form.panel.stack method="post" {
             (csrf(&u))
-            fieldset disabled[*id == "signin" && app.cfg.oidc.is_some()] { @for s in here.filter(|s| !s.advanced) { (field(s)) } }
+            fieldset disabled[fixed] { @for s in here.filter(|s| !s.advanced) { (field(s)) } }
             @if !rare.is_empty() { details { summary { "Advanced" } div.stack { @for s in &rare { (field(s)) } } } }
-            p { button.main { "Save" } }
+            @if fixed { p.dim { "These are set where the server is started, so they can't be changed here." } } @else { p { button.main { "Save" } } }
         }
+        @if *id == "invites" && app.oidc().is_none() { p { "People sign in with passkeys now, so these aren't used. Links for new people are made on the " a href="/admin/people" { "People" } " page." } }
         @if *id == "signin" { (provider(&app, &u).await?) }
-        @if ["libraries", "email", "titles"].contains(id) { (act(&u, &format!("/admin/test/{id}"), &[], "", "Test what is saved")) }
+        @if ["libraries", "email", "titles", "invites"].contains(id) { (act(&u, &format!("/admin/test/{id}"), &[], "", "Test what is saved")) }
     };
     Ok(frame(&app, &u, &format!("/admin/settings/{id}"), title, body))
 }

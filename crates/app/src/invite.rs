@@ -4,12 +4,16 @@
 //! in the app only knows how to create and cancel an invitation.
 
 use crate::{
-    App, crypto,
+    App,
+    auth::User,
+    crypto,
     error::{Fail, Res},
     ids::now,
     mail::Mail,
 };
+use distrakkl_store::{Stmt, vals};
 use reqwest::Method;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -29,6 +33,7 @@ impl Provider {
     }
 }
 
+#[derive(Clone)]
 pub struct Settings {
     pub provider: Provider,
     pub url: Url,
@@ -43,9 +48,8 @@ pub struct Settings {
 
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct Invited {
+    pub id: String,
     pub link: String,
-    /// Send this back to cancel the invitation.
-    pub cancel: String,
     pub expires: i64,
     /// Whether it was also emailed to them.
     pub emailed: bool,
@@ -53,7 +57,38 @@ pub struct Invited {
     pub warning: Option<String>,
 }
 
+/// Someone who was invited and hasn't signed in yet.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct Pending {
+    pub id: String,
+    pub email: String,
+    pub expires: i64,
+    pub expired: bool,
+}
+
+/// What is kept about an invitation, sealed, because it holds the link.
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    email: String,
+    expires: i64,
+    made: Made,
+}
+
+/// One that ran out stays on the list for a while, so that it can be sent again.
+const KEEP_EXPIRED: i64 = 30 * 86400;
+
+/// Where an address's invitation is kept. There is one for each at most.
+fn place(email: &str) -> String {
+    crypto::hash(&format!("invite:{}", email.trim().to_lowercase()))
+}
+
+/// Takes someone off the list of those who were invited.
+pub fn arrived(email: &str) -> Stmt {
+    Stmt::new("DELETE FROM ticket WHERE hash = ? AND kind = 'invite'", vals![place(email)])
+}
+
 /// What the provider needs to cancel an invitation, and the part of the link only the guest should see.
+#[derive(Serialize, Deserialize)]
 struct Made {
     id: String,
     secret: String,
@@ -104,11 +139,51 @@ impl Settings {
 
 impl App {
     /// How to invite people at the provider, while there is one.
-    pub fn invites(&self) -> Option<&Settings> {
-        self.cfg.invites.as_ref().filter(|_| self.oidc().is_some())
+    pub fn invites(&self) -> Option<Settings> {
+        self.invites_entered().filter(|_| self.oidc().is_some())
+    }
+
+    /// What is filled in, whether or not a provider is in use. What the server was started with
+    /// goes before what is entered in the app.
+    fn invites_entered(&self) -> Option<Settings> {
+        if let Some(i) = &self.cfg.invites {
+            return Some(i.clone());
+        }
+        let provider = Provider::parse(&self.setting("invite_provider")?)?;
+        let need = |name: &str, by: Provider| if provider == by { self.setting(name) } else { Some(String::new()) };
+        Some(Settings {
+            provider,
+            url: Url::parse(&self.setting("invite_url")?).ok()?,
+            token: self.setting("invite_token")?,
+            days: self.setting("invite_days").and_then(|d| d.parse().ok()).unwrap_or(3),
+            flow: need("invite_flow", Provider::Authentik)?,
+            flow_id: need("invite_flow_id", Provider::Authentik)?,
+            // Pocket ID silently ignores groups it doesn't know, but a new account in none is of no use.
+            groups: crate::settings::words(&need("invite_groups", Provider::PocketId)?),
+        })
+    }
+
+    /// Makes an invitation at the provider and cancels it again.
+    pub async fn test_invites(&self) -> Option<Res<String>> {
+        let i = self.invites_entered()?;
+        let try_it = async {
+            let (path, body) = i.create("nobody@example.com", now() + 3600);
+            let made = self.invite_call(&i, Method::POST, path, Some(body)).await?;
+            let made = i.read(&made).ok_or_else(|| Fail::new(502, "The sign-in provider's answer couldn't be read."))?;
+            self.delete_remote(&i, &made.id).await?;
+            Ok("Made an invitation and cancelled it again. To be sure of the rest, invite an address of your own.".to_string())
+        };
+        Some(try_it.await)
     }
 
     async fn invite_call(&self, i: &Settings, method: Method, path: &str, body: Option<Value>) -> Res<Value> {
+        if self.cfg.rehearsal {
+            return Err(Fail::bad("This is a rehearsal copy, so it leaves invitations alone."));
+        }
+        if self.cfg.https() && i.url.scheme() != "https" {
+            // Anyone on the way could read the key otherwise.
+            return Err(Fail::bad("The provider's address has to start with https://."));
+        }
         let mut r = self.net.trusted().request(method, format!("{}/{path}", i.url.as_str().trim_end_matches('/')));
         r = match i.provider {
             Provider::Authentik => r.bearer_auth(&i.token),
@@ -133,27 +208,36 @@ impl App {
         .detail(format!("{status} {why}")))
     }
 
-    /// Asks the provider for an invitation that works once.
-    pub async fn invite(&self, email: &str, send: bool) -> Res<Invited> {
+    /// Asks the provider for an invitation that works once. One made earlier for the same address stops working.
+    pub async fn invite(&self, by: &User, email: &str, send: bool) -> Res<Invited> {
+        by.needs_admin()?;
         let Some(i) = self.invites() else { return Err(Fail::bad("Invitations aren't set up.")) };
-        let email = email.trim();
-        if email.len() > 190
-            || !email.split_once('@').is_some_and(|(a, b)| !a.is_empty() && b.contains('.'))
-            || email.contains(char::is_whitespace)
-        {
-            return Err(Fail::bad("Enter an email address."));
+        let email = crate::people::email(email)?.ok_or_else(|| Fail::bad("Enter an email address."))?;
+        let sql = "SELECT COUNT(*) FROM person p JOIN identity i ON i.person = p.id WHERE LOWER(p.email) = ?";
+        if self.db.count(sql, &vals![&email]).await? > 0 {
+            return Err(Fail::bad("Someone with that address has an account here already."));
         }
-        if self.cfg.rehearsal {
-            return Err(Fail::bad("This is a rehearsal copy, so it doesn't send invitations."));
-        }
+        let id = place(&email);
+        let before = self.kept(&id).await.ok();
         let expires = now() + i.days * 86400;
-        let (path, body) = i.create(email, expires);
-        let answer = self.invite_call(i, Method::POST, path, Some(body)).await?;
+        let (path, body) = i.create(&email, expires);
+        let answer = self.invite_call(&i, Method::POST, path, Some(body)).await?;
         let made = i.read(&answer).ok_or_else(|| Fail::new(502, "The sign-in provider's answer couldn't be read."))?;
-        let link = i.link(&made.secret);
+        let kept = Kept { email, expires, made };
+        if let Err(f) = self.keep(&id, &kept).await {
+            // Nobody could find it here again, so it must not go on working there.
+            self.delete_remote(&i, &kept.made.id).await.unwrap_or_else(|f| f.log());
+            return Err(f);
+        }
         let (mut emailed, mut warning) = (false, None);
+        if let Some(old) = before.filter(|b| b.expires > now())
+            && let Err(f) = self.delete_remote(&i, &old.made.id).await
+        {
+            f.log();
+            warning = Some("This invitation works, but the earlier one couldn't be cancelled. It works until it runs out.".into());
+        }
         if send {
-            match self.mail_invite(i, email, &link, &made.id).await {
+            match self.mail_invite(&i, &kept).await {
                 Ok(()) => emailed = true,
                 Err(f) => {
                     f.log();
@@ -161,8 +245,58 @@ impl App {
                 }
             }
         }
-        // Sealed, because in Authentik this ID is also the secret in the link.
-        Ok(Invited { link, cancel: self.vault.seal("invite", &made.id), expires, emailed, warning })
+        self.record(&by.name, &format!("Invited {}", kept.email)).await;
+        Ok(Invited { id, link: i.link(&kept.made.secret), expires, emailed, warning })
+    }
+
+    async fn keep(&self, id: &str, k: &Kept) -> Res<()> {
+        let data = serde_json::to_string(k).map_err(|e| Fail::bad("The invitation couldn't be saved.").detail(e))?;
+        let add = "INSERT INTO ticket (hash, kind, person, data, expires) VALUES (?, 'invite', NULL, ?, ?)";
+        self.db.batch(&[arrived(&k.email), Stmt::new(add, vals![id, self.vault.seal("invite", &data), k.expires + KEEP_EXPIRED])]).await?;
+        Ok(())
+    }
+
+    fn unseal(&self, data: &str) -> Option<Kept> {
+        serde_json::from_str(&self.vault.open("invite", data)?).ok()
+    }
+
+    async fn kept(&self, id: &str) -> Res<Kept> {
+        let row = self.db.row("SELECT data FROM ticket WHERE hash = ? AND kind = 'invite'", &vals![id]).await?;
+        row.and_then(|r| self.unseal(r.text(0))).ok_or_else(|| Fail::missing("invitation"))
+    }
+
+    /// Everyone who was invited and hasn't signed in yet.
+    pub async fn invited(&self, by: &User) -> Res<Vec<Pending>> {
+        by.needs_admin()?;
+        let rows =
+            self.db.rows("SELECT hash, data FROM ticket WHERE kind = 'invite' AND expires > ? ORDER BY expires", &vals![now()]).await?;
+        let one = |r: &distrakkl_store::Row| {
+            let k = self.unseal(r.text(1))?;
+            Some(Pending { id: r.text(0).into(), email: k.email, expires: k.expires, expired: k.expires <= now() })
+        };
+        Ok(rows.iter().filter_map(one).collect())
+    }
+
+    /// An invitation that still works, and how to send it.
+    async fn working(&self, by: &User, id: &str) -> Res<(Settings, Kept)> {
+        by.needs_admin()?;
+        let k = self.kept(id).await?;
+        let i = self.invites().ok_or_else(|| Fail::bad("Invitations aren't set up."))?;
+        if k.expires <= now() { Err(Fail::bad("That invitation has run out. Invite them again.")) } else { Ok((i, k)) }
+    }
+
+    /// The link of an invitation, for whoever sends it themselves.
+    pub async fn invite_link(&self, by: &User, id: &str) -> Res<Invited> {
+        let (i, k) = self.working(by, id).await?;
+        Ok(Invited { id: id.into(), link: i.link(&k.made.secret), expires: k.expires, emailed: false, warning: None })
+    }
+
+    /// Emails an invitation once more. Returns who it goes to.
+    pub async fn mail_invite_again(&self, by: &User, id: &str) -> Res<String> {
+        let (i, k) = self.working(by, id).await?;
+        self.mail_invite(&i, &k).await?;
+        self.record(&by.name, &format!("Emailed the invitation of {} again", k.email)).await;
+        Ok(k.email)
     }
 
     /// Whether anything here can email an invitation. Pocket ID can't.
@@ -170,26 +304,34 @@ impl App {
         self.sends_mail() || self.invites().is_some_and(|i| i.provider == Provider::Authentik)
     }
 
-    async fn mail_invite(&self, i: &Settings, email: &str, link: &str, id: &str) -> Res<()> {
+    async fn mail_invite(&self, i: &Settings, k: &Kept) -> Res<()> {
         if self.sends_mail() {
+            let until = jiff::Timestamp::from_second(k.expires).map(|t| t.strftime("%-d %B").to_string()).unwrap_or_default();
             let body = format!(
-                "Hello,\n\nYou've been invited to Distrakkl, for keeping track of what's on and what you've watched. Create your account here:\n\n{link}\n\nThen sign in at {}\n\nThe invitation works once, for {} days. If you weren't expecting it, you can ignore it.\n",
+                "Hello,\n\nYou've been invited to Distrakkl, for keeping track of what's on and what you've watched. Create your account here:\n\n{}\n\nThen sign in at {}\n\nThe invitation works once, until {until}. If you weren't expecting it, you can ignore it.\n",
+                i.link(&k.made.secret),
                 self.cfg.link("/"),
-                i.days
             );
-            return self.queue_mail(&Mail { to: email.into(), subject: "Your invitation to Distrakkl".into(), body, stop: None }).await;
+            return self.queue_mail(&Mail { to: k.email.clone(), subject: "Your invitation to Distrakkl".into(), body, stop: None }).await;
         }
         if i.provider != Provider::Authentik {
             return Err(Fail::bad("Set up email in the settings first."));
         }
-        let path = format!("api/v3/stages/invitation/invitations/{id}/send_email/");
-        self.invite_call(i, Method::POST, &path, Some(json!({"email_addresses": [email]}))).await.map(drop)
+        let path = format!("api/v3/stages/invitation/invitations/{}/send_email/", k.made.id);
+        self.invite_call(i, Method::POST, &path, Some(json!({"email_addresses": [k.email]}))).await.map(drop)
     }
 
-    /// Cancels an invitation that hasn't been used yet.
-    pub async fn cancel_invite(&self, sealed: &str) -> Res<()> {
-        let (Some(i), Some(id)) = (self.invites(), self.vault.open("invite", sealed)) else { return Err(Fail::missing("invitation")) };
-        self.delete_remote(i, &id).await
+    /// Cancels an invitation that hasn't been used, or takes one that ran out off the list.
+    pub async fn cancel_invite(&self, by: &User, id: &str) -> Res<()> {
+        by.needs_admin()?;
+        let k = self.kept(id).await?;
+        if k.expires > now() {
+            let i = self.invites().ok_or_else(|| Fail::bad("Invitations aren't set up, so the provider can't be told to cancel it."))?;
+            self.delete_remote(&i, &k.made.id).await?;
+        }
+        self.db.run(arrived(&k.email)).await?;
+        self.record(&by.name, &format!("Cancelled the invitation of {}", k.email)).await;
+        Ok(())
     }
 
     async fn delete_remote(&self, i: &Settings, id: &str) -> Res<()> {

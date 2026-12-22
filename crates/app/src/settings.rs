@@ -52,6 +52,11 @@ pub const PAGES: &[(&str, &str, &str)] = &[
         "Signing in",
         "People sign in with passkeys, unless you use a sign-in provider of your own, such as Authentik, Pocket ID or Keycloak.",
     ),
+    (
+        "invites",
+        "Invitations",
+        "Lets you invite people by email while a sign-in provider is in use. The app asks the provider for an invitation that works once, and they create their account there.",
+    ),
     ("titles", "Title information", "Where shows and films, their dates and their pictures come from. Everybody shares what is fetched."),
     ("content", "What is kept", "Anything switched off here is never stored, for anybody. Shows someone already follows are always kept."),
     (
@@ -80,6 +85,19 @@ pub const SETTINGS: &[Setting] = &[
         "Administrators' group",
         "Members of this group at the provider are administrators here, and nobody else is. Leave it empty to choose them here.",
     ),
+    s("invites", "invite_provider", Kind::Text, "Provider", "Those that can make invitations for an app."),
+    s("invites", "invite_url", Kind::Address, "Its address", "The one people open, such as https://login.example.com."),
+    s(
+        "invites",
+        "invite_token",
+        Kind::Secret,
+        "Key",
+        "In Authentik, a token of a service account that may add invitations and nothing else. In Pocket ID, an API key.",
+    ),
+    s("invites", "invite_days", Kind::Number, "Days an invitation works", "From 1 to 30, or 3 when it's empty."),
+    s("invites", "invite_flow", Kind::Text, "Authentik: enrollment flow", "Its slug, as it is in web addresses, such as distrakkl-invite."),
+    s("invites", "invite_flow_id", Kind::Text, "Authentik: ID of that flow", "The long one with dashes."),
+    s("invites", "invite_groups", Kind::List, "Pocket ID: groups", "The IDs of the groups a new account joins."),
     s(
         "titles",
         "tmdb_api_key",
@@ -203,7 +221,7 @@ pub const SETTINGS: &[Setting] = &[
         "radarr_available",
         Kind::Text,
         "When Radarr may look for a film",
-        "One of: released, inCinemas, announced. Leave it empty for released.",
+        "Once it's out digitally or on disc, unless you choose something else.",
     ),
     s("libraries", "seer_url", Kind::Address, "Seerr address", "Such as http://192.168.1.10:5055."),
     s("libraries", "seer_api_key", Kind::Secret, "Seerr key", "In Seerr, under Settings, General."),
@@ -234,6 +252,15 @@ pub fn find(name: &str) -> Option<&'static Setting> {
     SETTINGS.iter().find(|s| s.name == name)
 }
 
+/// The values a setting can have, when there are only a few.
+pub fn choices(name: &str) -> &'static [(&'static str, &'static str)] {
+    match name {
+        "radarr_available" => crate::libraries::AVAILABLE,
+        "invite_provider" => &[("authentik", "Authentik"), ("pocket-id", "Pocket ID")],
+        _ => &[],
+    }
+}
+
 pub fn purpose(name: &str) -> String {
     format!("setting/{name}")
 }
@@ -253,8 +280,13 @@ fn check(s: &Setting, value: &str) -> Res<String> {
         return Ok(String::new());
     }
     match s.name {
-        "radarr_available" if !crate::libraries::AVAILABLE.iter().any(|a| a.0 == v) => {
-            return no("write released, inCinemas or announced.");
+        n if !choices(n).is_empty() && !choices(n).iter().any(|c| c.0 == v) => {
+            return no(&format!("write {}.", choices(n).iter().map(|c| c.0).collect::<Vec<_>>().join(" or ")));
+        }
+        "invite_days" if !v.parse().is_ok_and(|d: u16| (1..=30).contains(&d)) => return no("enter a number from 1 to 30."),
+        // They become part of an address.
+        "invite_flow" | "invite_flow_id" if !v.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) => {
+            return no("it only has letters, digits, - and _.");
         }
         "zone" if jiff::tz::TimeZone::get(v).is_err() => return no("that isn't a time zone the app knows, such as Europe/London."),
         "tmdb_language" if !(v.len() <= 10 && v.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')) => return no("write it as en-US."),
@@ -313,6 +345,9 @@ impl App {
         }
         for r in self.db.rows("SELECT hash, tokens FROM session", &[]).await? {
             renew("session", r.text(1), "UPDATE session SET tokens = ? WHERE hash = ?", &vals![r.text(0)]);
+        }
+        for r in self.db.rows("SELECT hash, data FROM ticket WHERE kind = 'invite'", &[]).await? {
+            renew("invite", r.text(1), "UPDATE ticket SET data = ? WHERE hash = ?", &vals![r.text(0)]);
         }
         for r in self.db.rows("SELECT id, body FROM mail", &[]).await? {
             renew("mail", r.text(1), "UPDATE mail SET body = ? WHERE id = ?", &vals![r.int(0)]);
@@ -407,8 +442,9 @@ impl App {
 }
 
 /// Which address each secret is sent to.
-const SENT_TO: [(&str, &str); 5] = [
+const SENT_TO: [(&str, &str); 6] = [
     ("oidc_issuer", "oidc_client_secret"),
+    ("invite_url", "invite_token"),
     ("sonarr_url", "sonarr_api_key"),
     ("radarr_url", "radarr_api_key"),
     ("seer_url", "seer_api_key"),
@@ -440,6 +476,7 @@ mod tests {
         assert!(f("mail_from", "a@b.test\nBcc: x@y.test").is_err());
         assert_eq!(f("never_without_poster", "on").as_deref(), Ok("yes"));
         assert!(f("smtp_port", "99999").is_err());
+        assert!(f("invite_days", "31").is_err() && f("invite_flow", "a/../b").is_err() && f("invite_provider", "okta").is_err());
         assert!(f("zone", "Mars/Base").is_err() && f("zone", "Europe/London").is_ok());
         assert!(f("tmdb_language", "en&x=1").is_err());
     }

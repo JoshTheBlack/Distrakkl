@@ -132,7 +132,8 @@
     if (d && (e.target === d || e.target.closest('[data-close]'))) { e.preventDefault(); d.close(); d.replaceChildren(); return; }
     const copy = e.target.closest('[data-copy]');
     if (copy) {
-      const from = $(copy.dataset.copy);
+      // Either what to copy, or where it is.
+      const what = copy.dataset.copy, from = what.startsWith('#') ? $(what) : { value: what };
       try {
         await navigator.clipboard.writeText(from.value ?? from.textContent);
         copy.classList.add('done');

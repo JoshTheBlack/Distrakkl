@@ -5,7 +5,7 @@ use crate::{
     App,
     auth::KeyAdmin,
     error::Fail,
-    invite::Invited,
+    invite::{Invited, Pending},
     people::{Open, Person},
     settings::{Kind, SETTINGS, Setting},
     shares::Retired,
@@ -40,8 +40,10 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(link))
         .routes(routes!(mail_link))
         .routes(routes!(mail_unswitched))
-        .routes(routes!(invite))
+        .routes(routes!(invited, invite))
         .routes(routes!(cancel_invite))
+        .routes(routes!(invite_link))
+        .routes(routes!(mail_invite))
         .routes(routes!(settings, save_settings))
         .routes(routes!(test))
         .routes(routes!(leave_provider))
@@ -233,26 +235,35 @@ struct NewInvite {
     send: bool,
 }
 
-/// Have the sign-in provider invite someone.
+/// Everyone who was invited and hasn't signed in yet.
+#[utoipa::path(get, path = "/api/v1/admin/invitations", tag = "Administration", responses((status = 200, body = Vec<Pending>)))]
+async fn invited(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin) -> Answer<Vec<Pending>> {
+    Ok(Json(app.invited(&u).await?))
+}
+
+/// Have the sign-in provider invite someone. An earlier invitation of the same address stops working.
 #[utoipa::path(post, path = "/api/v1/admin/invitations", tag = "Administration", request_body = NewInvite, responses((status = 200, body = Invited)))]
 async fn invite(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Body(i): Body<NewInvite>) -> Answer<Invited> {
-    let made = app.invite(&i.email, i.send).await?;
-    app.record(&u.name, &format!("Invited {}", i.email.trim())).await;
-    Ok(Json(made))
+    Ok(Json(app.invite(&u, &i.email, i.send).await?))
 }
 
-#[derive(Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-struct Cancel {
-    /// What `cancel` said when it was made.
-    cancel: String,
+/// Cancel an invitation that hasn't been used, or take one that ran out off the list.
+#[utoipa::path(delete, path = "/api/v1/admin/invitations/{id}", tag = "Administration", responses((status = 204)))]
+async fn cancel_invite(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Path(id): Path<String>) -> Done {
+    app.cancel_invite(&u, &id).await?;
+    DONE
 }
 
-/// Cancel an invitation that hasn't been used.
-#[utoipa::path(post, path = "/api/v1/admin/invitations/cancel", tag = "Administration", request_body = Cancel, responses((status = 204)))]
-async fn cancel_invite(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Body(c): Body<Cancel>) -> Done {
-    app.cancel_invite(&c.cancel).await?;
-    app.record(&u.name, "Cancelled an invitation").await;
+/// The link of an invitation that still works.
+#[utoipa::path(get, path = "/api/v1/admin/invitations/{id}/link", tag = "Administration", responses((status = 200, body = Invited)))]
+async fn invite_link(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Path(id): Path<String>) -> Answer<Invited> {
+    Ok(Json(app.invite_link(&u, &id).await?))
+}
+
+/// Email an invitation once more.
+#[utoipa::path(post, path = "/api/v1/admin/invitations/{id}/email", tag = "Administration", responses((status = 204)))]
+async fn mail_invite(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Path(id): Path<String>) -> Done {
+    app.mail_invite_again(&u, &id).await?;
     DONE
 }
 
@@ -297,7 +308,7 @@ async fn leave_provider(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin) -> A
     Ok(Json(Way { link: app.leave_provider(&u).await? }))
 }
 
-/// Try out the settings of one page: titles, libraries or email.
+/// Try out the settings of one page: titles, libraries, email or invites.
 #[utoipa::path(post, path = "/api/v1/admin/settings/{page}/test", tag = "Administration", responses((status = 200, body = Vec<Tried>)))]
 async fn test(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Path(page): Path<String>) -> Answer<Vec<Tried>> {
     Ok(Json(app.try_settings(&u, &page).await?.ok_or_else(|| Fail::missing("page"))?))

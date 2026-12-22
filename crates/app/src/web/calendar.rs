@@ -41,7 +41,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/calendar/views/remove", post(remove_view))
         .route("/calendar/start", get(start).post(started))
         .route("/calendar/start/effect", get(effect))
-        .route("/calendar/feeds", get(feeds).post(make_feed))
+        .route("/calendar/feeds", post(make_feed))
         .route("/calendar/feeds/remove", post(remove_feed))
         .route("/feed/{secret}", get(feed))
         .route("/mark", post(mark))
@@ -59,7 +59,28 @@ pub enum View {
 pub enum Side {
     Nothing,
     Filters,
-    Share,
+    Share(Sheet),
+}
+
+/// What the panel for sharing shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sheet {
+    All,
+    New,
+    /// A calendar for other programs.
+    Feed,
+    /// One shared page, and the month whose picture is shown.
+    One(i64, Option<i64>),
+}
+
+impl Sheet {
+    fn read(sheet: &str, month: Option<&str>) -> Self {
+        match sheet {
+            "new" => Self::New,
+            "feed" => Self::Feed,
+            _ => sheet.parse().map_or(Self::All, |id| Self::One(id, month.and_then(day::parse_month))),
+        }
+    }
 }
 
 /// The state of a page, read from its address.
@@ -82,7 +103,7 @@ pub struct Q {
 }
 
 impl Q {
-    fn read(raw: &str, u: &User) -> Self {
+    pub fn read(raw: &str, u: &User) -> Self {
         let pairs: Vec<(String, String)> = url::form_urlencoded::parse(raw.as_bytes()).into_owned().take(500).collect();
         let get = |n: &str| pairs.iter().find(|p| p.0 == n).map(|p| p.1.as_str());
         let kind = get("kind").and_then(Kind::parse).or(Kind::parse(&u.prefs.start)).unwrap_or(Kind::Premieres);
@@ -110,7 +131,7 @@ impl Q {
             left_out: get("left_out").is_some(),
             side: match (get("filters"), get("share")) {
                 (Some(_), _) => Side::Filters,
-                (_, Some(_)) => Side::Share,
+                (_, Some(s)) => Side::Share(Sheet::read(s, get("picture"))),
                 _ => Side::Nothing,
             },
             find: get("find").and_then(|f| f.parse().ok()),
@@ -163,7 +184,15 @@ impl Q {
         match self.side {
             Side::Nothing => {}
             Side::Filters => drop(q.append_pair("filters", "open")),
-            Side::Share => drop(q.append_pair("share", "open")),
+            Side::Share(Sheet::All) => drop(q.append_pair("share", "open")),
+            Side::Share(Sheet::New) => drop(q.append_pair("share", "new")),
+            Side::Share(Sheet::Feed) => drop(q.append_pair("share", "feed")),
+            Side::Share(Sheet::One(id, month)) => {
+                q.append_pair("share", &id.to_string());
+                if let Some(m) = month {
+                    q.append_pair("picture", &day::month_name(m));
+                }
+            }
         }
         // A filter for films says nothing about a calendar of shows, and the other way round.
         if self.own && self.films() == (kind == Kind::Movies) {
@@ -201,12 +230,18 @@ impl Q {
     }
 }
 
-async fn show(State(app): State<Arc<App>>, u: User, RawQuery(raw): RawQuery) -> Res<Response> {
+async fn show(State(app): State<Arc<App>>, u: User, headers: HeaderMap, RawQuery(raw): RawQuery) -> Res<Response> {
     if !u.prefs.seen.contains("calendar") {
         return Ok(Redirect::to("/calendar/start").into_response());
     }
     app.watch_proxy();
     let q = Q::read(raw.as_deref().unwrap_or(""), &u);
+    // Going from one part of the panel to another leaves the calendar as it is.
+    if let Side::Share(sheet) = q.side
+        && headers.get("hx-target").is_some_and(|t| t == "side")
+    {
+        return Ok(shell::side(share::panel(&app, &u, &q, sheet).await?).into_response());
+    }
     let since = app.last_look(&u).await?;
     let written = app.written.load(Relaxed);
     let mut found = app.calendar(&u, &Ask { since, ..q.ask() }).await?;
@@ -221,8 +256,8 @@ async fn show(State(app): State<Arc<App>>, u: User, RawQuery(raw): RawQuery) -> 
         app.note_tally(&u, q.kind, q.month(), found.titles() as i64, &tallies).await?;
     }
     let send = !overview && found.cards.iter().any(|c| c.mark == Mark::Watching) && !app.servers_of(&u).await?.is_empty();
-    let side = if q.side == Side::Share {
-        share::panel(&app, &u, &q).await?
+    let side = if let Side::Share(sheet) = q.side {
+        share::panel(&app, &u, &q, sheet).await?
     } else if q.side == Side::Filters {
         let all = app.calendar(&u, &Ask { hidden: true, left_out: true, ..q.ask() }).await?;
         filters::panel(&u, &q, &found, &all, &app.networks(u.today()).await?)
@@ -235,14 +270,13 @@ async fn show(State(app): State<Arc<App>>, u: User, RawQuery(raw): RawQuery) -> 
         controls: html! { (kinds(&q)) (looks(&u, &q, &app.views(&u).await?)) },
         count: html! { "📊 " (number(found.titles())) },
         acts: html! {
-            (filter_pill(&u, &q))
-            @let with = Q { hidden: !q.hidden, filter: q.filter.clone(), ..q };
-            a.pill.on[!q.hidden] href=(with.here()) title=(if q.hidden { "Leave out what you hid" } else { "Show what you hid as well" }) { @if q.hidden { (shell::label("👁️", "Showing all")) } @else { (shell::label("🚫", "Hiding")) } }
             @if send { a.pill href=(q.at("send")) { (shell::label("📥", "Add all")) } }
-            (stay(&q.beside(if q.side == Side::Share { Side::Nothing } else { Side::Share }), shell::label("🔗", "Share"), if q.side == Side::Share { "pill on" } else { "pill" }))
+            @let open = matches!(q.side, Side::Share(_));
+            (stay(&q.beside(if open { Side::Nothing } else { Side::Share(Sheet::All) }), shell::label("🔗", "Share"), if open { "pill on" } else { "pill" }))
         },
     };
     let body = html! {
+        (edge(&u, &q))
         @if q.view != View::Week && !overview { (strip_of(&q, &found)) }
         // Asks now and then whether anything was added or moved since the page was made.
         div hx-get={ (q.at("changed")) "&was=" (found.version) "&written=" (written) } hx-trigger="every 60s" hx-swap="outerHTML" {}
@@ -398,12 +432,24 @@ fn looks(u: &User, q: &Q, views: &[crate::calendar::View]) -> Html {
     }
 }
 
-fn filter_pill(u: &User, q: &Q) -> Html {
-    let on = !q.filter.is_empty();
-    let paused = u.prefs.paused && !q.own;
-    let class = format!("pill{}{}", if on { " on" } else { "" }, if paused { " paused" } else { "" });
-    let to = q.beside(if q.side == Side::Filters { Side::Nothing } else { Side::Filters });
-    stay(&to, shell::label("🎚️", if on { "Filtered" } else { "Filters" }), &class)
+/// What the calendar leaves out, as two tabs at the edge of the screen.
+fn edge(u: &User, q: &Q) -> Html {
+    let filtered = !q.filter.is_empty();
+    let class = match (filtered, u.prefs.paused && !q.own) {
+        (_, true) => "tab paused",
+        (true, _) => "tab on",
+        _ => "tab",
+    };
+    let panel = q.beside(if q.side == Side::Filters { Side::Nothing } else { Side::Filters });
+    let hidden = Q { hidden: !q.hidden, filter: q.filter.clone(), ..*q }.here();
+    let tab = |i: &str, words: &str| html! { (icon(i)) span.words { (words) } };
+    html! {
+        nav.edge aria-label="What is left out" {
+            (stay(&panel, tab("filter", if filtered { "Filtered" } else { "Filters" }), class))
+            @if q.hidden { (stay(&hidden, tab("eye", "Showing what you hid"), "tab")) }
+            @else { (stay(&hidden, tab("hide", "Leaving out what you hid"), "tab on")) }
+        }
+    }
 }
 
 async fn look(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
@@ -860,29 +906,14 @@ async fn started(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
 
 // ---- Feeds for other calendars ----
 
-async fn feeds(State(app): State<Arc<App>>, u: User, RawQuery(raw): RawQuery) -> Res<Html> {
-    let raw = raw.unwrap_or_default();
-    let chosen = parse_query(&raw).ok().map(|(k, f)| (k, write_query(k, &f)));
-    let list = app.feeds(&u).await?;
-    let views = app.views(&u).await?;
-    let body = html! {
-        p { a href="/calendar" { "‹ Calendar" } }
-        h1 { "Calendars elsewhere" }
-        section.panel.stack { h2 { "Add one" } (feed_form(&u, chosen, &views)) }
-        @if !list.is_empty() { section.panel.stack { h2 { "Yours" } (feed_list(&u, &list)) } }
-    };
-    Ok(page(&app, &u, "Calendars elsewhere", At::Calendar, "narrow stack", body))
-}
-
-/// Makes a calendar for other programs. `chosen` is what is being looked at now.
-pub fn feed_form(u: &User, chosen: Option<(Kind, String)>, views: &[crate::calendar::View]) -> Html {
+/// Makes a calendar for other programs. `q` is what is being looked at now.
+pub fn feed_form(u: &User, q: &Q, views: &[crate::calendar::View]) -> Html {
     html! {
-        p.dim { "Google Calendar, Apple Calendar, Outlook and others can show any of these calendars and keep them up to date." }
-        form.stack method="post" action="/calendar/feeds" {
+        form.stack method="post" action="/calendar/feeds" hx-post="/calendar/feeds" hx-target="#side" hx-select="#side > *" hx-swap="innerHTML scroll:top" {
             (csrf(u))
             label { "What it shows"
                 select name="query" {
-                    @if let Some((k, q)) = &chosen { option value=(q) { "What you're looking at: " (k.label()) } }
+                    option value=(write_query(q.kind, &q.filter)) { "What you're looking at: " (q.kind.label()) }
                     option value="kind=watching" { "Everything you're watching" }
                     @for (k, _, label) in Kind::EVERY.iter().filter(|k| k.0 != Kind::Watching) { option value=(write_query(*k, &u.prefs.usual(*k == Kind::Movies))) { (label) ", with your usual filter" } }
                     @for v in views { option value=(v.query) { "Saved view: " (v.name) } }
@@ -895,7 +926,7 @@ pub fn feed_form(u: &User, chosen: Option<(Kind, String)>, views: &[crate::calen
                 label.check { input type="radio" name="days" value="yes"; span { "At the top of the day, without a time" } }
             }
             p.faint { "When a whole season arrives on one day, it's a single entry." }
-            p { button.main { "Make the calendar" } }
+            p { button.main { "Make the address" } }
         }
     }
 }
@@ -916,15 +947,19 @@ pub fn feed_list(u: &User, list: &[crate::feeds::Feed]) -> Html {
 async fn make_feed(State(app): State<Arc<App>>, p: Posted) -> Res<Html> {
     let link = app.make_feed(&p.user, p.form.get("name"), p.form.get("query"), p.form.get("days") == "yes").await?;
     let local = link.split_once("://").map_or("", |l| l.1);
+    let done = share::beside(&p, Sheet::All);
     let body = html! {
         (super::account::once("Your calendar's address", &link, "Anyone who has the address can see this calendar, so treat it like a password."))
         div.row {
             a.btn.main href={ "https://calendar.google.com/calendar/r?cid=" (encode(&format!("webcal://{local}"))) } rel="noreferrer" target="_blank" { "Add to Google Calendar" }
             a.btn href={ "webcal://" (local) } { "Add to this device" }
-            a.btn href="/calendar/feeds" { "Done" }
         }
         p.dim { "Google looks for changes a few times a day at most, so a new entry can take until tomorrow to appear there." }
+        p { @if p.part { (share::within(&done, html! { "Done" }, "btn")) } @else { a.btn href=(done) { "Done" } } }
     };
+    if p.part {
+        return Ok(shell::side(html! { header { h2 { "Share" } } div.sheet { section.stack { (body) } } }));
+    }
     Ok(page(&app, &p.user, "Your calendar's address", At::Calendar, "narrow stack", body))
 }
 

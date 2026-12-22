@@ -1,6 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg"><g fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
 <symbol id="eye" viewBox="0 0 24 24"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></symbol>
 <symbol id="hide" viewBox="0 0 24 24"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/><path d="M2 2l20 20"/></symbol>
+<symbol id="filter" viewBox="0 0 24 24"><path d="M3 4h18l-7 9v7l-4-2v-5z"/></symbol>
 <symbol id="left" viewBox="0 0 24 24"><path d="M11 3 3 12l8 9M12 12h9"/></symbol>
 <symbol id="right" viewBox="0 0 24 24"><path d="m13 3 8 9-8 9M12 12H3"/></symbol>
 </g></svg>

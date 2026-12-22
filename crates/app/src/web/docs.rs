@@ -193,7 +193,15 @@ mod tests {
         ("/admin/link/cancel", &["delete /admin/links/{id}"]),
         ("/admin/addresses", &["post /admin/addresses/release"]),
         ("/admin/invite", &["post /admin/invitations"]),
-        ("/admin/invite/cancel", &["post /admin/invitations/cancel"]),
+        (
+            "/admin/invite/do",
+            &[
+                "delete /admin/invitations/{id}",
+                "get /admin/invitations/{id}/link",
+                "post /admin/invitations/{id}/email",
+                "post /admin/invitations",
+            ],
+        ),
         ("/admin/settings/{page}", &["patch /admin/settings"]),
         // Trying one means signing in with it, which takes a browser.
         ("/admin/provider/try", &[]),

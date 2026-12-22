@@ -6,12 +6,13 @@ Distrakkl has been rewritten from the ground up. Your shows, history, rankings, 
 
 ### Signing in
 - **No more passwords.** You sign in with a passkey, or through your own sign-in provider if your administrator has set one up. An old password works once, to set up the new way. Administrators can switch to a provider and back under Admin, Signing in.
-- **Invitations** are made from inside the app.
+- **Invitations** are made from inside the app, which lists who hasn't joined yet, sends an invitation again or cancels it.
 
 ### Calendar
 - **Filter by anything:** genre, language, country, network, age rating, status, kind of show, rating, keyword and service. The filters open beside the calendar, which changes as you press + or −, and say how many titles each choice hides. Every press is kept, and Undo takes it back.
 - **Watching and Hide** on every title. Watching puts it on your Distrakt, and films on Intend to watch.
 - **See what changed** since you last looked, month by month.
+- **Share** beside the calendar: shared pages, their preview pictures and calendars for other apps, all in one panel that can be made wider.
 - **Subscribe** to any calendar from Google Calendar, Apple Calendar or Outlook.
 
 ### Distrakt

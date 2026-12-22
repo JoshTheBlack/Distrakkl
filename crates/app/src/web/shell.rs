@@ -139,7 +139,12 @@ pub fn page_with(app: &App, u: &User, title: &str, at: At, width: &str, bar: Bar
                 }
             }
             main class=(width) { (body) }
-            @if matches!(at, At::Calendar | At::Ranker) { aside id="side" aria-label="Options" { (bar.side) } }
+            @if matches!(at, At::Calendar | At::Ranker) {
+                // Outside of the panel, so that it stays as wide as it was while its contents change.
+                input.sr id="wide" type="checkbox" aria-label="Wider panel";
+                label.widen for="wide" title="Wider or narrower" { (assets::icon("left")) }
+                (side(bar.side))
+            }
             (credits())
             dialog id="panel" aria-label="Details" {}
             // What can be done with something small, beside it.
@@ -147,6 +152,11 @@ pub fn page_with(app: &App, u: &User, title: &str, at: At, width: &str, bar: Bar
             div id="notices" role="status" {}
         },
     )
+}
+
+/// What is open beside a page.
+pub fn side(body: Html) -> Html {
+    html! { aside id="side" aria-label="Options" { (body) } }
 }
 
 /// Where the information comes from. TMDB's terms ask for its mark and this sentence.
