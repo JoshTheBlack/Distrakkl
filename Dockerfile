@@ -16,8 +16,10 @@ COPY --from=build /distrakkl /distrakkl
 # Creating the folder here gives a new volume the right owner. Nothing in this image could fix it later.
 COPY --from=build --chown=65532:65532 /empty /data
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+# There is no /tmp here, and SQLite needs somewhere to put large sorts.
+ENV SQLITE_TMPDIR=/data
 USER 65532:65532
 EXPOSE 8080
 VOLUME /data
-HEALTHCHECK --interval=60s --timeout=5s --start-period=60s CMD ["/distrakkl", "health"]
+HEALTHCHECK --interval=60s --timeout=5s --start-period=120s --start-interval=5s CMD ["/distrakkl", "health"]
 ENTRYPOINT ["/distrakkl"]

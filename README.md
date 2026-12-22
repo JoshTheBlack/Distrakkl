@@ -1,0 +1,92 @@
+# Distrakkl
+
+A calendar of TV premieres and films, a tracker for what you're watching, and tier lists for ranking it all. You run it yourself, for as many people as you like.
+
+- **Calendar.** New shows, season premieres, finales, every episode, or films, by day, week or month. Mark a title as watching, or hide it. Filter by genre, language, country and network, save views, share them, or subscribe from Google Calendar.
+- **Distrakt.** A month board of what you're watching, what starts and ends, and what to catch up on. It writes your monthly post for Discord, in your own wording and split to fit.
+- **Ranker.** Drag shows, seasons or films into tiers, or answer "which is better?" questions and let it work out the place. Lists can share one pool of titles.
+- **Linked accounts.** Bring in watch history from Trakt and Simkl, and keep them up to date with what you mark. Both are optional.
+- **Sonarr, Radarr and Seerr.** Send a title to your server with one button.
+- **An API for everything.** Whatever a person can do on the pages, a program can do with a key. The app describes it at `/api/docs`.
+
+It is one 20 MB container that uses around 10 to 20 MB of memory. SQLite is built in; PostgreSQL, MySQL and MariaDB also work.
+
+## Start it
+
+You need Docker, a free [TMDB key](https://www.themoviedb.org/settings/api), and an address with HTTPS in front of the app. Only `http://localhost` works without HTTPS.
+
+1. Copy [compose.yml](compose.yml) and [.env.example](.env.example) to a folder. Rename the second to `.env` and fill in `APP_URL` and `APP_KEY`.
+2. Run `docker compose up -d`.
+3. Run `docker compose logs`. It shows a link that makes you the first administrator. If you set an administrators' group (below), just sign in instead.
+4. Under **Admin**, enter your TMDB key. The calendar fills within a minute or so, and details follow in the background.
+
+**Keep `APP_KEY` safe.** It encrypts saved keys and logins. Without it they can't be read, and have to be entered again.
+
+## Signing in
+
+There are no passwords.
+
+**With a sign-in provider.** Any OpenID Connect provider works; Authentik and Pocket ID are tested. Set the `OIDC_` values in `.env` and create a client there with:
+
+| | |
+|---|---|
+| Redirect address | `https://<your address>/auth/callback` |
+| Address after signing out | `https://<your address>/login` |
+| Back-channel logout address | `https://<your address>/auth/backchannel-logout` |
+| Scopes | `openid`, `profile`, `email`, `groups`, `offline_access` |
+
+Everyone the provider lets in can use the app, so limit access there. Members of the group in `OIDC_ADMIN_GROUP` are administrators. The app checks with the provider every five minutes, so losing the group or the account takes effect within that time.
+
+In Authentik, the provider also needs the grant types *authorization code* and *refresh token*, and the `offline_access` scope.
+
+**Without one.** People sign in with passkeys, and administrators make links to invite others.
+
+**Nobody can get in any more?** `docker compose exec distrakkl /distrakkl sign-in-link <user name>` prints a link that adds a new passkey. Without a user name, it makes a new administrator. With a provider, fix the access there.
+
+### Inviting people
+
+Administrators can invite people from the app. With a provider, that needs a key that may only create invitations; see the `INVITE_` values in [.env.example](.env.example). When email is set up, the app sends the invitation itself.
+
+## Trakt and Simkl
+
+Both are optional, and an administrator sets them up under **Admin**, **Title information**. Create an app at [trakt.tv](https://trakt.tv/oauth/applications) or [simkl.com](https://simkl.com/settings/developer) with the redirect address `https://<your address>/auth/trakt/callback` or `https://<your address>/auth/simkl/callback`.
+
+Without a Trakt client ID, the app never contacts Trakt.
+
+## Moving from Distrakkl 1.3.2
+
+Only version 1.3.2 can be brought over, so update to that first.
+
+1. Stop the old app and **make a copy of its data folder**.
+2. The old container ran as root and this one doesn't, so hand the folder over: `chown -R 65532:65532 <folder>`.
+3. Set `APP_URL` and keep `ENCRYPTION_KEY` as it was (the old `PUBLIC_BASE_URL` name works too). Point your reverse proxy at port **8080** instead of 8000.
+4. Start this version on the same folder. It reads `app.db`, writes everything to a new `distrakkl.db`, and says in the log what it brought over and what it couldn't. This takes a few seconds.
+5. If you use a sign-in provider, register the addresses above. For passkeys, the web address must stay the same.
+
+People use their old password once more, to connect their account to the provider or to add a passkey. It is deleted at that moment, and any that are left are deleted after 90 days.
+
+`app.db` isn't changed. To go back, start the old version on it again; anything done in the new version since then stays behind. Once you're happy, delete `app.db`, because it still holds the old passwords in hashed form.
+
+## Try changes on a copy
+
+Set `REHEARSAL=true` on a second container with a **copy** of the data. It reads new dates as usual but changes nothing elsewhere: no email, no changes at Trakt or Simkl, nothing sent to your servers. Administrators can also look at it as any other person. Never set this on the real one.
+
+## Back up
+
+Back up the data folder and `APP_KEY`. To copy a running SQLite database safely, use `sqlite3 distrakkl.db ".backup copy.db"`, or stop the app first. For another database, use its own tools, and still back up the folder: uploaded pictures are in it, unless you use S3 storage.
+
+## Develop
+
+Only Docker is needed. [CLAUDE.md](CLAUDE.md) says how the code is organised, and [docs/drivers.md](docs/drivers.md) how to add a database, file storage or way to send email.
+
+```sh
+dev/setup.sh       # the build container and the databases to test against
+dev/start.sh test  # builds and starts the app at http://localhost:8090
+dev/check.sh       # everything that has to pass before a change goes in
+```
+
+## Credits
+
+This product uses the TMDB API but is not endorsed or certified by TMDB. Calendar data also comes from Simkl and, when set up, Trakt.
+
+The code is under the [MIT license](LICENSE). What others wrote is listed in [VENDORED.md](crates/app/assets/VENDORED.md).

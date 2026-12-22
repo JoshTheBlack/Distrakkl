@@ -1,0 +1,19 @@
+services:
+  distrakkl:
+    image: ghcr.io/joshtheblack/distrakkl:latest
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - data:/data
+    # For a reverse proxy on this machine. If yours is a container, put both on one network and
+    # remove this.
+    ports:
+      - 127.0.0.1:8080:8080
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 128
+
+volumes:
+  data:

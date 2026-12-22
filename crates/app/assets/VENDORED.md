@@ -7,7 +7,7 @@ Each is stored exactly as published and served by the app itself. A test compare
 | htmx.js | npm `htmx.org`, `dist/htmx.min.js` | 2.0.11 | d6fdc75f204e6bdefa99b69bf1e6d4ac69b8a364f77929f45c13476b4000f717 |
 | sortable.js | npm `sortablejs`, `Sortable.min.js` | 1.15.7 | bf4241bc73fef7f11c59a283a69fe8051cdd31c6d8ff5a2b9ba219e7831fcf76 |
 
-The fonts are Bebas Neue and Inter, both under the SIL Open Font License 1.1.
+The fonts are Bebas Neue and [Inter](https://github.com/rsms/inter), both under the SIL Open Font License 1.1, whose text for Inter is in [inter-license.txt](inter-license.txt). They came with version 1 of this app: `bebas-neue.woff2` (v16, Latin), `inter-400.woff2` and `inter-700.woff2` (v20, Latin) for the pages, and `inter-bold.ttf` for drawing ranking pictures.
 
 ## What the last check found (22 December 2026)
 

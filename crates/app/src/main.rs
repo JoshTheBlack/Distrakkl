@@ -118,9 +118,22 @@ pub async fn headers(State(app): State<Arc<App>>, req: Request, next: Next) -> R
     r
 }
 
+/// The previous version ran as root, so after an upgrade its folder usually belongs to root.
+fn writable(folder: &str) -> Result<(), String> {
+    let probe = PathBuf::from(folder).join(".can-write");
+    std::fs::create_dir_all(folder).and_then(|()| std::fs::write(&probe, "")).and_then(|()| std::fs::remove_file(&probe)).map_err(|e| {
+        format!(
+            "can't write to {folder} ({e}). The image runs as user 65532; the folder has to belong to it: chown -R 65532:65532 <folder>"
+        )
+    })
+}
+
 /// Opens the database, creating it when it's new, and brings the previous version's data over when
 /// that is there and hasn't been yet.
 async fn open(cfg: &Config) -> Result<Db, String> {
+    if cfg.s3.is_none() || cfg.database_url.starts_with("sqlite:") {
+        writable(&cfg.data_dir)?;
+    }
     let say = |e: distrakkl_store::Error| format!("the database: {e}");
     let db = Db::connect(&cfg.database_url).await.map_err(say)?;
     db.create_schema().await.map_err(say)?;
