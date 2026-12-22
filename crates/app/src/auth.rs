@@ -148,7 +148,8 @@ enum Check {
     /// Still welcome, with new tokens if they were renewed, and what the provider says about them now.
     Valid(Option<Tokens>, Value),
     Ended,
-    Unreachable,
+    /// No answer. Tokens that were renewed before that still have to be kept, as the old ones may no longer work.
+    Unreachable(Option<Tokens>),
 }
 
 fn login_failed(detail: impl ToString) -> Fail {
@@ -281,25 +282,12 @@ impl App {
     }
 
     async fn confirm(&self, subjects: &[String], t: &Tokens) -> Check {
-        let Ok(p) = self.provider().await else { return Check::Unreachable };
+        let Ok(p) = self.provider().await else { return Check::Unreachable(None) };
         let mut access = t.access.clone();
         let mut renewed = None;
-        for attempt in 0..2 {
-            if let Some(url) = &p.meta.userinfo_endpoint {
-                match self.net.trusted().get(url).bearer_auth(&access).send().await {
-                    Ok(r) if r.status().is_success() => {
-                        let Ok(v) = r.json::<Value>().await else { return Check::Unreachable };
-                        let known = subjects.iter().any(|s| same(s, v["sub"].as_str().unwrap_or_default()));
-                        return if known { Check::Valid(renewed, v) } else { Check::Ended };
-                    }
-                    Ok(r) if r.status().is_client_error() => {}
-                    _ => return Check::Unreachable,
-                }
-            } else if attempt == 1 {
-                return Check::Valid(renewed, Value::Null);
-            }
-            // The access token may simply have expired. Renewing it proves the person is still allowed.
-            let (0, Some(refresh)) = (attempt, &t.refresh) else { return Check::Ended };
+        // Renewing is what proves somebody is still allowed in: some providers keep answering
+        // questions about a person who has been switched off for as long as the old token lasts.
+        if let Some(refresh) = &t.refresh {
             match self.ask_for_tokens(&p.meta, &[("grant_type", "refresh_token"), ("refresh_token", refresh)]).await {
                 Ok(Some(r)) => {
                     access = r.access_token.clone();
@@ -310,20 +298,34 @@ impl App {
                     });
                 }
                 Ok(None) => return Check::Ended,
-                Err(_) => return Check::Unreachable,
+                Err(_) => return Check::Unreachable(None),
             }
         }
-        Check::Ended
+        let Some(url) = &p.meta.userinfo_endpoint else {
+            // Then the renewed ID token has to say it.
+            let Some(t) = renewed else { return Check::Ended };
+            return match self.verify_token(&t.id, true).await {
+                Ok(claims) => Check::Valid(Some(t), claims),
+                Err(_) => Check::Ended,
+            };
+        };
+        match self.net.trusted().get(url).bearer_auth(&access).send().await {
+            Ok(r) if r.status().is_success() => {
+                let Ok(v) = r.json::<Value>().await else { return Check::Unreachable(renewed) };
+                let known = subjects.iter().any(|s| same(s, v["sub"].as_str().unwrap_or_default()));
+                if known { Check::Valid(renewed, v) } else { Check::Ended }
+            }
+            Ok(r) if r.status().is_client_error() => Check::Ended,
+            _ => Check::Unreachable(renewed),
+        }
     }
 
     /// Whether the provider says this person is an administrator. None when it's left to the app.
     fn admin_by_group(&self, claims: &Value) -> Option<bool> {
         let wanted = self.cfg.oidc.as_ref()?.admin_group.as_ref()?;
+        // Some providers leave the list out for somebody who is in no group at all, so a missing
+        // list has to count as an empty one. Otherwise the last group could never be taken away.
         let groups = &claims["groups"];
-        // A provider that sends no groups at all isn't saying that somebody was removed from one.
-        if groups.is_null() {
-            return None;
-        }
         let has = |g: &str| wanted.split(',').any(|w| w.trim() == g);
         Some(groups.as_array().map_or_else(|| groups.as_str().is_some_and(has), |a| a.iter().filter_map(Value::as_str).any(has)))
     }
@@ -343,8 +345,13 @@ impl App {
                 Some(fresh) => row = fresh,
                 None => return Ok(None),
             }
-            if now() - row.int(2) > RECHECK && !self.recheck_session(&id, &row).await? {
-                return Ok(None);
+            if now() - row.int(2) > RECHECK {
+                if !self.recheck_session(&id, &row).await? {
+                    return Ok(None);
+                }
+                // What was just learned counts for this request already.
+                let Some(fresh) = find().await? else { return Ok(None) };
+                row = fresh;
             }
         }
         let mut u = user(&row, 5);
@@ -368,17 +375,23 @@ impl App {
             let sql = "SELECT subject FROM identity WHERE person = ? AND issuer = ?";
             let issuer = self.provider().await.map(|p| p.meta.issuer).unwrap_or(o.issuer.clone());
             let subjects: Vec<String> = self.db.rows(sql, &vals![person, issuer]).await?.iter().map(|r| r.text(0).into()).collect();
+            let keep = |t: &Tokens| {
+                let sealed = self.vault.seal("session", &serde_json::to_string(t).unwrap_or_default());
+                Stmt::new("UPDATE session SET tokens = ? WHERE hash = ?", vals![sealed, id])
+            };
             match self.confirm(&subjects, &tokens).await {
                 Check::Valid(renewed, claims) => {
-                    if let Some(t) = renewed {
-                        let sealed = self.vault.seal("session", &serde_json::to_string(&t).unwrap_or_default());
-                        changes.push(Stmt::new("UPDATE session SET tokens = ? WHERE hash = ?", vals![sealed, id]));
-                    }
+                    changes.extend(renewed.as_ref().map(keep));
                     if let Some(admin) = self.admin_by_group(&claims) {
                         changes.push(Stmt::new("UPDATE person SET admin = ? WHERE id = ?", vals![admin, person]));
                     }
                 }
-                Check::Unreachable if now() - row.int(2) < OUTAGE_GRACE => return Ok(true),
+                Check::Unreachable(renewed) if now() - row.int(2) < OUTAGE_GRACE => {
+                    if let Some(t) = &renewed {
+                        self.db.run(keep(t)).await?;
+                    }
+                    return Ok(true);
+                }
                 _ => {
                     self.db.run(Stmt::new("DELETE FROM session WHERE hash = ?", vals![id])).await?;
                     return Ok(false);
@@ -769,6 +782,11 @@ pub async fn callback(State(app): State<Arc<App>>, Query(q): Query<Callback>, he
             .json()
             .await
             .map_err(provider_down)?;
+        if app.admin_by_group(&claims) == Some(true) && info["groups"].is_null() {
+            tracing::warn!(
+                "The sign-in provider names someone's groups when they sign in, but not when asked again. Administrators will lose that role within minutes. Have it include the groups in its user information too."
+            );
+        }
         if let (true, Some(all), Some(more)) = (info["sub"].as_str() == Some(&subject), claims.as_object_mut(), info.as_object()) {
             more.iter().for_each(|(k, v)| {
                 all.entry(k.clone()).or_insert(v.clone());

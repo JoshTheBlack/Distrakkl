@@ -7,6 +7,7 @@ use crate::{
     App, crypto,
     error::{Fail, Res},
     ids::now,
+    mail::Mail,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -46,6 +47,7 @@ pub struct Invited {
     /// Send this back to cancel the invitation.
     pub cancel: String,
     pub expires: i64,
+    /// Whether it was also emailed to them.
     pub emailed: bool,
     /// Something the administrator should know, although the invitation itself works.
     pub warning: Option<String>,
@@ -67,7 +69,7 @@ impl Settings {
     }
 
     /// Path and body that create an invitation.
-    fn create(&self, email: &str, expires: i64, send: bool) -> (&'static str, Value) {
+    fn create(&self, email: &str, expires: i64) -> (&'static str, Value) {
         match self.provider {
             Provider::Authentik => (
                 "api/v3/stages/invitation/invitations/",
@@ -81,11 +83,7 @@ impl Settings {
                 }),
             ),
             Provider::PocketId => {
-                let mut body = json!({"ttl": format!("{}h", self.days * 24), "usageLimit": 1, "userGroupIds": self.groups});
-                if send {
-                    body["email"] = json!(email);
-                }
-                ("api/admin/signup-tokens", body)
+                ("api/signup-tokens", json!({"ttl": format!("{}h", self.days * 24), "usageLimit": 1, "userGroupIds": self.groups}))
             }
         }
     }
@@ -122,7 +120,7 @@ impl App {
         // The answer explains what is misconfigured, which belongs in the log rather than on the page.
         let why: String = r.text().await.unwrap_or_default().chars().take(300).collect();
         Err(match status {
-            404 => Fail::new(404, "The sign-in provider couldn't find that invitation."),
+            404 => Fail::new(404, "The sign-in provider couldn't find what the app asked for."),
             401 | 403 => Fail::new(502, "The sign-in provider refused the app's invitation key."),
             429 => Fail::new(503, "The sign-in provider is busy. Please try again in a minute."),
             _ => Fail::new(502, "The sign-in provider didn't accept the invitation."),
@@ -144,21 +142,43 @@ impl App {
             return Err(Fail::bad("This is a rehearsal copy, so it doesn't send invitations."));
         }
         let expires = now() + i.days * 86400;
-        let (path, body) = i.create(email, expires, send);
+        let (path, body) = i.create(email, expires);
         let answer = self.invite_call(i, Method::POST, path, Some(body)).await?;
         let made = i.read(&answer).ok_or_else(|| Fail::new(502, "The sign-in provider's answer couldn't be read."))?;
-        let (mut emailed, mut warning) = (send, None);
-        if send && i.provider == Provider::Authentik {
-            let to = json!({"email_addresses": [email]});
-            let path = format!("api/v3/stages/invitation/invitations/{}/send_email/", made.id);
-            if let Err(f) = self.invite_call(i, Method::POST, &path, Some(to)).await {
-                f.log();
-                (emailed, warning) =
-                    (false, Some("The invitation works, but it couldn't be emailed. Please send the link yourself.".into()));
+        let link = i.link(&made.secret);
+        let (mut emailed, mut warning) = (false, None);
+        if send {
+            match self.mail_invite(i, email, &link, &made.id).await {
+                Ok(()) => emailed = true,
+                Err(f) => {
+                    f.log();
+                    warning = Some("The invitation works, but it couldn't be emailed. Please send the link yourself.".into());
+                }
             }
         }
         // Sealed, because in Authentik this ID is also the secret in the link.
-        Ok(Invited { link: i.link(&made.secret), cancel: self.vault.seal("invite", &made.id), expires, emailed, warning })
+        Ok(Invited { link, cancel: self.vault.seal("invite", &made.id), expires, emailed, warning })
+    }
+
+    /// Whether anything here can email an invitation. Pocket ID can't.
+    pub fn mails_invites(&self) -> bool {
+        self.sends_mail() || self.cfg.invites.as_ref().is_some_and(|i| i.provider == Provider::Authentik)
+    }
+
+    async fn mail_invite(&self, i: &Settings, email: &str, link: &str, id: &str) -> Res<()> {
+        if self.sends_mail() {
+            let body = format!(
+                "Hello,\n\nYou've been invited to Distrakkl, for keeping track of what's on and what you've watched. Create your account here:\n\n{link}\n\nThen sign in at {}\n\nThe invitation works once, for {} days. If you weren't expecting it, you can ignore it.\n",
+                self.cfg.link("/"),
+                i.days
+            );
+            return self.queue_mail(&Mail { to: email.into(), subject: "Your invitation to Distrakkl".into(), body }).await;
+        }
+        if i.provider != Provider::Authentik {
+            return Err(Fail::bad("Set up email in the settings first."));
+        }
+        let path = format!("api/v3/stages/invitation/invitations/{id}/send_email/");
+        self.invite_call(i, Method::POST, &path, Some(json!({"email_addresses": [email]}))).await.map(drop)
     }
 
     /// Cancels an invitation that hasn't been used yet.
@@ -170,11 +190,12 @@ impl App {
     async fn delete_remote(&self, i: &Settings, id: &str) -> Res<()> {
         let path = match i.provider {
             Provider::Authentik => format!("api/v3/stages/invitation/invitations/{id}/"),
-            Provider::PocketId => format!("api/admin/signup-tokens/{id}"),
+            Provider::PocketId => format!("api/signup-tokens/{id}"),
         };
         match self.invite_call(i, Method::DELETE, &path, None).await {
             // Used and expired invitations are already gone.
-            Err(f) if f.status == 404 => Ok(()),
+            // A provider that has moved this address also says 404, and then nothing was cancelled.
+            Err(f) if f.status == 404 && !f.detail.contains("endpoint not found") => Ok(()),
             r => r.map(drop),
         }
     }
@@ -199,7 +220,7 @@ mod tests {
     #[test]
     fn authentik_invitations_are_single_use_and_fix_the_address() {
         let i = settings(Provider::Authentik);
-        let (path, body) = i.create("a@b.test", 1_800_000_000, true);
+        let (path, body) = i.create("a@b.test", 1_800_000_000);
         assert_eq!(path, "api/v3/stages/invitation/invitations/");
         assert_eq!((&body["single_use"], &body["flow"], &body["expires"]), (&json!(true), &json!("f1"), &json!("2027-01-15T08:00:00Z")));
         assert_eq!(body["fixed_data"], json!({"email": "a@b.test", "username": "a@b.test"}));
@@ -211,10 +232,9 @@ mod tests {
     #[test]
     fn pocket_id_invitations_are_single_use_and_join_the_group() {
         let i = settings(Provider::PocketId);
-        let (path, body) = i.create("a@b.test", 0, false);
-        assert_eq!(path, "api/admin/signup-tokens");
+        let (path, body) = i.create("a@b.test", 0);
+        assert_eq!(path, "api/signup-tokens");
         assert_eq!(body, json!({"ttl": "72h", "usageLimit": 1, "userGroupIds": ["g1"]}));
-        assert_eq!(i.create("a@b.test", 0, true).1["email"], "a@b.test");
         let made = i.read(&json!({"id": "x1", "token": "AbC"})).unwrap();
         assert_eq!((made.id.as_str(), i.link(&made.secret).as_str()), ("x1", "https://login.test/st/AbC"));
     }

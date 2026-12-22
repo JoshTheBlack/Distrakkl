@@ -249,7 +249,7 @@ async fn people(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
                 form.stack method="post" action="/admin/invite" {
                     (csrf(&u))
                     label { "Their email address" input name="email" type="email" required; }
-                    (super::shell::check("send", "yes", true, html! { "Have the provider email it to them" }))
+                    @if app.mails_invites() { (super::shell::check("send", "yes", true, html! { "Email it to them" })) }
                     p { button.main { "Invite" } }
                 }
             } @else if app.cfg.oidc.is_some() {
@@ -345,7 +345,7 @@ async fn invite(State(app): State<Arc<App>>, p: Posted) -> Res<Html> {
     app.record(&p.user.name, &format!("Invited {}", p.form.get("email"))).await;
     let body = html! {
         @if let Some(w) = &i.warning { p.bad { (w) } }
-        @if i.emailed { p.good { "The provider has been asked to email it." } }
+        @if i.emailed { p.good { "It is also on its way to them by email." } }
         (once("Invitation", &i.link, &format!("It works once, until {}.", when(&p.user, i.expires))))
         div.row { a.btn href="/admin/people" { "Done" } (act(&p.user, "/admin/invite/cancel", &[("cancel", &i.cancel)], "risky", "Cancel this invitation")) }
     };

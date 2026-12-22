@@ -158,7 +158,7 @@ async fn mail_unswitched(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin) -> 
 #[serde(deny_unknown_fields)]
 struct NewInvite {
     email: String,
-    /// Have the provider email it.
+    /// Also email it to them.
     #[serde(default)]
     send: bool,
 }

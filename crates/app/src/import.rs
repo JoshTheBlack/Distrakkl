@@ -410,6 +410,8 @@ fn people(c: &Connection, b: &mut Batch, report: &mut Report, vault: &Vault, key
         ]
         .into();
         filter.retain(|_, v| !v.is_empty());
+        // The previous version couldn't leave these out, and they were most of what it showed.
+        filter.insert("known", "yes".into());
         if s(r, "tv_missing").contains("poster") {
             filter.insert("poster", "yes".into());
         }
