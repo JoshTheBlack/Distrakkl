@@ -128,8 +128,9 @@ impl App {
         }
     }
 
-    fn callback(&self, service: Service) -> String {
-        self.cfg.link(&format!("/auth/{}/callback", service.name()))
+    /// The address to register with a service, for sending people back after they allowed the link.
+    pub fn callback(&self, service: Service) -> String {
+        self.cfg.way_back(&format!("/auth/{}/callback", service.name()))
     }
 
     /// TMDB's long kind of key, the only one that can link people's accounts.

@@ -16,9 +16,10 @@ pub mod title;
 use crate::{App, api, auth, error::Fail};
 use axum::{
     Router,
-    extract::DefaultBodyLimit,
-    middleware,
-    response::Redirect,
+    extract::{DefaultBodyLimit, Request, State},
+    http::{Method, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use std::sync::Arc;
@@ -54,5 +55,19 @@ pub fn router(app: Arc<App>) -> Router {
         .layer(DefaultBodyLimit::max(20 << 20))
         .layer(middleware::from_fn_with_state(app.clone(), crate::headers))
         .layer(CompressionLayer::new())
+        .layer(middleware::from_fn_with_state(app.clone(), at_home))
         .with_state(app)
+}
+
+/// On one's own computer, "localhost" and its numbers are different sites to a browser: only the
+/// first can have passkeys, and it doesn't share its sign-ins. So everyone is brought to that one.
+async fn at_home(State(app): State<Arc<App>>, r: Request, next: Next) -> Response {
+    let host = r.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+    let own = |h: &str| matches!(h.rsplit_once(':').map_or(h, |h| h.0), "localhost" | "127.0.0.1" | "[::1]");
+    let elsewhere = app.cfg.host() == "localhost" && own(host) && app.cfg.origin() != format!("http://{host}");
+    if elsewhere && r.method() == Method::GET && r.uri().path() != "/health" {
+        let path = r.uri().path_and_query().map_or("/", |p| p.as_str());
+        return Redirect::temporary(&app.cfg.link(path)).into_response();
+    }
+    next.run(r).await
 }

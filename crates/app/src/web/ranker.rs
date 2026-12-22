@@ -22,7 +22,10 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use distrakkl_rules::place::{Answer, Range};
+use distrakkl_rules::{
+    day,
+    place::{Answer, Range},
+};
 use maud::{Html, html};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -39,6 +42,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/ranker/{id}/do", post(change))
         .route("/ranker/{id}/sort", post(sort))
         .route("/ranker/{id}/tier/{tier}", get(one_tier))
+        .route("/ranker/{id}/seasons", get(seasons))
         .route("/ranker/{id}/settings", get(settings))
         .route("/ranker/{id}/add", get(add).post(added))
         .route("/ranker/{id}/help", get(help).post(answer))
@@ -251,13 +255,16 @@ async fn show(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQuer
     Ok(coloured(page(&app, &u, &b.name, At::Ranker, "", board(&app, &u, &b, &v, &[]))))
 }
 
-fn tile(app: &App, i: &Item, chosen: bool) -> Html {
+fn tile(app: &App, board: i64, view: &str, i: &Item, chosen: bool) -> Html {
     let name = i.dated();
     html! {
         label.tile data-id={ (i.title) ":" (i.season) } title=(name) {
             input.sr type="checkbox" name="item" form="place" value={ (i.title) ":" (i.season) } aria-label=(name) checked[chosen];
             (poster(app.poster(&i.poster, 116).as_deref(), &i.name))
-            @if i.season > 0 { b { "S" (i.season) } }
+            @if !i.movie {
+                @let to = format!("/ranker/{board}/seasons?{view}&item={}:{}", i.title, i.season);
+                a.part href=(to) hx-get=(to) hx-target="#offer" title="Rank another season" { @if i.season > 0 { "S" (i.season) } @else { "All" } }
+            }
         }
     }
 }
@@ -270,6 +277,15 @@ fn board(app: &App, u: &User, b: &Board, v: &View, chosen: &[(i64, i64)]) -> Htm
     let (to, sort) = (format!("/ranker/{}/do?{view}", b.id), format!("/ranker/{}/sort", b.id));
     let on = |i: &Item| chosen.contains(&(i.title, i.season));
     let resized = View { small: !v.small, list: l.id, rules: v.rules.clone(), raw: Fields::default() }.write();
+    let one = |what: &str, class: &str, sure: Option<String>, label: &str| {
+        html! {
+            form method="post" action=(to) hx-post=(to) hx-target="#board" hx-swap="outerHTML" hx-confirm=[sure] {
+                (csrf(u))
+                input type="hidden" name="version" value=(b.version);
+                button class={ "small " (class) } name="do" value=(what) { (label) }
+            }
+        }
+    };
     let years: BTreeSet<i64> = b.pool.iter().filter_map(|i| i.year).collect();
     html! {
         div id="board" data-version=(b.version) .small[v.small] {
@@ -278,7 +294,6 @@ fn board(app: &App, u: &User, b: &Board, v: &View, chosen: &[(i64, i64)]) -> Htm
                 @if b.lists.len() > 1 { nav.row aria-label="Lists" { @for x in &b.lists { a.btn.small.on[x.id == l.id] href={ "/ranker/" (b.id) "?list=" (x.id) } { (x.name) " " span.faint { (x.ranked().len()) } } } } }
                 span.grow {}
                 @if !pool.is_empty() { a.btn.small.main href={ "/ranker/" (b.id) "/help?" (view) } { "Help me rank" } }
-                a.btn.small href={ "/ranker/" (b.id) "/add" } { "Add titles" }
                 a.btn.small href={ "/ranker/" (b.id) "/share?list=" (l.id) } { "Share" }
                 a.btn.small href={ "/ranker/" (b.id) "/settings" } { "Settings" }
             }
@@ -306,7 +321,7 @@ fn board(app: &App, u: &User, b: &Board, v: &View, chosen: &[(i64, i64)]) -> Htm
                                 header.light[dark(r, g, bl)] style={ "background:" (hex(&t.colour)) } {
                                     div { span { (t.name) } a href={ "/ranker/" (b.id) "/tier/" (t.id) "?" (view) } hx-get={ "/ranker/" (b.id) "/tier/" (t.id) "?" (view) } hx-target="#panel" aria-label={ "Change the tier " (t.name) } { "Edit" } }
                                 }
-                                div.tiles data-sort=(t.id) data-group="tiles" data-url=(sort) { @for i in &t.items { (tile(app, i, on(i))) } }
+                                div.tiles data-sort=(t.id) data-group="tiles" data-url=(sort) { @for i in &t.items { (tile(app, b.id, &view, i, on(i))) } }
                             }
                         }
                     }
@@ -327,9 +342,19 @@ fn board(app: &App, u: &User, b: &Board, v: &View, chosen: &[(i64, i64)]) -> Htm
                 aside.panel.pool {
                     div.row.between {
                         h2 { "Still to rank " span.dim { span data-left { (number(pool.len())) } @if pool.len() < b.pool.len() { " of " (number(b.pool.len())) } } }
-                        @if !pool.is_empty() { button.small form="place" name="do" value="choose" { "Pick all" } }
+                        @if !pool.is_empty() { div.row {
+                            (one("choose", "", None, "Pick all"))
+                            (one("empty", "risky", Some(format!("Take {} off this board? They can be put back for 30 days, in the settings.", count(pool.len(), "title"))), "Empty"))
+                        } }
                     }
-                    p.faint.tip { "Click posters to pick them, or hold Shift to pick a row of them. Dragging one takes the others along." }
+                    p.faint.tip { "Click a poster to pick it, Ctrl+click for more, and Shift+click for everything in between. Dragging one takes the others along." }
+                    // Stays as it is when the board around it is drawn again.
+                    details.adder id="adder" hx-preserve {
+                        summary { "➕ Add titles" }
+                        (finder(b.id, u, "", "shows", None, false))
+                        div id="found" {}
+                        noscript { a.btn.small href={ "/ranker/" (b.id) "/add" } { "Add titles" } }
+                    }
                     form.stack.tight method="get" action={ "/ranker/" (b.id) } hx-get={ "/ranker/" (b.id) } hx-trigger="change, submit" hx-target="#board" hx-select="#board" hx-swap="outerHTML" hx-push-url="true" {
                         input type="hidden" name="list" value=(l.id);
                         @if v.small { input type="hidden" name="size" value="small"; }
@@ -349,7 +374,7 @@ fn board(app: &App, u: &User, b: &Board, v: &View, chosen: &[(i64, i64)]) -> Htm
                         }
                         noscript { button.small { "Show" } }
                     }
-                    div.tiles data-sort="pool" data-group="tiles" data-url=(sort) { @for i in &pool { (tile(app, i, on(i))) } }
+                    div.tiles data-sort="pool" data-group="tiles" data-url=(sort) { @for i in &pool { (tile(app, b.id, &view, i, on(i))) } }
                     @if pool.is_empty() { p.dim { @if b.pool.is_empty() { "Everything here has a place." } @else { "Nothing left that fits this list and these filters." } } }
                 }
             }
@@ -430,6 +455,11 @@ async fn change(State(app): State<Arc<App>>, Path(id): Path<i64>, RawQuery(raw):
         "choose" => {
             let l = b.list(v.list).ok_or_else(|| Fail::missing("list"))?;
             chosen = v.pool(&b, l).iter().map(|i| (i.title, i.season)).collect();
+        }
+        "empty" => {
+            let l = b.list(v.list).ok_or_else(|| Fail::missing("list"))?;
+            let all: Vec<_> = v.pool(&b, l).iter().map(|i| (i.title, i.season)).collect();
+            app.remove_items(u, &b, &all).await?;
         }
         "usual-tiers" => {
             let l = b.list(v.list).ok_or_else(|| Fail::missing("list"))?;
@@ -524,6 +554,36 @@ fn about(u: &User, b: &Board, d: &crate::distrakt::Details, season: i64) -> Html
             }
         }
     }
+}
+
+/// The seasons a show on a board could stand for instead, to choose from beside it.
+async fn seasons(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQuery(raw): RawQuery, headers: HeaderMap) -> Res<Html> {
+    let b = app.board(&u, id).await?;
+    let v = View::parse(raw);
+    let (t, now) = item_id(v.raw.get("item"))?;
+    let i = b.item(t, now).ok_or_else(|| Fail::missing("title on this board"))?;
+    let d = app.details(&u, t).await?;
+    let to = format!("/ranker/{id}/do?{}", v.write());
+    let all = std::iter::once(0).chain(d.seasons.iter().map(|s| s.number).filter(|n| *n > 0));
+    let body = html! {
+        h3 { (i.show) }
+        form method="post" action=(to) hx-post=(to) hx-target="#board" hx-swap="outerHTML" {
+            (csrf(&u))
+            input type="hidden" name="version" value=(b.version);
+            input type="hidden" name="item" value={ (t) ":" (now) };
+            input type="hidden" name="do" value="as";
+            @for n in all {
+                button.on[n == now] name="season" value=(n) disabled[n != now && b.item(t, n).is_some()] {
+                    @if n == 0 { "The whole show" } @else { "Season " (n) }
+                    @if n != now && b.item(t, n).is_some() { " · on the board" }
+                }
+            }
+        }
+    };
+    if headers.contains_key("hx-request") {
+        return Ok(body);
+    }
+    Ok(page(&app, &u, "Choose a season", At::Ranker, "narrow stack", body))
 }
 
 async fn one_tier(
@@ -644,16 +704,39 @@ async fn settings(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>) -> 
 
 // ---- Adding titles ----
 
+/// Finds titles to add. On a board it fills the list under it as things are chosen.
+fn finder(id: i64, u: &User, q: &str, what: &str, year: Option<&str>, all: bool) -> Html {
+    let to = format!("/ranker/{id}/add");
+    let this = (day::month_of(u.today()) / 12).to_string();
+    let kinds = [("shows", "Shows"), ("seasons", "Seasons"), ("films", "Films")];
+    html! {
+        form.stack.tight method="get" action=(to) hx-get=(to) hx-target="#found" hx-select="#found" hx-swap="outerHTML" hx-sync="this:replace"
+            hx-trigger="submit, change, input changed delay:400ms from:find [name=q], added from:body, toggle from:#adder once" {
+            input type="search" name="q" value=(q) maxlength="100" placeholder="Any show or film" aria-label="Any show or film" autocomplete="off";
+            span.dim { "Or what you've watched:" }
+            div.halves {
+                select name="what" aria-label="What" { @for (k, label) in kinds { option value=(k) selected[k == what] { (label) } } }
+                input type="number" name="year" min="1950" max="2100" value=(year.unwrap_or(&this)) placeholder="Any year" aria-label="Last watched in";
+            }
+            (shell::check("all", "yes", all, shell::text("Also unfinished ones")))
+            noscript { button { "Show" } }
+        }
+    }
+}
+
 async fn add(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQuery(raw): RawQuery) -> Res<Html> {
     app.watch_proxy();
     let b = app.board(&u, id).await?;
     let f = View::parse(raw).raw;
     let (q, what) = (f.get("q"), if f.get("what").is_empty() { "shows" } else { f.get("what") });
+    // The page starts with this year. Someone who empties the field wants them all.
+    let this = (day::month_of(u.today()) / 12).to_string();
+    let year = if f.has("year") { f.get("year") } else { &this };
     // Each choice: its identity, picture, name, and a word about it.
     let mut found: Vec<((i64, i64), String, String, String)> = vec![];
     let mut note = None;
     if q.is_empty() {
-        for s in app.seen_titles(&u, what, f.get("year").parse().ok(), f.get("all").is_empty()).await? {
+        for s in app.seen_titles(&u, what, year.parse().ok(), f.get("all").is_empty()).await? {
             found.push(((s.item.title, s.item.season), s.item.poster.clone(), s.item.dated(), when(&u, s.last_seen)));
         }
     } else {
@@ -682,44 +765,46 @@ async fn add(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQuery
     if q.is_empty() {
         found.retain(|x| !b.has(x.0.0, x.0.1));
     }
-    let kinds = [("shows", "Shows"), ("seasons", "Seasons"), ("films", "Films")];
     let body = html! {
         p { a href={ "/ranker/" (id) } { "‹ " (b.name) } }
         h1 { "Add titles" }
-        form.row method="get" { input.grow type="search" name="q" value=(q) maxlength="100" placeholder="Any show or film" aria-label="Any show or film"; button { "Search" } }
-        form.row method="get" {
-            span.dim { "Or from what you've watched:" }
-            select.short name="what" aria-label="What" { @for (k, label) in kinds { option value=(k) selected[k == what] { (label) } } }
-            input.short type="number" name="year" min="1950" max="2100" value=(f.get("year")) placeholder="Any year" aria-label="Last watched in";
-            (shell::check("all", "yes", !f.get("all").is_empty(), shell::text("Also unfinished ones")))
-            button { "Show" }
-        }
+        (finder(id, &u, q, what, Some(year), !f.get("all").is_empty()))
+        div id="found" {
         @if let Some(n) = note { p.bad { (n) } }
-        @if found.is_empty() { p.panel.dim { @if known > 0 { "All of those are on the board already." } @else { "Nothing found." } } }
+        @if found.is_empty() { p.panel.dim { @if known > 0 { "All of those are on the board already." } @else if q.is_empty() && !year.is_empty() { "Nothing you finished in " (year) "." } @else { "Nothing found." } } }
         @else {
-            form.stack method="post" action={ "/ranker/" (id) "/add" } {
+            form.stack method="post" action={ "/ranker/" (id) "/add" } hx-post={ "/ranker/" (id) "/add" } hx-target="#board" hx-swap="outerHTML" {
                 (csrf(&u))
                 input type="hidden" name="version" value=(b.version);
-                div.row { button.main name="do" value="some" { "Add the ticked ones" } @if q.is_empty() { button name="do" value="all" { "Add all " (number(found.len())) } } }
+                div.row { button.small.main name="do" value="some" { "Add the ticked ones" } @if q.is_empty() { button.small name="do" value="all" { "Add all " (number(found.len())) } } }
                 ul.lines.panel { @for ((t, s), p, name, about) in &found {
                     @let key = format!("{t}:{s}");
                     @let place = there((*t, *s));
                     li.held[place.is_some()] {
                         input type="checkbox" name="pick" value=(key) id={ "p" (key) } disabled[place.is_some()];
                         (poster(app.poster(p, 84).as_deref(), name))
-                        label.grow for={ "p" (key) } { span { (name) } span.faint { (about) } }
-                        @if let Some(place) = place { span.dim { (place) } }
-                        @else if *s > 0 && b.item(*t, 0).is_some() { span.dim { "Takes the place of the whole show" } }
+                        label.grow for={ "p" (key) } {
+                            span { (name) }
+                            span.faint {
+                                (about)
+                                @if let Some(place) = &place { ". " (place) }
+                                @else if *s > 0 && b.item(*t, 0).is_some() { ". Takes the place of the whole show" }
+                            }
+                        }
+                        @if place.is_none() {
+                            button.small name="pick" value=(key) aria-label={ "Add " (name) } title="Add it" { "＋" }
+                        }
                     }
                     @if q.is_empty() { input type="hidden" name="every" value=(key); }
                 } }
             }
         }
+        }
     };
     Ok(page(&app, &u, "Add titles", At::Ranker, "mid stack", body))
 }
 
-async fn added(State(app): State<Arc<App>>, Path(id): Path<i64>, p: Posted) -> Res<Response> {
+async fn added(State(app): State<Arc<App>>, Path(id): Path<i64>, headers: HeaderMap, p: Posted) -> Res<Response> {
     let b = same(&app, &p.user, id, &p.form).await?;
     let which = if p.form.get("do") == "all" { "every" } else { "pick" };
     let picks = p.form.all(which).map(item_id).collect::<Res<Vec<_>>>()?;
@@ -727,6 +812,12 @@ async fn added(State(app): State<Arc<App>>, Path(id): Path<i64>, p: Posted) -> R
         return Err(Fail::bad("Tick at least one title."));
     }
     app.add_items(&p.user, &b, &picks).await?;
+    if p.part {
+        // The board as it was being looked at, which only the page's address says.
+        let from = headers.get("hx-current-url").and_then(|v| v.to_str().ok()).and_then(|v| v.split_once('?')).map(|v| v.1.to_string());
+        let body = board(&app, &p.user, &app.board(&p.user, id).await?, &View::parse(from), &[]);
+        return Ok(([("hx-trigger-after-settle", "added")], coloured(body)).into_response());
+    }
     Ok(Redirect::to(&format!("/ranker/{id}")).into_response())
 }
 

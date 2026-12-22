@@ -10,6 +10,7 @@ use crate::{
     error::{Fail, Res},
     ids::now,
     libraries::Kind as Library,
+    links::Service,
     settings::{Kind, PAGES, SETTINGS},
 };
 use axum::{
@@ -476,24 +477,33 @@ async fn cancel_invite(State(app): State<Arc<App>>, p: Posted) -> Res<Response> 
 async fn settings(State(app): State<Arc<App>>, Admin(u): Admin, Path(which): Path<String>) -> Res<Html> {
     let (id, title, intro) = PAGES.iter().find(|p| p.0 == which).ok_or_else(|| Fail::missing("page"))?;
     let now = app.settings();
+    // Services only send people back to an address that was registered with them.
+    let more = |name: &str| {
+        let s = match name {
+            "trakt_client_id" => Service::Trakt,
+            "simkl_client_id" => Service::Simkl,
+            _ => return html! {},
+        };
+        html! { " There, enter this as the redirect address: " code { (app.callback(s)) } }
+    };
     let field = |s: &crate::settings::Setting| {
         let value = now.get(s.name).map_or("", |v| v);
         html! {
             @match s.kind {
-                Kind::Switch => (super::shell::check(s.name, "yes", !value.is_empty(), html! { b { (s.label) } br; span.faint { (s.help) } })),
+                Kind::Switch => (super::shell::check(s.name, "yes", !value.is_empty(), html! { b { (s.label) } br; span.faint { (s.help) (more(s.name)) } })),
                 Kind::Secret => {
                     label {
                         (s.label)
                         input name=(s.name) type="password" autocomplete="off" placeholder=(if value.is_empty() { "Not set" } else { "Saved. Leave empty to keep it" });
-                        span.faint { (s.help) }
+                        span.faint { (s.help) (more(s.name)) }
                     }
                     @if !value.is_empty() { (super::shell::check(&format!("clear:{}", s.name), "yes", false, html! { span.faint { "Remove the saved one" } })) }
                 }
-                Kind::List => label { (s.label) textarea name=(s.name) rows="2" { (value) } span.faint { (s.help) } },
+                Kind::List => label { (s.label) textarea name=(s.name) rows="2" { (value) } span.faint { (s.help) (more(s.name)) } },
                 _ => label {
                     (s.label)
                     input name=(s.name) value=(value) type=(match s.kind { Kind::Address => "url", Kind::Number => "number", _ => "text" });
-                    span.faint { (s.help) }
+                    span.faint { (s.help) (more(s.name)) }
                 }
             }
         }

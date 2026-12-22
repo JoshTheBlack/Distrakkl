@@ -17,7 +17,11 @@
   // --- parts of pages ---
   // A page that is changed in place carries its version once, and every form in it sends the same.
   const version = () => $('[data-version]')?.dataset.version;
-  document.addEventListener('htmx:configRequest', e => { e.detail.headers['X-CSRF'] = csrf(); });
+  document.addEventListener('htmx:configRequest', e => {
+    e.detail.headers['X-CSRF'] = csrf();
+    // Parts that stay while the board around them is drawn again carry an older version.
+    if (version() && e.detail.verb === 'post' && 'version' in e.detail.parameters) e.detail.parameters.version = version();
+  });
   document.addEventListener('version', e => {
     $('[data-version]').dataset.version = e.detail.value;
     all('[name=version]').forEach(i => { i.value = e.detail.value; });
@@ -27,6 +31,18 @@
     if (d && !d.open) d.showModal();
   });
   document.addEventListener('htmx:load', e => ready(e.target));
+  // What can be done with something small opens beside it, wherever there's room.
+  document.addEventListener('htmx:afterSwap', e => {
+    const offer = $('#offer');
+    if (e.target !== offer) { if (offer?.matches(':popover-open')) offer.hidePopover(); return; }
+    const by = e.detail.requestConfig.elt.getBoundingClientRect();
+    offer.showPopover();
+    const { offsetWidth: w, offsetHeight: h } = offer;
+    const below = by.bottom + 6 + h < innerHeight;
+    offer.style.setProperty('left', `${Math.max(8, Math.min(by.left, innerWidth - w - 8))}px`);
+    offer.style.setProperty('top', `${Math.max(8, below ? by.bottom + 6 : by.top - h - 6)}px`);
+  });
+  addEventListener('scroll', () => { const o = $('#offer'); if (o?.matches(':popover-open')) o.hidePopover(); }, { passive: true });
   // Lists that scroll by themselves stay where they were when what they are in is swapped.
   let scrolled = [];
   document.addEventListener('htmx:beforeSwap', () => { scrolled = all('.pool, .keep').map(p => p.scrollTop); });
@@ -41,10 +57,24 @@
     }
   });
 
+  // A calendar that is filtered from one of its cards stays at the day it was showing.
+  let day;
+  document.addEventListener('htmx:beforeSwap', e => {
+    const d = e.detail.target.matches('main') && all('.day').find(d => d.getBoundingClientRect().bottom > 120);
+    day = d && [d.id, d.getBoundingClientRect().top];
+  });
+  document.addEventListener('htmx:afterSettle', () => {
+    const d = day && document.getElementById(day[0]);
+    if (d) scrollBy(0, d.getBoundingClientRect().top - day[1]);
+    day = null;
+  });
+
   // --- the frame ---
   const root = document.documentElement;
-  const top = $('.top');
-  if (top) new ResizeObserver(() => root.style.setProperty('--top', `${top.offsetHeight}px`)).observe(top);
+  const measure = new ResizeObserver(([m]) => root.style.setProperty('--top', `${m.target.offsetHeight}px`));
+  const watch = () => { const top = $('.top'); if (top) { measure.disconnect(); measure.observe(top); } };
+  watch();
+  document.addEventListener('htmx:afterSettle', watch);
   const tuck = () => document.body.classList.toggle('tucked', scrollY > 40);
   addEventListener('scroll', tuck, { passive: true });
   tuck();
@@ -69,7 +99,7 @@
 
   document.addEventListener('click', async e => {
     // Menus close when something else is pressed, and a card opens wherever it has nothing of its own.
-    all('details.menu[open], details.fact[open]').forEach(m => { if (!m.contains(e.target)) m.open = false; });
+    all('details.menu[open]').forEach(m => { if (!m.contains(e.target)) m.open = false; });
     const card = e.target.closest('.card');
     if (card && !e.target.closest('a, button, details, form') && !String(getSelection())) $('.name', card)?.click();
     const d = e.target.closest('dialog');
@@ -139,16 +169,27 @@
     all('[data-picked]').forEach(p => { p.textContent = n > 1 ? `${n} picked.` : ''; });
   };
   const drop = () => { picks().forEach(i => { i.checked = false; }); tally(); };
+  // As in a list of files: a click picks one, Ctrl adds or takes away, Shift takes all in between.
+  // On a touch screen every tap adds. Browsers don't agree on what such clicks do to a label, so
+  // it's all decided here. The space bar still works as on any checkbox.
   let before = null;
   document.addEventListener('click', e => {
-    const box = e.target.matches('.tile input') && e.target;
-    if (!box) return;
-    // Everything between the last one and this, when Shift is held.
-    const row = all('.tile input', box.closest('.tiles'));
+    const tile = e.target.closest('.tile');
+    if (!tile || e.target.closest('.part')) return;
+    const box = $('input', tile);
+    if (e.target === box) { before = box; tally(); return; }
+    e.preventDefault();
+    const row = all('.tile input');
+    const touch = e.pointerType === 'touch' || matchMedia('(hover: none)').matches;
     if (e.shiftKey && row.includes(before)) {
       const [a, b] = [row.indexOf(before), row.indexOf(box)].sort((x, y) => x - y);
       row.slice(a, b + 1).forEach(i => { i.checked = true; });
+      tally();
+      return;
     }
+    const on = e.ctrlKey || e.metaKey || touch ? !box.checked : !(box.checked && picks().length === 1);
+    if (!(e.ctrlKey || e.metaKey || touch)) drop();
+    box.checked = on;
     before = box;
     tally();
   });

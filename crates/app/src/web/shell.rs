@@ -94,7 +94,7 @@ pub fn page_with(app: &App, u: &User, title: &str, at: At, width: &str, bar: Bar
         title,
         &u.form_token,
         html! {
-            header.top {
+            header.top id="top" {
                 div.lead {
                     @if at == At::Distrakt { a.brand.distrakt href="/distrakt" { img src=(assets::url("discord.svg")) alt="" width="33" height="26"; "Distrakt" } }
                     @else { a.brand href="/" { img src=(assets::url("wordmark.svg")) alt="Distrakkl" width="175" height="34"; } }
@@ -139,6 +139,8 @@ pub fn page_with(app: &App, u: &User, title: &str, at: At, width: &str, bar: Bar
             main class=(width) { (body) }
             (credits())
             dialog id="panel" aria-label="Details" {}
+            // What can be done with something small, beside it.
+            div id="offer" popover="auto" {}
             div id="notices" role="status" {}
         },
     )

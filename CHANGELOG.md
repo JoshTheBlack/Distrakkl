@@ -22,7 +22,8 @@ Distrakkl has been rewritten from the ground up. Your shows, history, rankings, 
 
 ### Ranker
 - **Several lists on a board,** each with tiers of its own that you drag into order.
-- **Pick several at once,** with Shift for a whole row, and drag them together.
+- **Pick several at once** with Ctrl and Shift, as in a list of files, and drag them together.
+- **Add titles** without leaving the board, and change which season is ranked from its poster.
 - **Help me rank** finds a title's place with a few questions.
 - **Start from your ratings** at Trakt, Simkl or TMDB.
 

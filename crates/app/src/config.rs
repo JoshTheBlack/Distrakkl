@@ -148,6 +148,16 @@ impl Config {
         format!("{}{path}", self.origin())
     }
 
+    /// An address for other services to send the browser back to. Trakt doesn't take "localhost",
+    /// only the number it stands for; `web::at_home` brings the browser back from there.
+    pub fn way_back(&self, path: &str) -> String {
+        let mut to = self.app_url.clone();
+        if self.host() == "localhost" {
+            let _ = to.set_host(Some("127.0.0.1"));
+        }
+        format!("{}{path}", to.origin().ascii_serialization())
+    }
+
     pub fn host(&self) -> &str {
         self.app_url.host_str().unwrap_or("localhost")
     }

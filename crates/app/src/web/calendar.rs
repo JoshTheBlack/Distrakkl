@@ -438,15 +438,24 @@ async fn fact(State(app): State<Arc<App>>, u: User, headers: HeaderMap, RawQuery
         if q.own {
             html! { a class=(class) href=(to(f)) { (label) } }
         } else {
-            shell::act(&u, "/calendar/filter", &[("query", &write_query(kind, &f)), ("stay", "yes")], class, label)
+            html! {
+                form method="post" action="/calendar/filter" hx-post="/calendar/filter" hx-target="main" hx-select="main" hx-select-oob="#top" hx-swap="outerHTML show:none" {
+                    (csrf(&u))
+                    input type="hidden" name="query" value=(write_query(kind, &f));
+                    input type="hidden" name="stay" value="yes";
+                    button class=(class) { (label) }
+                }
+            }
         }
     };
-    let offer = html! { (change(out, "out", "Filter out")) a.in href=(to(only)) { "Only this" } @if neither != base { (change(neither, "undo", "Undo")) } };
+    let offer = html! {
+        (change(out, "out", "🚫 Filter it out"))
+        a.only href=(to(only)) { "✅ Show only this" }
+        @if neither != base { (change(neither, "undo", "↩️ Stop filtering by it")) }
+    };
     let label = names::fact(&name, &value);
     if headers.contains_key("hx-request") {
-        return Ok(
-            html! { details.fact.at-net[name == "network"] open { summary.chip { (label) } div.offer hx-boost="false" { (offer) } } },
-        );
+        return Ok(html! { h3 { (label) } (offer) });
     }
     let body = html! { div.panel.stack { h2 { (label) } div.row.offers { (offer) } p.faint { "Titles you are watching, or have watched before, are always shown." } } };
     Ok(page(&app, &u, &label, At::Calendar, "narrow stack", body))
@@ -747,8 +756,6 @@ pub fn card(u: &User, c: &Card, acts: bool, to: &str) -> Html {
     let time = c.at.and_then(|t| jiff::Timestamp::from_second(t).ok()).map(|t| u.zone.to_datetime(t).strftime("%H:%M").to_string());
     let dated = |d: i64| day::date(d).strftime("%d %b %Y").to_string();
     let network = html! { @if let Some(l) = &c.logo { img.logo.light[l.light] src=(l.address) alt=(c.network) title=(c.network) loading="lazy" width="26" height="26"; } @else { "📡 " (c.network) } };
-    // On a chip that can be pressed, htmx puts the choice in its own place.
-    let swap = |on: bool| on.then_some("closest .fact");
     html! {
         article.card.premiere[c.season == 1 && c.first == 1].out[c.left_out.is_some()] {
             div.pic {
@@ -758,13 +765,13 @@ pub fn card(u: &User, c: &Card, acts: bool, to: &str) -> Html {
                 @if c.new { span.b.new { "✨ NEW" } }
                 @if let Some(o) = c.occasion() { span.b.occ.gold[c.first == 1 && c.season == 1] { (match o { "New series" => "Series premiere", "New season" => "Returning", o => o }) } }
                 span.b.ep.seen[c.seen] title=[c.seen.then_some("You've seen it")] { @if c.seen { "✓ " } (c.code()) }
-                @if !c.network.is_empty() { div.net hx-target=[swap(acts)] hx-swap=[acts.then_some("outerHTML")] { (fact_link(acts, "network", &c.network, if c.logo.is_some() { "" } else { "b" }, network)) } }
+                @if !c.network.is_empty() { div.net hx-target=[acts.then_some("#offer")] hx-swap=[acts.then_some("innerHTML")] { (fact_link(acts, "network", &c.network, if c.logo.is_some() { "" } else { "b" }, network)) } }
                 @if acts { (buttons(u, c.title, c.season, c.mark)) }
                 @if let Some(w) = c.left_out { span.ribbon title={ "Left out by " (w.words()) } { "FILTERED" } }
             }
             div.in {
                 div.head { a.name href=(to) { (c.name) } @if let Some(y) = c.year { span { (y) } } }
-                div.meta hx-target=[swap(acts)] hx-swap=[acts.then_some("outerHTML")] {
+                div.meta hx-target=[acts.then_some("#offer")] hx-swap=[acts.then_some("innerHTML")] {
                     @if !c.age.is_empty() { (fact_link(acts, "age", &c.age, "chip rated", html! { (c.age.to_uppercase()) })) }
                     @if !c.country.is_empty() { (fact_link(acts, "country", &c.country, "chip where", html! { "🌍 " abbr title=(names::of(names::COUNTRIES, &c.country)) { (c.country.to_uppercase()) } })) }
                     @if !c.language.is_empty() { (fact_link(acts, "language", &c.language, "chip lang", html! { "🗣️ " abbr title=(names::of(names::LANGUAGES, &c.language)) { (c.language.to_uppercase()) } })) }
