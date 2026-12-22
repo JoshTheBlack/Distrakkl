@@ -174,6 +174,14 @@ impl Board {
         })
     }
 
+    /// The tier a title is in, and its place there counted from 0.
+    pub fn spot(&self, title: i64, season: i64) -> Option<(i64, usize)> {
+        self.lists
+            .iter()
+            .flat_map(|l| &l.tiers)
+            .find_map(|t| Some((t.id, t.items.iter().position(|i| (i.title, i.season) == (title, season))?)))
+    }
+
     /// The board as text for a post or a note.
     pub fn markdown(&self) -> String {
         let plain = |s: &str| {

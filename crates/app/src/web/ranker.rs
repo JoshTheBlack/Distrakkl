@@ -676,6 +676,7 @@ async fn help(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQuer
             form.panel.row method="post" action=(to) {
                 (hidden)
                 input type="hidden" name="item" value={ (i.title) ":" (i.season) };
+                input type="hidden" name="was" value=(v.raw.get("was"));
                 span.grow { b { (i.name) } " is number " (n) ", in " (t.name) "." }
                 button.small name="do" value="undo" { "Undo" }
             }
@@ -755,13 +756,16 @@ async fn answer(State(app): State<Arc<App>>, Path(id): Path<i64>, p: Posted) -> 
     let (title, season) = item_id(f.get("item"))?;
     let here = |more: String| Ok(Redirect::to(&format!("/ranker/{id}/help?{}{more}", v.write())).into_response());
     let key = encode(f.get("item"));
+    // Where it is now, so that this step can be undone. Empty for the pool.
+    let was = b.spot(title, season).map_or(String::new(), |(t, n)| format!("{t}:{n}"));
     if let Ok(tier) = f.number("into") {
         app.place(u, &b, title, season, Some(tier), None).await?;
-        return here(format!("&placed={key}"));
+        return here(format!("&placed={key}&was={was}"));
     }
     let say = match f.get("do") {
         "undo" => {
-            app.place(u, &b, title, season, None, None).await?;
+            let back: Option<(i64, usize)> = f.get("was").split_once(':').and_then(|(t, n)| Some((t.parse().ok()?, n.parse().ok()?)));
+            app.place(u, &b, title, season, back.map(|b| b.0), back.map(|b| b.1)).await?;
             return here(format!("&item={key}"));
         }
         "remove" => {
@@ -778,7 +782,7 @@ async fn answer(State(app): State<Arc<App>>, Path(id): Path<i64>, p: Posted) -> 
     let tier = f.number("tier").ok();
     let q = app.question(&b, v.list, title, season, ranges.last().copied())?;
     match app.answer(u, &b, v.list, &q, tier, say).await? {
-        None => here(format!("&placed={key}")),
+        None => here(format!("&placed={key}&was={was}")),
         Some(r) => {
             ranges.push(r);
             here(format!("&item={key}&so={}{}", write_trail(&ranges), tier.map_or(String::new(), |t| format!("&tier={t}"))))
