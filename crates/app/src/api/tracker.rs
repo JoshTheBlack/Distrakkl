@@ -5,12 +5,14 @@ use crate::{
     App,
     auth::KeyUser,
     backup::Tracker,
-    distrakt::{Month, Written},
-    error::Fail,
+    distrakt::{Moment, Month, When, Written},
+    error::{ApiFail, Fail},
 };
 use axum::{
     Json,
     extract::{Path, State},
+    http::header,
+    response::{IntoResponse, Response},
 };
 use distrakkl_rules::{day, post::Layout};
 use serde::Deserialize;
@@ -26,6 +28,7 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(change))
         .routes(routes!(drop_line))
         .routes(routes!(fill))
+        .routes(routes!(emoji_picture))
         .routes(routes!(back_up, restore))
         .routes(routes!(layout, save_layout, usual_layout))
 }
@@ -94,6 +97,9 @@ struct Change {
     /// Only for watch-again: the day you started, such as 2026-12-01. When left out, what you saw
     /// since you finished it counts.
     since: Option<String>,
+    /// Only for saw-next: when you saw it.
+    #[serde(default)]
+    when: When,
 }
 
 /// Do something with a season on your list.
@@ -110,7 +116,7 @@ async fn change(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Body(c): Body<
         What::Abandon => app.abandon(&u, t, s).await?,
         What::Resume => app.resume(&u, c.month.as_deref().map_or(Ok(day::month_of(u.today())), month_of)?, t, s).await?,
         What::File => app.file(&u, t, s).await?,
-        What::SawNext => app.saw_next(&u, t, s).await?,
+        What::SawNext => app.saw_next(&u, t, s, Moment::When(c.when)).await?,
         What::NotNow => app.not_now(&u, t, s).await?,
         What::FinishedIn => app.file_in(&u, t, s, month_of(c.month.as_deref().unwrap_or(""))?).await?,
     }
@@ -122,6 +128,19 @@ async fn change(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Body(c): Body<
 #[utoipa::path(post, path = "/api/v1/months/{month}/fill", tag = "Distrakt", responses((status = 200, body = usize)))]
 async fn fill(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(m): Path<String>) -> Answer<usize> {
     Ok(Json(app.fill(&u, month_of(&m)?).await?))
+}
+
+#[derive(Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+struct Network {
+    /// Its name, such as BBC One.
+    network: String,
+}
+
+/// A network's logo as a square PNG that Discord takes as an emoji.
+#[utoipa::path(get, path = "/api/v1/emoji", tag = "Distrakt", params(Network), responses((status = 200, content_type = "image/png", body = [u8])))]
+async fn emoji_picture(State(app): State<Arc<App>>, _: KeyUser, Asked(n): Asked<Network>) -> Result<Response, ApiFail> {
+    Ok(([(header::CONTENT_TYPE, "image/png")], app.emoji_picture(&n.network).await?).into_response())
 }
 
 /// Remove one line from a month's record. `part` is new, returning, completed, abandoned or movies.

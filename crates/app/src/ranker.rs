@@ -88,6 +88,12 @@ pub struct Item {
     /// 0 for a whole show or a film.
     pub season: i64,
     pub name: String,
+    /// The name without the season.
+    #[serde(skip)]
+    pub show: String,
+    /// What the season is called.
+    #[serde(skip)]
+    pub part: String,
     pub movie: bool,
     pub year: Option<i64>,
     #[serde(skip)]
@@ -169,6 +175,11 @@ impl Board {
 
     pub fn item(&self, title: i64, season: i64) -> Option<&Item> {
         self.items().find(|i| (i.title, i.season) == (title, season))
+    }
+
+    /// Whether adding this would rank something twice: it's here, or one season of the show is.
+    pub fn has(&self, title: i64, season: i64) -> bool {
+        self.items().any(|i| i.title == title && (i.season == season || season == 0))
     }
 
     /// Where a title is ranked: its place counted from the best, and the tier.
@@ -258,17 +269,23 @@ pub struct Question {
     pub left: u32,
 }
 
-const ITEM: &str = "i.title, i.season, t.name, t.movie, t.year, COALESCE(NULLIF(s.poster, ''), t.poster), t.genres, t.language, t.country, t.network, i.tier, i.position";
+const ITEM: &str = "i.title, i.season, t.name, t.movie, t.year, COALESCE(NULLIF(s.poster, ''), t.poster), t.genres, t.language, t.country, t.network, i.tier, i.position, COALESCE(s.name, '')";
 const FROM: &str =
     "FROM board_item i JOIN title t ON t.id = i.title LEFT JOIN season s ON s.title = i.title AND s.number = i.season AND i.season > 0";
 
 fn item(r: &distrakkl_store::Row) -> Item {
     let season = r.int(1);
-    let name = r.text(2);
+    let (name, part) = (r.text(2), r.text(12));
     Item {
         title: r.int(0),
         season,
         name: if season > 0 { format!("{name} S{season:02}") } else { name.into() },
+        show: name.into(),
+        part: match part {
+            _ if season == 0 => String::new(),
+            "" => format!("Season {season}"),
+            p => p.into(),
+        },
         movie: r.flag(3),
         year: r.opt_int(4),
         poster: r.text(5).into(),
@@ -675,47 +692,37 @@ impl App {
 
     /// Puts a title in a tier, before whatever is at `at` there now, or back in the pool.
     pub async fn place(&self, u: &User, b: &Board, title: i64, season: i64, tier: Option<i64>, at: Option<usize>) -> Res<i64> {
-        b.item(title, season).ok_or_else(|| Fail::missing("title on this board"))?;
-        let set = "UPDATE board_item SET list = ?, tier = ?, position = ? WHERE board = ? AND title = ? AND season = ?";
-        let Some(tier) = tier else {
-            return self
-                .change_board(u, b.id, b.version, vec![Stmt::new(set, vals![None::<i64>, None::<i64>, 0, b.id, title, season])])
-                .await;
-        };
-        let (l, t) = b.tier(tier)?;
-        let others: Vec<&Item> = t.items.iter().filter(|i| (i.title, i.season) != (title, season)).collect();
-        // The title that will follow it says where it goes, so gaps between positions don't matter.
-        let steps = match at.and_then(|n| others.get(n)) {
-            Some(next) => vec![
-                Stmt::new(
-                    "UPDATE board_item SET position = position + 1 WHERE board = ? AND tier = ? AND position >= ?",
-                    vals![b.id, tier, next.position],
-                ),
-                Stmt::new(set, vals![l.id, tier, next.position, b.id, title, season]),
-            ],
-            None => vec![Stmt::new(set, vals![l.id, tier, others.last().map_or(0, |i| i.position + 1), b.id, title, season])],
-        };
-        self.change_board(u, b.id, b.version, steps).await
+        self.place_all(u, b, &[(title, season)], tier, at).await
     }
 
-    /// Puts several titles at the end of a tier in the order they have now, or back in the pool.
-    pub async fn place_all(&self, u: &User, b: &Board, which: &HashSet<(i64, i64)>, tier: Option<i64>) -> Res<i64> {
-        let all: Vec<(i64, i64)> = b.items().map(|i| (i.title, i.season)).filter(|k| which.contains(k)).collect();
-        if all.len() < which.len() {
+    /// Puts several titles in a tier in the order given, or back in the pool. They go before what
+    /// is at `at` there when they aren't counted, or at the end.
+    pub async fn place_all(&self, u: &User, b: &Board, which: &[(i64, i64)], tier: Option<i64>, at: Option<usize>) -> Res<i64> {
+        if which.iter().any(|(t, s)| b.item(*t, *s).is_none()) {
             return Err(Fail::missing("title on this board"));
         }
         let to = tier.map(|t| b.tier(t)).transpose()?;
-        let last = to.and_then(|(_, t)| t.items.iter().rfind(|i| !which.contains(&(i.title, i.season)))).map_or(0, |i| i.position + 1);
-        let sql = "UPDATE board_item SET list = ?, tier = ?, position = ? WHERE board = ? AND title = ? AND season = ?";
-        let step = |(n, k): (usize, &(i64, i64))| {
-            let at = if tier.is_some() { last + n as i64 } else { 0 };
-            Stmt::new(sql, vals![to.map(|t| t.0.id), tier, at, b.id, k.0, k.1])
+        let others: Vec<&Item> = to.iter().flat_map(|(_, t)| &t.items).filter(|i| !which.contains(&(i.title, i.season))).collect();
+        let mut steps = vec![];
+        // The title that will follow says where they go, so gaps between positions don't matter.
+        let first = match at.and_then(|n| others.get(n)) {
+            Some(next) => {
+                let sql = "UPDATE board_item SET position = position + ? WHERE board = ? AND tier = ? AND position >= ?";
+                steps.push(Stmt::new(sql, vals![which.len() as i64, b.id, tier, next.position]));
+                next.position
+            }
+            None => others.last().map_or(0, |i| i.position + 1),
         };
-        self.change_board(u, b.id, b.version, all.iter().enumerate().map(step).collect()).await
+        let sql = "UPDATE board_item SET list = ?, tier = ?, position = ? WHERE board = ? AND title = ? AND season = ?";
+        steps.extend(which.iter().enumerate().map(|(n, k)| {
+            let at = if tier.is_some() { first + n as i64 } else { 0 };
+            Stmt::new(sql, vals![to.map(|t| t.0.id), tier, at, b.id, k.0, k.1])
+        }));
+        self.change_board(u, b.id, b.version, steps).await
     }
 
     /// Takes several titles off. They can be put back for 30 days.
-    pub async fn remove_items(&self, u: &User, b: &Board, which: &HashSet<(i64, i64)>) -> Res<i64> {
+    pub async fn remove_items(&self, u: &User, b: &Board, which: &[(i64, i64)]) -> Res<i64> {
         let sql = "UPDATE board_item SET removed = ? WHERE board = ? AND title = ? AND season = ? AND removed IS NULL";
         let steps = which.iter().map(|k| Stmt::new(sql, vals![now(), b.id, k.0, k.1]).expect(1)).collect();
         self.change_board(u, b.id, b.version, steps).await
@@ -743,14 +750,23 @@ impl App {
         self.change_board(u, b.id, b.version, steps).await
     }
 
-    /// Adds titles to the pool. Returns how many were new.
+    /// Adds titles to the pool. Returns how many were new. What is on the board already isn't added
+    /// again, wherever it is. A season of a show that is there as a whole takes its place, because
+    /// the two would rank the same thing twice.
     pub async fn add_items(&self, u: &User, b: &Board, wanted: &[(i64, i64)]) -> Res<usize> {
-        let mut new: Vec<(i64, i64)> = wanted.iter().filter(|(t, s)| b.item(*t, *s).is_none() && *s >= 0).copied().collect();
+        let mut new: Vec<(i64, i64)> = wanted.iter().filter(|(t, s)| !b.has(*t, *s) && *s >= 0).copied().collect();
         new.sort_unstable();
         new.dedup();
         let ids: Vec<i64> = new.iter().map(|n| n.0).collect();
         let real: HashSet<i64> = self.about("SELECT id FROM title WHERE id IN ({})", &ids).await?.iter().map(|r| r.int(0)).collect();
         new.retain(|n| real.contains(&n.0));
+        // The latest of several seasons is the one the whole show most likely stood for.
+        let mut instead: HashMap<i64, i64> = HashMap::new();
+        for (t, s) in new.iter().filter(|(t, s)| *s > 0 && b.item(*t, 0).is_some()) {
+            instead.insert(*t, *s);
+        }
+        let changed = instead.len();
+        new.retain(|(t, s)| instead.get(t) != Some(s));
         if b.count() + new.len() > MOST {
             return Err(Fail::bad(format!(
                 "A board can hold {MOST} titles. This one has {}, and you chose {} more.",
@@ -759,10 +775,13 @@ impl App {
             )));
         }
         // The version moves first, so that a board that changed or isn't theirs gets nothing.
-        self.change_board(u, b.id, b.version, vec![]).await?;
+        let gone = "DELETE FROM board_item WHERE board = ? AND title = ? AND season = ? AND removed IS NOT NULL";
+        let take = "UPDATE board_item SET season = ? WHERE board = ? AND title = ? AND season = 0 AND removed IS NULL";
+        let step = |(t, s): (i64, i64)| [Stmt::new(gone, vals![b.id, t, s]), Stmt::new(take, vals![s, b.id, t]).expect(1)];
+        self.change_board(u, b.id, b.version, instead.into_iter().flat_map(step).collect()).await?;
         self.put_items(new.iter().map(|n| vals![b.id, n.0, n.1, None::<i64>, None::<i64>, 0, now(), None::<i64>].to_vec()).collect())
             .await?;
-        Ok(new.len())
+        Ok(new.len() + changed)
     }
 
     /// Takes a title off. It can be put back for 30 days.
@@ -772,6 +791,9 @@ impl App {
     }
 
     pub async fn restore_item(&self, u: &User, b: &Board, title: i64, season: i64) -> Res<i64> {
+        if b.has(title, season) || b.item(title, 0).is_some() {
+            return Err(Fail::bad("That show is on the board already."));
+        }
         // Back where it was if that tier still exists. The pool otherwise.
         let sql = "UPDATE board_item SET removed = NULL WHERE board = ? AND title = ? AND season = ? AND removed IS NOT NULL";
         let lost = "UPDATE board_item SET list = NULL, tier = NULL WHERE board = ? AND title = ? AND season = ? AND tier NOT IN (SELECT id FROM tier WHERE removed IS NULL)";
@@ -783,7 +805,7 @@ impl App {
         let sql = format!(
             "SELECT {ITEM}, i.removed {FROM} JOIN board b ON b.id = i.board WHERE i.board = ? AND b.person = ? AND i.removed IS NOT NULL ORDER BY i.removed DESC"
         );
-        Ok(self.db.rows(&sql, &vals![board, u.id]).await?.iter().map(|r| Removed { item: item(r), at: r.int(12) }).collect())
+        Ok(self.db.rows(&sql, &vals![board, u.id]).await?.iter().map(|r| Removed { item: item(r), at: r.int(13) }).collect())
     }
 
     /// What someone has seen, to choose from: "shows", "seasons" or "films". `year` is the year
@@ -893,6 +915,7 @@ mod tests {
             network: "HBO".into(),
             tier: None,
             position: 0,
+            ..Item::default()
         }
     }
 

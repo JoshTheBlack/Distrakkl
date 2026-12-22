@@ -18,6 +18,7 @@ mod jobs;
 mod letters;
 mod libraries;
 mod links;
+mod listing;
 mod lookup;
 mod mail;
 mod net;
@@ -89,7 +90,7 @@ pub struct App {
     /// The networks offered in the calendar's filter, and when they were counted.
     networks: SyncMutex<(i64, Arc<Vec<String>>)>,
     /// Their logos, and when they were read.
-    logos: SyncMutex<(i64, Arc<HashMap<String, String>>)>,
+    logos: SyncMutex<(i64, Arc<HashMap<String, images::Mark>>)>,
     /// Goes up whenever facts about titles are written.
     pub written: AtomicI64,
 }

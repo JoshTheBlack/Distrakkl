@@ -70,35 +70,30 @@ pub fn once(what: &str, value: &str, note: &str) -> Html {
     }
 }
 
-async fn show(State(app): State<Arc<App>>, u: User) -> Res<Html> {
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Tab {
+    tab: String,
+}
+
+const TABS: [(&str, &str); 5] = [
+    ("profile", "Profile"),
+    ("sign-in", "Signing in"),
+    ("preferences", "Preferences"),
+    ("connections", "Connections"),
+    ("data", "Your data"),
+];
+
+async fn show(State(app): State<Arc<App>>, u: User, Query(t): Query<Tab>) -> Res<Html> {
+    let tab = TABS.iter().find(|x| x.0 == t.tab).map_or("profile", |x| x.0);
     let keys = app.keys(&u).await?;
     let passkeys = if app.cfg.oidc.is_none() { app.passkeys(&u).await? } else { vec![] };
     let linked: Vec<_> = app.links(u.id).await?.into_iter().filter(|l| l.linked && l.service != Service::Tmdb).collect();
     let email = app.own_email(&u).await?;
     let body = html! {
-        h1 { "Your account" }
-        div.cols {
-            section.panel.stack {
-                h2 { "You" }
-                form.stack method="post" action="/account/profile" {
-                    (csrf(&u))
-                    label { "Name" input name="name" value=(u.name) maxlength="100" required; }
-                    label { "Time zone" input name="zone" value=(u.zone_name) data-zone list="zones" required; }
-                    p { button.small type="button" data-here="zone" { "Use this device's time zone" } }
-                    (shell::zones())
-                    p { button.main { "Save" } }
-                }
-                form.stack method="post" action="/account/picture" enctype="multipart/form-data" {
-                    (csrf(&u))
-                    label { "Picture" input type="file" name="picture" accept="image/png,image/jpeg,image/webp" required; }
-                    div.row { (shell::avatar(u.picture.as_deref(), &u.name)) button { "Upload" } }
-                    p.faint { "Also shown on ranking pictures you export." }
-                }
-                div.row {
-                    @for l in &linked { (act(&u, "/account/picture/from", &[("service", l.service.name())], "small", &format!("Use my {} picture", l.service.label()))) }
-                    @if u.picture.is_some() { (act(&u, "/account/picture/remove", &[], "small", "Remove picture")) }
-                }
-            }
+        nav.tabs aria-label="Your account" { @for (name, label) in TABS { a href={ "/account?tab=" (name) } aria-current=[(name == tab).then_some("page")] { (label) } } }
+        @match tab {
+            "sign-in" => {
             section.panel.stack {
                 h2 { "Signing in" }
                 @if app.cfg.oidc.is_some() {
@@ -120,6 +115,24 @@ async fn show(State(app): State<Arc<App>>, u: User) -> Res<Html> {
                 }
                 (act(&u, "/account/sessions/end", &[], "small", "Sign out everywhere else"))
             }
+            }
+            "preferences" => {
+            section.panel.stack {
+                h2 { "Time zone" }
+                form.stack method="post" action="/account/profile" {
+                    (csrf(&u))
+                    input type="hidden" name="name" value=(u.name);
+                    label { "Time zone" input name="zone" value=(u.zone_name) list="zones" required; }
+                    p { button.small type="button" data-here="zone" { "Use this device's time zone" } }
+                    (shell::zones())
+                    p { button.main { "Save" } }
+                }
+            }
+            section.panel.stack {
+                h2 { "The calendar" }
+                p.dim { "What it shows and how it looks is set where you see it: under Filters and View at the top of the calendar." }
+                p { a.btn href="/calendar" { "To the calendar" } }
+            }
             @if app.sends_mail() {
                 section.panel.stack #email {
                     h2 { "Emails" }
@@ -138,6 +151,8 @@ async fn show(State(app): State<Arc<App>>, u: User) -> Res<Html> {
                     }
                 }
             }
+            }
+            "connections" => {
             section.panel.stack {
                 h2 { "Your other accounts" }
                 p.dim { "Trakt and Simkl, so that Distrakt knows what you've watched." }
@@ -168,6 +183,8 @@ async fn show(State(app): State<Arc<App>>, u: User) -> Res<Html> {
                     p { button { "Make a key" } }
                 }
             }
+            }
+            "data" => {
             section.panel.stack {
                 h2 { "Your data" }
                 p.dim { "Save your Distrakt and your rankings as files, and put them back." }
@@ -178,9 +195,49 @@ async fn show(State(app): State<Arc<App>>, u: User) -> Res<Html> {
                 p.dim { "Deletes your account, watch history, tracker and rankings from here. Nothing at Trakt, Simkl or anywhere else is touched." }
                 (ask(&u, "/account/delete", &[], "Delete my account", "This can't be undone.", "Delete everything"))
             }
+            }
+            _ => {
+            section.panel.stack {
+                h2 { "You" }
+                form.stack method="post" action="/account/profile" {
+                    (csrf(&u))
+                    label { "Name" input name="name" value=(u.name) maxlength="100" required; }
+                    input type="hidden" name="zone" value=(u.zone_name);
+                    p { button.main { "Save" } }
+                }
+                form.stack method="post" action="/account/picture" enctype="multipart/form-data" {
+                    (csrf(&u))
+                    label { "Picture" input type="file" name="picture" accept="image/png,image/jpeg,image/webp" required; }
+                    div.row { (shell::avatar(u.picture.as_deref(), &u.name)) button { "Upload" } }
+                    p.faint { "Also shown on ranking pictures you export." }
+                }
+                div.row {
+                    @for l in &linked { (act(&u, "/account/picture/from", &[("service", l.service.name())], "small", &format!("Use my {} picture", l.service.label()))) }
+                    @if u.picture.is_some() { (act(&u, "/account/picture/remove", &[], "small", "Remove picture")) }
+                }
+            }
+            }
         }
     };
-    Ok(page(&app, &u, "Your account", At::Account, "", body))
+    Ok(page(&app, &u, "Your account", At::Account, "narrow stack", body))
+}
+
+/// Which page led to one that several do, so that it can lead back there.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct From {
+    from: String,
+}
+
+impl From {
+    fn back(&self) -> Html {
+        let (to, label) = if self.from == "distrakt" {
+            ("/distrakt/settings", "Distrakt settings")
+        } else {
+            ("/account?tab=connections", "Your account")
+        };
+        html! { p { a href=(to) { "‹ " (label) } } }
+    }
 }
 
 /// Something as a file to keep.
@@ -191,8 +248,9 @@ pub fn save(name: &str, what: &impl serde::Serialize) -> Res<Response> {
     Ok((about, body).into_response())
 }
 
-async fn data(State(app): State<Arc<App>>, u: User) -> Res<Html> {
+async fn data(State(app): State<Arc<App>>, u: User, Query(f): Query<From>) -> Res<Html> {
     let body = html! {
+        (f.back())
         h1 { "Your data" }
         section.panel.stack {
             h2 { "Distrakt" }
@@ -249,7 +307,7 @@ async fn profile(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
 async fn picture(State(app): State<Arc<App>>, u: User, headers: HeaderMap, form: Multipart) -> Res<Response> {
     let (_, body) = crate::auth::upload(&app, &headers, &u, form).await?;
     app.set_picture(&u, body).await?;
-    Ok(Redirect::to("/account").into_response())
+    Ok(Redirect::to("/account?tab=preferences").into_response())
 }
 
 async fn picture_from(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
@@ -269,7 +327,7 @@ async fn offer_email(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
 
 async fn confirm_email(State(app): State<Arc<App>>, u: User, Path(token): Path<String>) -> Res<Response> {
     app.confirm_email(&u, &token).await?;
-    Ok(Redirect::to("/account#email").into_response())
+    Ok(Redirect::to("/account?tab=preferences").into_response())
 }
 
 async fn letters(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
@@ -312,7 +370,7 @@ async fn remove_picture(State(app): State<Arc<App>>, p: Posted) -> Res<Response>
 
 async fn make_key(State(app): State<Arc<App>>, p: Posted) -> Res<Html> {
     let key = app.make_key(&p.user, p.form.get("name"), p.form.has("writes"), p.form.number("days")?).await?;
-    let body = html! { (once("Your new key", &key, "Send it as \"Authorization: Bearer …\".")) p { a.btn href="/account" { "Done" } } };
+    let body = html! { (once("Your new key", &key, "Send it as \"Authorization: Bearer …\".")) p { a.btn href="/account?tab=connections" { "Done" } } };
     Ok(page(&app, &p.user, "Your new key", At::Account, "narrow", body))
 }
 
@@ -347,10 +405,11 @@ fn service(name: &str) -> Res<Service> {
     Service::parse(name).ok_or_else(|| Fail::missing("service"))
 }
 
-async fn links(State(app): State<Arc<App>>, u: User) -> Res<Html> {
+async fn links(State(app): State<Arc<App>>, u: User, Query(f): Query<From>) -> Res<Html> {
     let all = app.links(u.id).await?;
     let busy = |s: Service| app.busy.lock().unwrap_or_else(|e| e.into_inner()).contains(&(u.id, s));
     let body = html! {
+        (f.back())
         h1 { "Linked accounts" }
         p { "What you've watched is read from here, at most once an hour while you're using Distrakkl. Nothing is changed there, unless you ask below for your watchlist to be kept up to date." }
         @if app.cfg.rehearsal { p.panel { "This is a rehearsal copy, so linked accounts aren't used here." } }
@@ -456,6 +515,7 @@ async fn change_link(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
 async fn servers(State(app): State<Arc<App>>, u: User) -> Res<Html> {
     let own = app.own_servers(&u).await?;
     let body = html! {
+        (From::default().back())
         h1 { "Your servers" }
         p { "Connect a Sonarr, Radarr or Seerr of your own, and every title gets a button to add it there. The address has to be one that can be reached from the internet, unless an administrator has approved it." }
         @if u.admin { p.dim { "The ones shared by administrators are under " a href="/admin/settings/libraries" { "Administration" } ". One you connect here is used instead of it, for you alone." } }

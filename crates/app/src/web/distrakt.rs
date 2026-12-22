@@ -2,17 +2,18 @@
 
 use super::{
     calendar::{number, poster},
-    shell::{self, At, act, csrf, page},
+    shell::{self, At, Bar, act, csrf, page, page_with},
 };
 use crate::{
     App,
     auth::{Posted, User},
-    distrakt::{Line, Month, Written},
+    distrakt::{Line, Moment, Month, Standing, When, Written},
     error::{Fail, Res},
 };
 use axum::{
     Router,
     extract::{Query, State},
+    http::header,
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -29,6 +30,8 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/distrakt", get(show))
         .route("/distrakt/do", post(change))
+        .route("/distrakt/when", get(ask_when))
+        .route("/distrakt/emoji", get(emoji_picture).post(save_emoji))
         .route("/distrakt/start", get(start).post(started))
         .route("/distrakt/posts", get(posts))
         .route("/distrakt/layout", get(layout).post(save_layout))
@@ -59,23 +62,32 @@ async fn show(State(app): State<Arc<App>>, u: User, Query(w): Query<Which>) -> R
     app.watch_proxy();
     app.read_history_soon(&u).await?;
     let m = app.month(&u, w.number(&u)).await?;
-    let own = app.keeps_own_history(u.id).await?;
-    Ok(page(&app, &u, &format!("Distrakt, {}", m.name), At::Distrakt, "", html! { div id="month" { (month(&u, &m, own)) } })
-        .into_response())
+    let body = html! { (tabs(&m, "list")) div id="month" { (month(&u, &m)) } };
+    Ok(page_with(&app, &u, &format!("Distrakt, {}", m.name), At::Distrakt, "", bar(&u, &m, "/distrakt"), body).into_response())
 }
 
-fn heading(u: &User, m: &Month, posts: bool) -> Html {
-    let at = |n: i64| format!("/distrakt{}?month={}", if posts { "/posts" } else { "" }, day::month_name(n));
+/// The month being looked at, with the way to the ones beside it.
+fn bar(u: &User, m: &Month, here: &str) -> Bar {
+    let at = |n: i64| format!("{here}?month={}", day::month_name(n));
+    let title = html! { h1 { span.words { (m.name) } span.short aria-hidden="true" { (m.month) } } };
+    Bar {
+        lead: html! {
+            (shell::steps(&at(m.number - 1), title, &at(m.number + 1), "month"))
+            @if !m.current { a.pill href=(at(day::month_of(u.today()))) { (shell::label("📅", "This month")) } }
+        },
+        acts: html! { button.pill type="button" popovertarget="find" { (shell::label("➕", "Add")) } },
+        ..Bar::default()
+    }
+}
+
+/// The parts of Distrakt. The settings have no month, and lead back to the current one.
+fn tabs(m: &Month, on: &str) -> Html {
+    let of = if m.current { String::new() } else { format!("?month={}", m.month) };
     html! {
-        div.row.moves {
-            a.btn href=(at(m.number - 1)) rel="prev" aria-label="Previous month" { "‹" }
-            h1 { (m.name) }
-            a.btn href=(at(m.number + 1)) rel="next" aria-label="Next month" { "›" }
-            @if !m.current { a.btn.small href=(at(day::month_of(u.today()))) { "This month" } }
-            span.grow {}
-            a.btn.small.on[!posts] href={ "/distrakt?month=" (m.month) } { "List" }
-            a.btn.small.on[posts] href={ "/distrakt/posts?month=" (m.month) } { "Posts" }
-            a.btn.small href="/distrakt/settings" { "Settings" }
+        nav.tabs aria-label="Distrakt" {
+            @for (name, to, label) in [("list", format!("/distrakt{of}"), "This month's shows"), ("posts", format!("/distrakt/posts{of}"), "Posts"), ("look", "/distrakt/layout".into(), "How posts look"), ("settings", "/distrakt/settings".into(), "Settings")] {
+                a href=(to) aria-current=[(name == on).then_some("page")] { (if name == "list" && !m.current { "Shows" } else { label }) }
+            }
         }
     }
 }
@@ -93,17 +105,17 @@ fn button(u: &User, m: &Month, l: &Line, what: &str, class: &str, label: &str) -
     }
 }
 
-fn month(u: &User, m: &Month, own: bool) -> Html {
-    let wide = |p: Part| !m.lines(p).is_empty();
+fn month(u: &User, m: &Month) -> Html {
+    let running = [Part::Cleanup, Part::Keepup];
     html! {
-        (heading(u, m, false))
         @if m.reading {
             p.panel { "Your watch history is being read for the first time. That takes a minute or two for a long one. Reload the page to see how it's going; nothing is decided until it's done." }
         }
+        @if !m.questions.is_empty() || !m.returning.is_empty() { div.pair.asked {
         @if !m.questions.is_empty() {
-            section.panel.stack {
+            section.panel {
                 h2 { "You watched something that isn't on your list" }
-                ul.lines {
+                ul.lines.keep {
                     @for q in &m.questions {
                         li {
                             (poster(q.line.poster.as_deref(), &q.line.name))
@@ -117,9 +129,9 @@ fn month(u: &User, m: &Month, own: bool) -> Html {
             }
         }
         @if !m.returning.is_empty() {
-            section.panel.stack {
+            section.panel {
                 div.row.between { h2 { "Back with a new season" } (act(u, "/distrakt/do", &[("do", "track-all"), ("month", &m.month)], "small", "Add all")) }
-                ul.lines {
+                ul.lines.keep {
                     @for l in &m.returning {
                         li {
                             (poster(l.poster.as_deref(), &l.name))
@@ -132,6 +144,7 @@ fn month(u: &User, m: &Month, own: bool) -> Html {
                 }
             }
         }
+        } }
         @if m.groups.iter().all(|g| g.lines.is_empty()) && m.later.is_empty() && !m.reading {
             div.panel.empty {
                 h2 { "Nothing here yet" }
@@ -143,17 +156,36 @@ fn month(u: &User, m: &Month, own: bool) -> Html {
         @if !m.current && m.number < day::month_of(u.today()) && m.groups.iter().any(|g| !g.lines.is_empty()) {
             div.row { span.dim { "Missing something?" } (fill_form(u, m, "Add what my watch history has")) span.faint { "Or open a show, and write down the month you finished a season in." } }
         }
+        @if running.iter().any(|p| !m.lines(*p).is_empty()) {
+            div.pair {
+                @for p in running {
+                    @let lines = m.lines(p);
+                    section.panel {
+                        h2 { (p.label()) " " span.faint { (number(lines.len())) } }
+                        @if lines.is_empty() { p.dim { "Nothing here." } }
+                        // What is still airing goes by the day it airs on, as in the posts.
+                        @else if p == Part::Keepup {
+                            div.keep { @for d in 0..=7 {
+                                @let some: Vec<&Line> = lines.iter().filter(|l| l.shape.weekday.filter(|w| *w < 7).unwrap_or(7) == d).collect();
+                                @if !some.is_empty() { h3 { (day::WEEKDAYS.get(d).copied().unwrap_or("Any day")) } ul.lines { @for l in some { (line(u, m, p, l)) } } }
+                            } }
+                        }
+                        @else { ul.lines.keep { @for l in lines { (line(u, m, p, l)) } } }
+                    }
+                }
+            }
+        }
         div.cols {
-            @for g in m.groups.iter().filter(|g| wide(g.part)) {
-                section.panel.stack.tight {
+            @for g in m.groups.iter().filter(|g| !g.lines.is_empty() && !running.contains(&g.part)) {
+                section.panel {
                     h2 { (g.part.label()) " " span.faint { (number(g.lines.len())) } }
-                    ul.lines { @for l in &g.lines { (line(u, m, g.part, l, own)) } }
+                    ul.lines { @for l in &g.lines { (line(u, m, g.part, l)) } }
                 }
             }
             @if !m.later.is_empty() {
-                section.panel.stack.tight {
+                section.panel {
                     h2 { "Starting later " span.faint { (number(m.later.len())) } }
-                    ul.lines { @for l in &m.later { (line(u, m, if l.season == 1 { Part::New } else { Part::Returning }, l, own)) } }
+                    ul.lines { @for l in &m.later { (line(u, m, if l.season == 1 { Part::New } else { Part::Returning }, l)) } }
                 }
             }
         }
@@ -181,50 +213,181 @@ fn name(l: &Line) -> Html {
     html! { a.name href=(to) hx-get=(to) hx-target="#panel" hx-swap="innerHTML" { (l.name) } " " span.dim { (l.code()) @if l.season == 0 { @if let Some(y) = l.year { "(" (y) ")" } } } }
 }
 
-fn line(u: &User, m: &Month, part: Part, l: &Line, own: bool) -> Html {
+/// Whether a line's count can be relied on: a colour, and what it means.
+fn trust(u: &User, l: &Line) -> Option<(&'static str, String)> {
+    if l.reads.is_empty() {
+        return None;
+    }
+    let of = |s: Standing| l.reads.iter().filter(move |r| r.standing == s);
+    let names = |s: Standing| of(s).map(|r| r.service.label()).collect::<Vec<_>>().join(" and ");
+    let mut said = vec![];
+    if of(Standing::Reads).count() > 0 {
+        let at = of(Standing::Reads).map(|r| r.at).min().unwrap_or(0);
+        said.push(if at == 0 {
+            format!("{} has yet to be read.", names(Standing::Reads))
+        } else {
+            format!("Counted from {}, last read {}.", names(Standing::Reads), super::account::when(u, at))
+        });
+    }
+    if of(Standing::Unknown).count() > 0 {
+        said.push(format!("{} hasn't been asked about this show yet.", names(Standing::Unknown)));
+    }
+    if of(Standing::Unlisted).count() > 0 {
+        said.push(format!("{} doesn't have this show, so what you watch there can't count.", names(Standing::Unlisted)));
+    }
+    if of(Standing::Broken).count() > 0 {
+        said.push(format!("{} refused your login. Link it again to read what's new.", names(Standing::Broken)));
+    }
+    let good = of(Standing::Reads).count() + of(Standing::Unknown).count();
+    Some((
+        if good == l.reads.len() {
+            "all"
+        } else if good > 0 {
+            "some"
+        } else {
+            "none"
+        },
+        said.join(" "),
+    ))
+}
+
+/// What each service counts, when they don't agree.
+fn split(l: &Line) -> Option<String> {
+    let reads: Vec<_> = l.reads.iter().filter(|r| r.standing == Standing::Reads).collect();
+    let differ = reads.windows(2).any(|w| w[0].watched != w[1].watched);
+    differ.then(|| reads.iter().map(|r| format!("{}: {} of {}", r.service.label(), r.watched, l.total)).collect::<Vec<_>>().join(", "))
+}
+
+/// Names a network in a way that fits a class.
+fn class_of(network: &str) -> String {
+    format!("e{}", &crate::crypto::hash_bytes(network.as_bytes())[..10])
+}
+
+/// The emoji a network is posted with, to change where it stands. Every line of that network has
+/// one, and `swap` makes a copy that replaces them all.
+fn emoji(u: &User, network: &str, swap: bool) -> Html {
+    let class = class_of(network);
+    let own = u.prefs.emoji.get(network).is_some_and(|e| !e.is_empty());
+    let code = u.prefs.emoji_for(network);
+    html! {
+        form class={ "emoji " (class) @if !own { " usual" } } method="post" action="/distrakt/emoji" hx-post="/distrakt/emoji" hx-trigger="change" hx-swap="none" hx-swap-oob=[swap.then(|| format!("outerHTML:.{class}"))] {
+            (csrf(u))
+            input type="hidden" name="network" value=(network);
+            input name="code" value=(code) maxlength="80" spellcheck="false" autocomplete="off" aria-label={ "Discord emoji for " (network) } title={ "Discord emoji for " (network) @if !own { ". It has none of its own yet" } };
+        }
+    }
+}
+
+fn line(u: &User, m: &Month, part: Part, l: &Line) -> Html {
     let film = l.season == 0;
     let running = matches!(part, Part::Cleanup | Part::Keepup);
-    let when = match (part, l.first, l.next) {
-        (Part::New | Part::Returning, Some(d), _) => Some(format!("Starts {}", words(d))),
-        (Part::Keepup, _, Some(n)) if n.day > u.today() => Some(format!("Caught up. Next {}", words(n.day))),
-        (Part::Keepup, _, Some(n)) => Some(format!("Next is E{:02}, from {}", n.number, words(n.day))),
+    let short = |d: i64| day::date(d).strftime("%-d %b").to_string();
+    let dates = match (part, l.first, l.last) {
+        (Part::New | Part::Returning, Some(a), Some(b)) if a != b => {
+            Some((format!("{} – {}", short(a), short(b)), "Its first and last episode".to_string()))
+        }
+        (Part::New | Part::Returning, Some(a), _) => Some((short(a), "Its first episode".into())),
+        (Part::Keepup, _, Some(b)) => Some((short(b), "Its last episode".into())),
         _ => None,
     };
+    let trust = trust(u, l).filter(|_| running || matches!(part, Part::New | Part::Returning) && m.number >= day::month_of(u.today()));
+    let split = split(l).filter(|_| trust.is_some());
+    let next = l.next.filter(|n| running && n.day <= u.today());
+    let past = !m.current && m.number < day::month_of(u.today());
+    let off = |what: &str, question: &str| html! { div.x hx-confirm=(question) { (button(u, m, l, what, "small plain", "✕")) } };
     html! {
         li {
+            @if let Some((state, said)) = &trust { span class={ "dot " (state) } role="img" title=(said) aria-label=(said) {} }
             (poster(l.poster.as_deref(), &l.name))
             span.grow {
-                (name(l)) @if l.again { " " span.tag { "again" } }
-                @if !film {
-                    br;
-                    span.row.count {
-                        @if l.total > 0 && !matches!(part, Part::Completed) { progress max=(l.total) value=(l.watched) {} }
-                        span.dim { (l.watched) "/" (l.total) @if let Some(w) = &when { " · " (w) } }
-                        @if let Some(x) = &l.logo { img.logo src=(x) alt=(l.network) title=(l.network) loading="lazy" height="16"; }
-                    }
-                }
+                (name(l))
+                @if l.again { " " span.tag { "again" } }
+                @if trust.as_ref().is_some_and(|t| t.0 == "none") { " " span.tag.red title=(trust.as_ref().map_or("", |t| &t.1)) { "not counted" } }
                 @if let Some(why) = &l.unfiled { br; span.faint { (why) } }
             }
-            @if running && own && let Some(n) = l.next.filter(|n| n.day <= u.today()) { (button(u, m, l, "next", "small", &format!("Saw E{:02}", n.number))) }
-            details.menu {
-                summary.btn.small.plain aria-label={ "More for " (l.name) } { "⋯" }
-                div {
-                    @match part {
-                        Part::Completed => { (button(u, m, l, "again", "", "Watch it again")) (button(u, m, l, "drop-completed", "", "Remove from this month")) }
-                        Part::Abandoned => { (button(u, m, l, "resume", "", "Carry on with it")) (button(u, m, l, "drop-abandoned", "", "Remove from this month")) }
-                        Part::Movies => (button(u, m, l, "drop-movies", "", "Remove from this month")),
-                        Part::ToWatch => { @if own { (button(u, m, l, "saw", "", "I've seen it")) } (button(u, m, l, "unwatch", "", "Take off my list")) }
-                        Part::New | Part::Returning if !m.current && m.number < day::month_of(u.today()) => (button(u, m, l, if part == Part::New { "drop-new" } else { "drop-returning" }, "", "Remove from this month")),
-                        _ => {
-                            @if l.unfiled.is_some() { (button(u, m, l, "file", "", "File it in that month")) }
-                            (button(u, m, l, "abandon", "", "Give up on it"))
-                            (button(u, m, l, "drop", "", "Take off my list"))
-                        }
+            span.about {
+                @if let Some((d, what)) = &dates { span.dates title=(what) { (d) } }
+                @if !film {
+                    span.net title=(l.network) { @if let Some(x) = &l.logo { img.logo.light[x.light] src=(x.address) alt=(l.network) loading="lazy" width="26" height="26"; } @else { (l.network) } }
+                    @if !l.network.is_empty() { (emoji(u, &l.network, false)) }
+                    span.count.bad[split.is_some()] title=[split.as_ref()] { (l.watched) "/" (l.total) }
+                }
+            }
+            div.do {
+                @if let Some(n) = next {
+                    @let to = format!("/distrakt/when?month={}&title={}&season={}", m.month, l.title, l.season);
+                    button.small type="button" popovertarget={ "w" (l.title) "-" (l.season) } hx-get=(to) hx-trigger="click once" hx-target="next .pop" hx-swap="innerHTML" title={ "Mark episode " (n.number) " as seen" } { "＋ E" (format!("{:02}", n.number)) }
+                    div.pop id={ "w" (l.title) "-" (l.season) } popover="auto" {}
+                }
+                @match part {
+                    Part::Completed => { (button(u, m, l, "again", "small", "Again")) (off("drop-completed", "Remove it from this month?")) }
+                    Part::Abandoned => { (button(u, m, l, "resume", "small", "Un-abandon")) (off("drop-abandoned", "Remove it from this month?")) }
+                    Part::Movies => (off("drop-movies", "Remove it from this month?")),
+                    Part::ToWatch => { (button(u, m, l, "saw", "small", "Seen")) (off("unwatch", "Take it off your list?")) }
+                    Part::New | Part::Returning if past => (off(if part == Part::New { "drop-new" } else { "drop-returning" }, "Remove it from this month?")),
+                    _ => {
+                        @if l.unfiled.is_some() { (button(u, m, l, "file", "small", "File it")) }
+                        (button(u, m, l, "abandon", "small", "Abandon"))
+                        (off("drop", "Take it off your list?"))
                     }
                 }
             }
         }
     }
+}
+
+#[derive(Deserialize)]
+struct Of {
+    month: String,
+    title: i64,
+    season: i64,
+}
+
+/// The ways to say when the next episode was seen.
+async fn ask_when(u: User, Query(q): Query<Of>) -> Html {
+    let now = u.zone.to_datetime(jiff::Timestamp::now()).strftime("%Y-%m-%dT%H:%M").to_string();
+    html! {
+        form.stack.tight method="post" action="/distrakt/do" hx-post="/distrakt/do" hx-target="#month" hx-swap="innerHTML" {
+            (csrf(&u))
+            input type="hidden" name="month" value=(q.month);
+            input type="hidden" name="title" value=(q.title);
+            input type="hidden" name="season" value=(q.season);
+            input type="hidden" name="do" value="next";
+            b { "When did you see it?" }
+            button.small name="when" value="now" { "Just now" }
+            button.small name="when" value="aired" { "When it aired" }
+            button.small name="when" value="unknown" { "I don't remember" }
+            div.row { input.grow type="datetime-local" name="on" value=(now) max=(now) aria-label="Another time"; button.small name="when" value="on" { "Then" } }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Net {
+    network: String,
+}
+
+/// A network's logo as a file that Discord takes as an emoji.
+async fn emoji_picture(State(app): State<Arc<App>>, _: User, Query(q): Query<Net>) -> Res<Response> {
+    let body = app.emoji_picture(&q.network).await?;
+    let name: String = q.network.to_lowercase().chars().filter(char::is_ascii_alphanumeric).take(30).collect();
+    let about =
+        [(header::CONTENT_TYPE, "image/png".to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}.png\""))];
+    Ok((about, body).into_response())
+}
+
+async fn save_emoji(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
+    let network = p.form.get("network");
+    if network.is_empty() {
+        return Err(Fail::bad("Say which network it is for."));
+    }
+    let mut u = p.user.clone();
+    u.prefs.set_emoji(None, std::iter::once((network, p.form.get("code"))));
+    app.save_prefs(&p.user, &u.prefs).await?;
+    if !p.part {
+        return Ok(p.done());
+    }
+    Ok(emoji(&u, network, true).into_response())
 }
 
 async fn change(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
@@ -250,7 +413,25 @@ async fn change(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
         "saw" => {
             app.saw(u, title, 0, 0, false, None).await?;
         }
-        "next" => app.saw_next(u, title, season).await?,
+        "next" => match f.get("when") {
+            "on" => {
+                let at = super::title::moment(u, f.get("on"))?.unwrap_or(crate::ids::now());
+                app.saw_next(u, title, season, Moment::At(at)).await?
+            }
+            w => {
+                app.saw_next(
+                    u,
+                    title,
+                    season,
+                    Moment::When(match w {
+                        "aired" => When::Aired,
+                        "unknown" => When::Unknown,
+                        _ => When::Now,
+                    }),
+                )
+                .await?
+            }
+        },
         _ => match what.strip_prefix("drop-") {
             Some(kind @ ("completed" | "abandoned" | "movies" | "new" | "returning")) => {
                 app.drop_line(u, shown, title, season, kind).await?
@@ -261,8 +442,7 @@ async fn change(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
     if !p.part {
         return Ok(p.done());
     }
-    let (m, own) = (app.month(u, shown).await?, app.keeps_own_history(u.id).await?);
-    Ok(month(u, &m, own).into_response())
+    Ok(month(u, &app.month(u, shown).await?).into_response())
 }
 
 // ---- The first visit ----
@@ -337,19 +517,18 @@ async fn posts(State(app): State<Arc<App>>, u: User, Query(w): Query<Which>) -> 
     let link = app.post_link(&u).await?;
     let all = app.posts(&u, &m, &u.prefs.layout.clone().unwrap_or_default(), nitro, link.as_deref())?;
     let body = html! {
-        (heading(&u, &m, true))
+        (tabs(&m, "posts"))
         div.row {
             form.row method="get" action="/distrakt/posts" {
                 input type="hidden" name="month" value=(m.month);
                 input type="hidden" name="nitro" value=(if nitro { "no" } else { "yes" });
                 button.small.on[nitro] aria-pressed=(nitro) { "I have Nitro: " @if nitro { "on" } @else { "off" } }
             }
-            a.btn.small href="/distrakt/layout" { "Change how posts look" }
         }
         p.dim { "Discord takes 2,000 characters in one message, or 4,000 with Nitro. Longer posts are cut between lines." }
         div.cols { (messages(&all, nitro)) }
     };
-    Ok(page(&app, &u, "Posts", At::Distrakt, "stack", body))
+    Ok(page_with(&app, &u, "Posts", At::Distrakt, "stack", bar(&u, &m, "/distrakt/posts"), body))
 }
 
 const PARTS: [Part; 8] =
@@ -396,8 +575,9 @@ fn read_layout(p: &Posted) -> Res<Layout> {
 
 async fn layout(State(app): State<Arc<App>>, u: User) -> Res<Html> {
     let l = u.prefs.layout.clone().unwrap_or_default();
+    let m = app.month(&u, day::month_of(u.today())).await?;
     let body = html! {
-        h1 { "How your posts look" }
+        (tabs(&m, "look"))
         details.panel {
             summary { "Share this look, or use someone else's" }
             div.stack {
@@ -491,25 +671,41 @@ async fn settings(State(app): State<Arc<App>>, u: User) -> Res<Html> {
     let mut networks = app.own_networks(u.id).await?;
     networks.extend(u.prefs.emoji.keys().filter(|k| !networks.contains(k)).cloned().collect::<Vec<_>>());
     networks.sort_by_key(|n| n.to_lowercase());
+    let links: Vec<_> = app.links(u.id).await?.into_iter().filter(|l| l.linked && l.service != crate::links::Service::Tmdb).collect();
+    let m = app.month(&u, day::month_of(u.today())).await?;
     let body = html! {
-        h1 { "Distrakt settings" }
-        section.panel.stack { h2 { "Where your viewing comes from" } div.row { a.btn href="/account/links" { "Linked accounts" } a.btn href="/distrakt/layout" { "How posts look" } a.btn href="/account/data" { "Back up or restore" } } }
+        (tabs(&m, "settings"))
+        section.panel.stack {
+            h2 { "Where your viewing comes from" }
+            @if links.is_empty() { p { "Nothing is linked, so you mark what you've seen here." } }
+            ul.lines { @for l in &links {
+                li {
+                    span class=(if l.broken { "dot none" } else { "dot all" }) {}
+                    span.grow { b { (l.service.label()) } " " span.dim { (l.name) } br; span.faint { @if l.broken { "Refuses your login. Link it again." } @else if l.read > 0 { "Last read " (super::account::when(&u, l.read)) } @else { "Not read yet" } } }
+                }
+            } }
+            div.row { a.btn href="/account/links?from=distrakt" { "Linked accounts" } a.btn href="/account/data?from=distrakt" { "Back up or restore" } }
+        }
         form.stack method="post" action="/distrakt/settings" {
             (csrf(&u))
             section.panel.stack {
-                h2 { "Posts" }
-                (shell::check("nitro", "yes", u.prefs.nitro, shell::text("I have Discord Nitro, so messages can be 4,000 characters long")))
-                label { "Emoji for networks without one of their own" input.short name="default" value=(u.prefs.default_emoji) maxlength="80"; }
-                p.faint { "Write an emoji the way you type it in Discord, such as :tv: or one from your own server. To make one, press a network's logo: it opens in the size Discord asks for, ready to save." }
-                div.emoji { @for n in &networks {
-                    @let logo = logos.get(n).and_then(|l| Some((app.logo(l)?, app.emoji_picture(l)?)));
-                    label { span { (n) @if let Some((small, large)) = &logo { " " a href=(large) target="_blank" rel="noreferrer" { img.logo src=(small) alt={ "Logo of " (n) } loading="lazy" height="16"; } } } input name={ "e:" (n) } value=(u.prefs.emoji.get(n).map_or("", |e| e)) maxlength="80"; }
+                h2 { "Emoji" }
+                p.dim { "Write an emoji the way you type it in Discord, such as :tv: or one from your own server. The arrow saves a network's logo as a square picture that Discord takes as an emoji." }
+                label { "For networks without one of their own" input.short name="default" value=(u.prefs.default_emoji) maxlength="80"; }
+                div.emojis { @for n in &networks {
+                    @let logo = logos.get(n).and_then(|l| app.logo(l));
+                    div.row {
+                        span.net { @if let Some(l) = &logo { img.logo.light[l.light] src=(l.address) alt="" loading="lazy" width="26" height="26"; } }
+                        label.grow { (n) input name={ "e:" (n) } value=(u.prefs.emoji.get(n).map_or("", |e| e)) placeholder=(u.prefs.emoji_for(n)) maxlength="80"; }
+                        @if logo.is_some() { a.btn.small.plain href={ "/distrakt/emoji?network=" (crate::auth::encode(n)) } download title={ "Save the logo of " (n) } aria-label={ "Save the logo of " (n) } { "⬇" } }
+                    }
                 } }
+                (shell::check("nitro", "yes", u.prefs.nitro, shell::text("I have Discord Nitro, so messages can be 4,000 characters long")))
             }
             p { button.main { "Save" } }
         }
     };
-    Ok(page(&app, &u, "Distrakt settings", At::Distrakt, "mid stack", body))
+    Ok(page_with(&app, &u, "Distrakt settings", At::Distrakt, "mid stack", Bar::titled("Settings"), body))
 }
 
 async fn save_settings(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {

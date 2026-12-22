@@ -6,11 +6,15 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
+use maud::{Html, html};
 use std::sync::LazyLock;
 
 const JS: &str = "text/javascript; charset=utf-8";
 const FONT: &str = "font/woff2";
 const SVG: &str = "image/svg+xml";
+
+/// Stands where a title has no poster.
+pub const NO_POSTER: &[u8] = include_bytes!("../../assets/no-poster.webp");
 
 const FILES: &[(&str, &str, &[u8])] = &[
     ("app.css", "text/css; charset=utf-8", include_bytes!("../../assets/app.css")),
@@ -23,6 +27,12 @@ const FILES: &[(&str, &str, &[u8])] = &[
     ("icon.svg", SVG, include_bytes!("../../assets/icon.svg")),
     ("wordmark.svg", SVG, include_bytes!("../../assets/wordmark.svg")),
     ("tmdb.svg", SVG, include_bytes!("../../assets/tmdb.svg")),
+    ("discord.svg", SVG, include_bytes!("../../assets/discord.svg")),
+    ("icons.svg", SVG, include_bytes!("../../assets/icons.svg")),
+    ("tmdb-name.svg", SVG, include_bytes!("../../assets/tmdb-name.svg")),
+    ("trakt-name.svg", SVG, include_bytes!("../../assets/trakt-name.svg")),
+    ("simkl-name.webp", "image/webp", include_bytes!("../../assets/simkl-name.webp")),
+    ("no-poster.webp", "image/webp", NO_POSTER),
 ];
 
 /// Changes whenever a file does, so browsers can keep each version for good.
@@ -35,7 +45,20 @@ pub fn url(name: &str) -> String {
     format!("/assets/{}/{name}", *VERSION)
 }
 
+/// One of the drawings in icons.svg. It says nothing, so whatever holds it needs words.
+pub fn icon(name: &str) -> Html {
+    html! { svg.icon aria-hidden="true" { use href={ (url("icons.svg")) "#" (name) } {} } }
+}
+
 pub async fn serve(Path((_, name)): Path<(String, String)>) -> Response {
+    // A build for trying things out takes them from the source folder when it's there, so that a
+    // change of style shows without building again.
+    if cfg!(debug_assertions)
+        && let Some((name, kind, _)) = FILES.iter().find(|f| f.0 == name)
+        && let Ok(body) = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join(name))
+    {
+        return ([(header::CONTENT_TYPE, *kind), (header::CACHE_CONTROL, "no-store")], body).into_response();
+    }
     match FILES.iter().find(|f| f.0 == name) {
         Some((_, kind, body)) => {
             ([(header::CONTENT_TYPE, *kind), (header::CACHE_CONTROL, "public, max-age=31536000, immutable")], *body).into_response()

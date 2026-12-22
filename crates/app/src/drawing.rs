@@ -9,7 +9,7 @@ use crate::{
     ranker::{Board, Item, List, colour_of},
     shares::{self, Shared},
 };
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontRef, Glyph, PxScale, ScaleFont, point};
 use distrakkl_rules::day;
 use image::{
     Rgb, RgbImage,
@@ -24,14 +24,9 @@ use std::{
     sync::{Arc, LazyLock, Mutex as SyncMutex},
     time::Duration,
 };
-use tokio::task::JoinSet;
+use tokio::{task::JoinSet, time::Instant};
 use utoipa::IntoParams;
 
-const HEAD: u32 = 96;
-const LABEL: u32 = 150;
-const GAP: u32 = 6;
-const BACK: Rgb<u8> = Rgb([10, 12, 16]);
-const ROW: Rgb<u8> = Rgb([21, 25, 35]);
 const TEXT: Rgb<u8> = Rgb([238, 240, 244]);
 const GOLD: Rgb<u8> = Rgb([232, 181, 69]);
 const DIM: Rgb<u8> = Rgb([164, 172, 187]);
@@ -57,20 +52,23 @@ fn write(on: &mut RgbImage, text: &str, (x, y): (f32, f32), size: f32, colour: R
     let mut at = x;
     for c in text.chars() {
         let id = f.glyph_id(c);
-        if let Some(o) = f.outline_glyph(id.with_scale_and_position(size, point(at, y + f.ascent()))) {
-            let b = o.px_bounds();
-            o.draw(|gx, gy, cover| {
-                let (px, py) = (b.min.x + gx as f32, b.min.y + gy as f32);
-                if px >= 0.0 && py >= 0.0 && (px as u32) < on.width() && (py as u32) < on.height() {
-                    let p = on.get_pixel_mut(px as u32, py as u32);
-                    for n in 0..3 {
-                        p[n] = (f32::from(p[n]) * (1.0 - cover) + f32::from(colour[n]) * cover) as u8;
-                    }
-                }
-            });
-        }
+        glyph(on, id.with_scale_and_position(size, point(at, y + f.ascent())), colour);
         at += f.h_advance(id);
     }
+}
+
+fn glyph(on: &mut RgbImage, g: Glyph, colour: Rgb<u8>) {
+    let Some(o) = FONT.outline_glyph(g) else { return };
+    let b = o.px_bounds();
+    o.draw(|gx, gy, cover| {
+        let (px, py) = (b.min.x + gx as f32, b.min.y + gy as f32);
+        if px >= 0.0 && py >= 0.0 && (px as u32) < on.width() && (py as u32) < on.height() {
+            let p = on.get_pixel_mut(px as u32, py as u32);
+            for n in 0..3 {
+                p[n] = (f32::from(p[n]) * (1.0 - cover) + f32::from(colour[n]) * cover) as u8;
+            }
+        }
+    });
 }
 
 fn fill(on: &mut RgbImage, (x, y, w, h): (u32, u32, u32, u32), colour: Rgb<u8>) {
@@ -107,162 +105,285 @@ fn undrawn(e: impl std::fmt::Display) -> Fail {
 #[derive(Clone, Debug, Default, Deserialize, IntoParams)]
 #[serde(default)]
 pub struct Look {
-    /// The heading. The board's name when left out.
-    pub title: String,
-    /// `no` leaves out whose ranking it is.
-    pub by: String,
-    /// Only this many, from the best.
+    /// The heading. "Top Shows of 2026" or the like when left out.
+    pub title: Option<String>,
+    /// Whose ranking it says it is. Your own name when left out.
+    pub name: Option<String>,
+    /// `yes` to put your profile picture beside the heading.
+    pub face: String,
+    /// How many, from the best: 25 when left out, and at most 100.
     pub top: Option<usize>,
-    /// Posters side by side. As many as suit the length when left out.
+    /// Posters side by side, 3 to 6. 5 when left out.
     pub columns: Option<u32>,
-    /// `all` for every list of the board.
-    pub scope: String,
     /// Only this tier.
     pub tier: Option<i64>,
-    /// small, large, or neither for in between.
+    /// `half` for half the size.
     pub size: String,
-    /// `png` for a sharper and much larger file.
+    /// `jpeg` or `png`. WebP when left out.
     pub format: String,
     /// `yes` to write each name under its poster.
     pub names: String,
-    /// `yes` to put the best three on a podium.
+    /// `yes` to show the best three larger.
     pub podium: String,
+    /// `yes` for a small one, to see what it will look like.
+    pub preview: String,
 }
 
 impl Look {
-    fn width(&self) -> u32 {
-        match self.size.as_str() {
-            "small" => 1_000,
-            "large" => 2_000,
-            _ => 1_400,
+    pub const MOST: usize = 100;
+    /// The longest heading, and the longest name.
+    pub const WORDS: usize = 80;
+
+    /// Its content type, the ending of its name, and how wide or high it can be.
+    pub fn kind(&self) -> (&'static str, &'static str, u32) {
+        match self.format.as_str() {
+            "jpeg" => ("image/jpeg", "jpg", 65_535),
+            "png" => ("image/png", "png", u32::MAX),
+            _ => ("image/webp", "webp", 16_383),
         }
     }
 
-    pub fn kind(&self) -> (&'static str, &'static str) {
-        if self.format == "png" { ("image/png", "png") } else { ("image/jpeg", "jpg") }
+    pub fn across(&self) -> u32 {
+        self.columns.unwrap_or(5)
     }
 
-    /// The lists as they will be drawn. Tiers left with nothing by this choice go too.
-    fn pick(&self, b: &Board, list: i64) -> Res<Vec<List>> {
-        let mut lists: Vec<List> = match (self.tier, self.scope.as_str()) {
-            (Some(t), _) => b.lists.iter().filter(|l| l.tiers.iter().any(|x| x.id == t)).cloned().collect(),
-            (None, "all") => b.lists.clone(),
-            _ => b.list(list).cloned().into_iter().collect(),
+    fn scale(&self) -> f64 {
+        match (self.preview.as_str(), self.size.as_str()) {
+            ("yes", _) => 600.0 / f64::from(self.across() * TILE.0),
+            (_, "half") => 0.5,
+            _ => 1.0,
+        }
+    }
+
+    pub fn heading(&self, b: &Board, l: &List, today: i64) -> String {
+        if let Some(t) = &self.title {
+            return t.trim().chars().take(Self::WORDS).collect();
+        }
+        let ranked = l.ranked();
+        let what = match (ranked.iter().any(|i| i.movie), ranked.iter().any(|i| !i.movie)) {
+            (true, false) => "Movies",
+            (false, true) => "Shows",
+            _ => "Titles",
         };
-        if let Some(t) = self.tier {
-            lists.iter_mut().for_each(|l| l.tiers.retain(|x| x.id == t));
-        }
-        if let Some(n) = self.top {
-            for l in &mut lists {
-                let mut left = n;
-                for t in &mut l.tiers {
-                    t.items.truncate(left);
-                    left -= t.items.len();
-                }
-                l.tiers.retain(|t| !t.items.is_empty());
-            }
-        }
-        if lists.is_empty() { Err(Fail::missing("list")) } else { Ok(lists) }
+        // Many boards are about a year, and say so in their name.
+        let named = |s: &str| s.split(|c: char| !c.is_ascii_digit()).find_map(|p| p.parse().ok().filter(|y| (1900..2200).contains(y)));
+        let year: i64 = named(&l.name).or_else(|| named(&b.name)).unwrap_or_else(|| day::month_of(today) / 12);
+        format!("Top {what} of {year}")
     }
 
-    /// How wide a poster is: smaller for longer rankings, so the picture stays within what sites
-    /// accept.
-    fn poster(&self, ranked: usize) -> u32 {
-        let room = self.width() - LABEL - GAP;
-        let across = self.columns.map(|c| c.clamp(3, 40)).unwrap_or(match ranked {
-            0..=60 => 11,
-            61..=200 => 15,
-            201..=600 => 22,
-            _ => 30,
-        });
-        (room / across - GAP).clamp(24, 300)
+    pub fn by(&self, u: &User) -> String {
+        self.name.as_deref().unwrap_or(&u.name).trim().chars().take(Self::WORDS).collect()
+    }
+
+    /// What will be drawn and where. Says so when that can't be done.
+    pub fn plan(&self, b: &Board, list: i64, today: i64) -> Res<Plan> {
+        if !(3..=6).contains(&self.across()) {
+            return Err(Fail::bad("Choose 3 to 6 columns."));
+        }
+        let top = self.top.unwrap_or(25);
+        if !(1..=Self::MOST).contains(&top) {
+            return Err(Fail::bad(format!("Choose a top of 1 to {}.", Self::MOST)));
+        }
+        let l = match self.tier {
+            Some(t) => b.lists.iter().find(|l| l.tiers.iter().any(|x| x.id == t)),
+            None => b.list(list),
+        };
+        let l = l.ok_or_else(|| Fail::missing("list"))?;
+        let tiers = l.tiers.iter().filter(|t| self.tier.is_none_or(|x| x == t.id));
+        let items: Vec<(Item, Rgb<u8>)> = tiers
+            .flat_map(|t| {
+                let (r, g, b) = colour_of(&t.colour);
+                t.items.iter().map(move |i| (i.clone(), Rgb([r, g, b])))
+            })
+            .take(top)
+            .collect();
+        if items.is_empty() {
+            return Err(Fail::bad("Nothing is ranked here yet."));
+        }
+        let parts: Vec<bool> = items.iter().map(|i| i.0.season > 0).collect();
+        let grid = Grid::new(&parts, self.across(), self.scale(), self.names == "yes", self.podium == "yes");
+        Ok(Plan { items, grid, heading: self.heading(b, l, today) })
     }
 }
 
-/// What is drawn above the tiers for the best three: second, first, third.
-const STEPS: [(usize, u32); 3] = [(1, 26), (0, 0), (2, 44)];
-/// How wide the posters on the podium are.
-const ON_PODIUM: u32 = 170;
-/// Larger pictures than this aren't accepted anywhere, and take more memory than they're worth.
-const TALLEST: u32 = 16_000;
+/// A place in the picture: from the left, from the top, how wide, how high.
+type Place = (u32, u32, u32, u32);
 
-fn draw(
-    look: &Look,
-    lists: &[List],
-    heading: &str,
-    by: &str,
-    face: Option<RgbImage>,
-    posters: &HashMap<String, RgbImage>,
-    w: u32,
-) -> Res<Vec<u8>> {
-    let (wide, h) = (look.width(), w * 3 / 2);
-    let words = if look.names == "yes" && w >= 60 { 20 } else { 0 };
-    let per_row = ((wide - LABEL - GAP) / (w + GAP)).max(1) as usize;
-    let tall = |n: usize| (n.div_ceil(per_row).max(1) as u32) * (h + words + GAP) + GAP;
-    let best: Vec<&Item> = if look.podium == "yes" { lists[0].ranked().into_iter().take(3).collect() } else { vec![] };
-    let stage = if best.is_empty() { 0 } else { ON_PODIUM * 3 / 2 + 44 + 60 };
-    let title = if lists.len() > 1 { 40 } else { 0 };
-    let height =
-        HEAD + stage + lists.iter().map(|l| title + l.tiers.iter().map(|t| tall(t.items.len()) + GAP).sum::<u32>()).sum::<u32>() + 34;
-    if height > TALLEST {
-        return Err(Fail::bad("That picture would be too long. Choose more columns, or fewer titles."));
-    }
-    let mut on = RgbImage::from_pixel(wide, height, BACK);
-    let mut left = 20;
-    if let Some(f) = face {
-        imageops::replace(&mut on, &f, 20, 16);
-        left = 100;
-    }
-    write(&mut on, heading, (left as f32, 16.0), 36.0, TEXT, (wide - left - 20) as f32);
-    write(&mut on, by, (left as f32, 58.0), 20.0, DIM, (wide - left - 20) as f32);
-    let mut y = HEAD;
-    for (place, (rank, lower)) in STEPS.iter().enumerate() {
-        let Some(i) = best.get(*rank) else { continue };
-        let x = wide / 2 - ON_PODIUM * 3 / 2 - 30 + place as u32 * (ON_PODIUM + 30);
-        poster(&mut on, posters.get(&format!("podium {}", i.poster)), &i.name, (x, y + lower, ON_PODIUM, ON_PODIUM * 3 / 2));
-        let label = format!("{}. {}", rank + 1, i.name);
-        let ink = if *rank == 0 { GOLD } else { TEXT };
-        write(&mut on, &label, (x as f32, (y + lower + ON_PODIUM * 3 / 2 + 8) as f32), 19.0, ink, ON_PODIUM as f32);
-    }
-    y += stage;
-    let rows = lists.iter().flat_map(|l| std::iter::once((l, None)).chain(l.tiers.iter().map(move |t| (l, Some(t)))));
-    for (l, t) in rows {
-        let Some(t) = t else {
-            if title > 0 {
-                write(&mut on, &l.name, (20.0, y as f32 + 6.0), 24.0, GOLD, (wide - 40) as f32);
-                y += title;
+struct Cell {
+    tile: Place,
+    rank: Place,
+    name: Option<Place>,
+    season: Option<Place>,
+}
+
+/// Where everything goes. Posters touch each other, with the place of each under it.
+struct Grid {
+    wide: u32,
+    high: u32,
+    head: u32,
+    cells: Vec<Cell>,
+}
+
+const TILE: (u32, u32) = (500, 750);
+
+impl Grid {
+    /// `parts` says of each title whether it is one season, which gets a line of its own.
+    fn new(parts: &[bool], across: u32, scale: f64, names: bool, podium: bool) -> Self {
+        // To the even number from halfway, which is how version 1 of the app rounded.
+        let round = |v: f64| (v.round_ties_even() as u32).max(1);
+        let sized = |v: u32| round(f64::from(v) * scale);
+        let (w, h, head, rank) = (sized(TILE.0), sized(TILE.1), sized(140), sized(62));
+        let name = if names { sized(62) } else { 0 };
+        let wide = across * w;
+        let (mut y, mut cells) = (head, vec![]);
+        let mut row = |parts: &[bool], w: u32, h: u32| {
+            let season = if names && parts.contains(&true) { sized(46) } else { 0 };
+            let left = (wide - parts.len() as u32 * w) / 2;
+            for n in 0..parts.len() as u32 {
+                let x = left + n * w;
+                cells.push(Cell {
+                    tile: (x, y, w, h),
+                    rank: (x, y + h, w, rank),
+                    name: names.then_some((x, y + h + rank, w, name)),
+                    season: (season > 0).then_some((x, y + h + rank + name, w, season)),
+                });
             }
-            continue;
+            y += h + rank + name + season;
         };
-        let high = tall(t.items.len());
-        fill(&mut on, (LABEL, y, wide - LABEL, high), ROW);
-        let (r, g, b) = colour_of(&t.colour);
-        fill(&mut on, (0, y, LABEL, high), Rgb([r, g, b]));
-        let size = if width(&t.name, 34.0) <= (LABEL - 16) as f32 { 34.0 } else { 18.0 };
-        let long = width(&t.name, size).min((LABEL - 16) as f32);
-        let ink = if dark(r, g, b) { TEXT } else { Rgb([16, 18, 22]) };
-        write(&mut on, &t.name, ((LABEL as f32 - long) / 2.0, y as f32 + (high as f32 - size) / 2.0), size, ink, (LABEL - 16) as f32);
-        for (n, i) in t.items.iter().enumerate() {
-            let (x, top) = (LABEL + GAP + (n % per_row) as u32 * (w + GAP), y + GAP + (n / per_row) as u32 * (h + words + GAP));
-            poster(&mut on, posters.get(&i.poster), &i.name, (x, top, w, h));
-            if words > 0 {
-                write(&mut on, &i.name, (x as f32, (top + h + 3) as f32), 13.0, DIM, w as f32);
+        let (best, rest) = parts.split_at(if podium { parts.len().min(3) } else { 0 });
+        if !best.is_empty() {
+            let large = wide / best.len() as u32;
+            row(best, large, round(f64::from(large * h) / f64::from(w)));
+        }
+        rest.chunks(across as usize).for_each(|r| row(r, w, h));
+        Self { wide, high: y, head, cells }
+    }
+}
+
+/// A ranking that is ready to be drawn.
+pub struct Plan {
+    items: Vec<(Item, Rgb<u8>)>,
+    grid: Grid,
+    heading: String,
+}
+
+impl Plan {
+    pub fn size(&self) -> (u32, u32) {
+        (self.grid.wide, self.grid.high)
+    }
+
+    /// Everything but the posters.
+    fn frame(&self, by: &str, face: Option<&RgbImage>) -> RgbImage {
+        let g = &self.grid;
+        let mut on = RgbImage::from_pixel(g.wide, g.high, Rgb([17, 19, 21]));
+        let gap = (g.head / 3).max(1);
+        let mut left = gap;
+        if let Some(f) = face {
+            round_picture(&mut on, f);
+            left += g.head;
+        }
+        let line = match (by, self.heading.as_str()) {
+            ("", one) | (one, "") => one.to_string(),
+            (by, title) => format!("{by}'s {title}"),
+        };
+        let used = line_in(&mut on, &line, (left, 0, g.wide - left, g.head), 0.6, WHITE, true);
+        // Only where the heading leaves room for it.
+        let ours = (g.wide - g.wide / 5 - gap, 0, g.wide / 5, g.head);
+        if left + used + gap < ours.0 {
+            line_in(&mut on, "Made with Distrakkl", ours, 0.2, Rgb([110, 116, 124]), false);
+        }
+        let digits = self.items.len().to_string().len();
+        for (n, (c, (i, colour))) in g.cells.iter().zip(&self.items).enumerate() {
+            line_in(&mut on, &format!("{:0digits$}", n + 1), c.rank, 0.78, *colour, false);
+            if let Some(at) = c.name {
+                line_in(&mut on, &i.show, at, 0.58, WHITE, false);
             }
-            // One season of a show looks like any other without its number.
-            if i.season > 0 && w >= 48 {
-                fill(&mut on, (x, top + h - 18, 30, 18), Rgb([16, 18, 22]));
-                write(&mut on, &format!("S{:02}", i.season), (x as f32 + 3.0, (top + h - 17) as f32), 14.0, TEXT, 30.0);
+            if let Some(at) = c.season {
+                line_in(&mut on, &i.part, at, 0.62, Rgb([170, 176, 184]), false);
             }
         }
-        y += high + GAP;
+        on
     }
-    write(&mut on, "Made with Distrakkl", (20.0, y as f32 + 6.0), 15.0, DIM, 400.0);
-    if look.kind().1 == "png" {
-        let mut out = std::io::Cursor::new(vec![]);
-        on.write_to(&mut out, image::ImageFormat::Png).map_err(undrawn)?;
-        return Ok(out.into_inner());
+}
+
+const WHITE: Rgb<u8> = Rgb([255, 255, 255]);
+
+/// Writes one line in the middle of its place, or from the left of it, by what is really drawn of
+/// the letters. `size` is a part of the height. Returns how wide it came out.
+fn line_in(on: &mut RgbImage, text: &str, (x, y, w, h): Place, size: f64, colour: Rgb<u8>, left: bool) -> u32 {
+    // Sizes of type are the size of its square, and this library counts from ascent to descent.
+    let em = FONT.units_per_em().map_or(1.0, |e| FONT.height_unscaled() / e);
+    let size = PxScale::from((f64::from(h) * size).round_ties_even().max(1.0) as f32 * em);
+    let f = FONT.as_scaled(size);
+    let ink = |c: char| f.outline_glyph(f.glyph_id(c).with_scale(size)).map(|o| o.px_bounds());
+    let step = |c: char| f.h_advance(f.glyph_id(c)).round();
+    // Where the ink of a line starts, ends, and how high it reaches.
+    let measure = |s: &str| {
+        let (mut at, mut b) = (0.0, None::<(f32, f32, f32, f32)>);
+        for c in s.chars() {
+            if let Some(i) = ink(c) {
+                let (l, r) = (at + i.min.x, at + i.max.x);
+                b = Some(b.map_or((l, r, i.min.y, i.max.y), |b| (b.0.min(l), b.1.max(r), b.2.min(i.min.y), b.3.max(i.max.y))));
+            }
+            at += step(c);
+        }
+        b.unwrap_or_default()
+    };
+    // No name needs more than this, and measuring one shouldn't take long.
+    let mut text: String = text.chars().take(200).collect();
+    let mut b = measure(&text);
+    if b.1 - b.0 > w as f32 {
+        while !text.is_empty() {
+            text.pop();
+            let cut = format!("{}…", text.trim_end());
+            b = measure(&cut);
+            if b.1 - b.0 <= w as f32 {
+                text = cut;
+                break;
+            }
+        }
     }
-    jpeg(&on)
+    let from = if left { x as f32 } else { x as f32 + (w as f32 - (b.1 - b.0)) / 2.0 } - b.0;
+    let base = y as f32 + (h as f32 - (b.3 - b.2)) / 2.0 - b.2;
+    let mut at = from;
+    for c in text.chars() {
+        glyph(on, f.glyph_id(c).with_scale_and_position(size, point(at, base)), colour);
+        at += step(c);
+    }
+    (b.1 - b.0) as u32
+}
+
+/// Puts a square picture in the top left corner as a circle.
+fn round_picture(on: &mut RgbImage, f: &RgbImage) {
+    let r = f.width() as f32 / 2.0;
+    for (x, y, p) in f.enumerate_pixels() {
+        let away = (x as f32 + 0.5 - r).hypot(y as f32 + 0.5 - r);
+        let (cover, to) = ((r - away + 0.5).clamp(0.0, 1.0), on.get_pixel_mut(x, y));
+        for n in 0..3 {
+            to[n] = (f32::from(to[n]) * (1.0 - cover) + f32::from(p[n]) * cover) as u8;
+        }
+    }
+}
+
+/// What stands in for a poster nobody has.
+fn stand_in(w: u32, h: u32) -> Option<RgbImage> {
+    let mut on = image::DynamicImage::from(image::RgbaImage::from_pixel(w, h, image::Rgba([28, 31, 34, 255])));
+    let art = pictures::read(include_bytes!("../assets/no-poster.webp")).ok()?.resize_exact(w, h, FilterType::Lanczos3);
+    imageops::overlay(&mut on, &art, 0, 0);
+    Some(on.to_rgb8())
+}
+
+fn encode(on: &RgbImage, format: &str) -> Res<Vec<u8>> {
+    let mut out = std::io::Cursor::new(vec![]);
+    match format {
+        "jpg" => JpegEncoder::new_with_quality(&mut out, 90).encode_image(on).map_err(undrawn)?,
+        "png" => on.write_to(&mut out, image::ImageFormat::Png).map_err(undrawn)?,
+        _ => {
+            let made = webp::Encoder::from_rgb(on, on.width(), on.height()).encode_simple(false, 88.0);
+            return Ok(made.map_err(|e| undrawn(format!("{e:?}")))?.to_vec());
+        }
+    }
+    Ok(out.into_inner())
 }
 
 const CARD: (u32, u32) = (1_200, 630);
@@ -376,7 +497,7 @@ pub fn dark(r: u8, g: u8, b: u8) -> bool {
 
 impl App {
     /// The picture other sites show of a shared page, as a JPEG.
-    pub async fn draw_card(&self, p: &Preview) -> Res<Arc<Vec<u8>>> {
+    pub async fn draw_card(self: &Arc<Self>, p: &Preview) -> Res<Arc<Vec<u8>>> {
         let version = p.version();
         let kept = || {
             let all = self.cards.lock().unwrap_or_else(|e| e.into_inner());
@@ -396,7 +517,7 @@ impl App {
         let wanted: HashSet<&str> = p.tiles.iter().map(|t| t.1.as_str()).filter(|t| !t.is_empty()).collect();
         let posters = self.fetch_posters(wanted.iter().copied(), p.grid().1).await;
         let complete = posters.len() == wanted.len();
-        let face = self.face(p.face.as_deref()).await?;
+        let face = self.face(p.face.as_deref(), 64).await?;
         let copy = p.clone();
         let drawn = tokio::task::spawn_blocking(move || copy.draw(face, &posters)).await.map_err(undrawn)??;
         let drawn = Arc::new(drawn);
@@ -409,15 +530,15 @@ impl App {
         Ok(drawn)
     }
 
-    /// Someone's own picture, 64 dots wide.
-    async fn face(&self, name: Option<&str>) -> Res<Option<RgbImage>> {
+    /// Someone's own picture.
+    async fn face(&self, name: Option<&str>, w: u32) -> Res<Option<RgbImage>> {
         let Some(name) = name else { return Ok(None) };
         let i = self.files.get(name).await?.and_then(|b| pictures::read(&b).ok());
-        Ok(i.map(|i| i.resize_to_fill(64, 64, FilterType::Triangle).to_rgb8()))
+        Ok(i.map(|i| i.resize_to_fill(w, w, FilterType::Lanczos3).to_rgb8()))
     }
 
     /// Posters by their stored address, `w` dots wide. One that doesn't arrive is left out.
-    async fn fetch_posters(&self, posters: impl Iterator<Item = &str>, w: u32) -> HashMap<String, RgbImage> {
+    async fn fetch_posters(self: &Arc<Self>, posters: impl Iterator<Item = &str>, w: u32) -> HashMap<String, RgbImage> {
         let mut wanted: Vec<(String, String)> = posters.filter_map(|p| Some((p.to_string(), self.poster(p, w)?))).collect();
         wanted.sort_unstable();
         wanted.dedup();
@@ -427,16 +548,9 @@ impl App {
             while running.len() < 16
                 && let Some((name, address)) = wanted.next()
             {
-                let get = self.net.trusted().get(address).timeout(Duration::from_secs(10)).send();
+                let app = self.clone();
                 running.spawn(async move {
-                    let mut r = get.await.ok()?.error_for_status().ok()?;
-                    let mut body = vec![];
-                    while let Some(part) = r.chunk().await.ok()? {
-                        body.extend_from_slice(&part);
-                        if body.len() > 2 << 20 {
-                            return None;
-                        }
-                    }
+                    let body = app.picture(&address).await?;
                     let p = tokio::task::spawn_blocking(move || {
                         pictures::read(&body).ok().map(|i| i.resize_to_fill(w, w * 3 / 2, FilterType::Triangle).to_rgb8())
                     });
@@ -449,30 +563,66 @@ impl App {
         posters
     }
 
-    /// A ranking as a picture. `list` counts when the look doesn't name a tier or all of them.
-    pub async fn draw_board(&self, u: &User, b: &Board, list: i64, look: &Look) -> Res<Vec<u8>> {
-        let lists = look.pick(b, list)?;
+    /// A ranking as a picture. `list` counts when the look doesn't name a tier.
+    pub async fn draw_board(self: &Arc<Self>, u: &User, b: &Board, list: i64, look: &Look) -> Res<Vec<u8>> {
+        let plan = look.plan(b, list, u.today())?;
+        let ((wide, high), (_, ending, most)) = (plan.size(), look.kind());
+        if wide.max(high) > most {
+            return Err(Fail::bad(format!(
+                "That picture is {wide} by {high} dots, and a {} can't have more than {most} either way. Use more columns, half the size, or another kind of file.",
+                ending.to_uppercase()
+            )));
+        }
         // Each one takes a good deal of memory for a moment, so they're made one after another.
         let _turn = self.drawing.lock().await;
-        let ranked: Vec<&Item> = lists.iter().flat_map(List::ranked).collect();
-        let w = look.poster(ranked.len());
-        // One that didn't arrive is drawn as its name.
-        let mut posters = self.fetch_posters(ranked.iter().map(|i| i.poster.as_str()), w).await;
-        if look.podium == "yes" {
-            // The same pictures, but larger, so they go under names of their own.
-            let best = self.fetch_posters(ranked.iter().take(3).map(|i| i.poster.as_str()), ON_PODIUM).await;
-            posters.extend(best.into_iter().map(|(k, v)| (format!("podium {k}"), v)));
+        let face = if look.face == "yes" { self.face(u.picture.as_deref(), plan.grid.head).await? } else { None };
+        let by = look.by(u);
+        let (plan, mut on) = tokio::task::spawn_blocking(move || {
+            let on = plan.frame(&by, face.as_ref());
+            (plan, on)
+        })
+        .await
+        .map_err(undrawn)?;
+
+        // Posters go into the picture as they arrive, so only a few are in memory at once.
+        let until = Instant::now() + Duration::from_secs(if look.preview == "yes" { 6 } else { 30 });
+        let mut missing: HashSet<usize> = (0..plan.items.len()).collect();
+        let (mut next, mut running) = (plan.grid.cells.iter().zip(&plan.items).enumerate(), JoinSet::new());
+        loop {
+            while running.len() < 16
+                && let Some((n, (c, (i, _)))) = next.next()
+            {
+                let (w, h) = (c.tile.2, c.tile.3);
+                // Nobody has them larger than this. The best three are drawn up from it.
+                let Some(address) = self.poster(&i.poster, w.min(TILE.0)) else { continue };
+                let app = self.clone();
+                running.spawn(async move {
+                    let body = app.picture(&address).await?;
+                    let p = tokio::task::spawn_blocking(move || {
+                        let p = pictures::read(&body).ok()?.to_rgb8();
+                        Some(if p.dimensions() == (w, h) { p } else { imageops::resize(&p, w, h, FilterType::Lanczos3) })
+                    });
+                    Some((n, p.await.ok()??))
+                });
+            }
+            let Ok(Some(done)) = tokio::time::timeout_at(until, running.join_next()).await else { break };
+            if let Some((n, p)) = done.ok().flatten() {
+                missing.remove(&n);
+                let (x, y, ..) = plan.grid.cells[n].tile;
+                imageops::replace(&mut on, &p, x.into(), y.into());
+            }
         }
-        let face = self.face(u.picture.as_deref()).await?;
-        let heading = match lists.as_slice() {
-            _ if !look.title.trim().is_empty() => look.title.trim().chars().take(100).collect(),
-            [l] if l.name != b.name => format!("{}: {}", b.name, l.name),
-            _ => b.name.clone(),
-        };
-        let by = if look.by == "no" { String::new() } else { format!("Ranked by {}", u.name) };
-        let (look, face) = (look.clone(), face.filter(|_| look.by != "no"));
-        let drawn = tokio::task::spawn_blocking(move || draw(&look, &lists, &heading, &by, face, &posters, w)).await;
-        drawn.map_err(undrawn)?
+        let made = tokio::task::spawn_blocking(move || {
+            let mut art: HashMap<(u32, u32), Option<RgbImage>> = HashMap::new();
+            for n in missing {
+                let (x, y, w, h) = plan.grid.cells[n].tile;
+                if let Some(a) = art.entry((w, h)).or_insert_with(|| stand_in(w, h)) {
+                    imageops::replace(&mut on, a, x.into(), y.into());
+                }
+            }
+            encode(&on, ending)
+        });
+        made.await.map_err(undrawn)?
     }
 }
 
@@ -481,34 +631,54 @@ mod tests {
     use super::*;
     use crate::ranker::{Rules, Tier};
 
-    fn board(l: List) -> Board {
-        Board { id: 1, name: "Mine".into(), version: 1, lists: vec![l], pool: vec![] }
+    fn board(titles: usize, seasons: bool) -> Board {
+        let item = |n: usize| Item {
+            show: "A show with quite a long name, 最高 🎉".into(),
+            season: i64::from(seasons && n == 4),
+            part: "Season 1".into(),
+            ..Item::default()
+        };
+        let tier = |id: i64, items: Vec<Item>| Tier { id, name: "S".into(), colour: "#ff7f7f".into(), items };
+        let tiers = vec![tier(1, (0..titles).map(item).collect()), tier(2, vec![Item::default()])];
+        let l = List { id: 1, name: "All".into(), rules: Rules::default(), tiers };
+        Board { id: 1, name: "Best of 2024".into(), version: 1, lists: vec![l], pool: vec![] }
+    }
+
+    fn yes() -> String {
+        "yes".into()
+    }
+
+    #[test]
+    fn a_ranking_is_as_large_as_version_1_made_it() {
+        let size = |look: Look, titles, seasons| look.plan(&board(titles, seasons), 1, 0).unwrap().size();
+        let top = |n| Look { top: Some(n), ..Look::default() };
+        assert_eq!(size(top(25), 30, false), (2_500, 140 + 5 * 812));
+        assert_eq!(size(top(100), 100, false), (2_500, 16_380));
+        assert_eq!(size(Look { names: yes(), ..top(25) }, 30, true), (2_500, 140 + 5 * 874 + 46));
+        assert_eq!(size(Look { podium: yes(), ..top(8) }, 30, false), (2_500, 140 + 1_250 + 62 + 812));
+        assert_eq!(size(Look { size: "half".into(), columns: Some(6), ..top(7) }, 30, false), (1_500, 70 + 2 * 406));
+        assert_eq!(size(Look { preview: yes(), columns: Some(3), ..top(3) }, 30, false).0, 600);
+        assert_eq!(size(Look { tier: Some(2), ..top(9) }, 30, false), (2_500, 952));
+        // A short last row is in the middle.
+        assert_eq!(top(6).plan(&board(6, false), 1, 0).unwrap().grid.cells[5].tile, (1_000, 952, 500, 750));
     }
 
     #[test]
     fn a_ranking_is_drawn_whatever_its_names_are() {
-        let tier = |name: &str| Tier { id: 1, name: name.into(), colour: "#ff7f7f".into(), items: vec![] };
-        let l = List {
-            id: 1,
-            name: "All".into(),
-            rules: Rules::default(),
-            tiers: vec![tier("S"), tier("A name far too long to fit in the room there is for it"), tier("最高 🎉")],
-        };
-        let item = Item { name: "A show with quite a long name".into(), ..Item::default() };
-        let mut full = l.clone();
-        full.tiers[0].items = vec![item; 40];
-        for (size, format, w) in [("", "", 1_400), ("small", "png", 1_000), ("large", "", 2_000)] {
-            let yes = || "yes".to_string();
-            let look = Look { size: size.into(), format: format.into(), names: yes(), podium: yes(), ..Look::default() };
-            let i = draw(&look, &[full.clone(), l.clone()], "Mine", "Ranked by Jo", None, &HashMap::new(), look.poster(40)).unwrap();
-            let i = pictures::read(&i).unwrap();
-            assert_eq!(i.width(), w);
-            assert!(i.height() > 6 * 100);
+        let look = Look { names: yes(), podium: yes(), size: "half".into(), ..Look::default() };
+        let plan = look.plan(&board(12, true), 1, 0).unwrap();
+        assert_eq!(plan.heading, "Top Shows of 2024");
+        for (by, format) in
+            [("Jo", "webp"), ("", "jpg"), ("A name that goes on for much longer than there is room for in here at all", "png")]
+        {
+            let on = plan.frame(by, Some(&RgbImage::from_pixel(70, 70, WHITE)));
+            assert_eq!(on.dimensions(), plan.size());
+            assert_eq!(pictures::read(&encode(&on, format).unwrap()).unwrap().width(), 1_250);
         }
-        full.tiers[0].items = vec![Item::default(); 2_000];
-        let long = Look { columns: Some(3), ..Look::default() };
-        assert!(draw(&long, &[full.clone()], "", "", None, &HashMap::new(), long.poster(2_000)).is_err());
-        assert_eq!(Look { top: Some(5), ..Look::default() }.pick(&board(full), 1).unwrap()[0].ranked().len(), 5);
+        assert_eq!(stand_in(250, 375).unwrap().dimensions(), (250, 375));
+        for bad in [Look { columns: Some(9), ..Look::default() }, Look { top: Some(0), ..Look::default() }] {
+            assert!(bad.plan(&board(3, false), 1, 0).is_err());
+        }
     }
 
     #[test]

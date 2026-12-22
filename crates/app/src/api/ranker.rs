@@ -21,7 +21,7 @@ use axum::{
 };
 use distrakkl_rules::place::{Answer as Say, Range};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -259,12 +259,14 @@ struct Several {
     titles: Vec<Pick>,
     /// Leave it out to put them back in the pool.
     tier: Option<i64>,
+    /// How many others in the tier come before them. Leave it out for the end.
+    position: Option<usize>,
     /// Take them off the board instead.
     #[serde(default)]
     remove: bool,
 }
 
-/// Rank several titles at the end of a tier, put them back in the pool, or take them off.
+/// Rank several titles in a tier in the order given, put them back in the pool, or take them off.
 #[utoipa::path(put, path = "/api/v1/boards/{id}/titles", tag = "Ranker", params(("id" = i64, Path), At), request_body = Several, responses((status = 200, body = Changed)))]
 async fn place_all(
     State(app): State<Arc<App>>,
@@ -273,8 +275,10 @@ async fn place_all(
     Asked(v): Asked<At>,
     Body(s): Body<Several>,
 ) -> Answer<Changed> {
-    let (b, which) = (at(&app, &u, id, v).await?, s.titles.iter().map(|p| (p.title, p.season)).collect());
-    changed(if s.remove { app.remove_items(&u, &b, &which).await? } else { app.place_all(&u, &b, &which, s.tier).await? })
+    let b = at(&app, &u, id, v).await?;
+    let mut seen = HashSet::new();
+    let which: Vec<_> = s.titles.iter().map(|p| (p.title, p.season)).filter(|k| seen.insert(*k)).collect();
+    changed(if s.remove { app.remove_items(&u, &b, &which).await? } else { app.place_all(&u, &b, &which, s.tier, s.position).await? })
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -429,7 +433,7 @@ struct Added {
     added: usize,
 }
 
-/// Add titles to the pool.
+/// Add titles to the pool. What is on the board already is left where it is.
 #[utoipa::path(post, path = "/api/v1/boards/{id}/titles", tag = "Ranker", params(("id" = i64, Path), At), request_body = Vec<Pick>, responses((status = 200, body = Added)))]
 async fn add_items(
     State(app): State<Arc<App>>,

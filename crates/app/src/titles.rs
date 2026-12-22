@@ -250,6 +250,22 @@ pub fn marks(n: usize) -> String {
 /// How many of the columns above come from `TITLE`.
 const TITLES: usize = 20;
 
+/// The page about a title at a service we have its number for.
+pub fn elsewhere(service: &str, movie: bool, id: &str) -> Option<(&'static str, String)> {
+    let id = crate::auth::encode(id);
+    Some(match (service, movie) {
+        ("tmdb", false) => ("TMDB", format!("https://www.themoviedb.org/tv/{id}")),
+        ("tmdb", true) => ("TMDB", format!("https://www.themoviedb.org/movie/{id}")),
+        ("imdb", _) => ("IMDb", format!("https://www.imdb.com/title/{id}/")),
+        ("tvdb", false) => ("TheTVDB", format!("https://www.thetvdb.com/dereferrer/series/{id}")),
+        ("trakt", false) => ("Trakt", format!("https://trakt.tv/shows/{id}")),
+        ("trakt", true) => ("Trakt", format!("https://trakt.tv/movies/{id}")),
+        ("simkl", false) => ("Simkl", format!("https://simkl.com/tv/{id}")),
+        ("simkl", true) => ("Simkl", format!("https://simkl.com/movies/{id}")),
+        _ => return None,
+    })
+}
+
 impl App {
     /// What the administrator has switched off for everybody.
     pub fn never(&self) -> Filter {
@@ -455,8 +471,11 @@ impl App {
         if which.iter().any(Option::is_some) {
             self.written.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let logos = logos.into_iter().map(|(n, p)| vals![n, p].to_vec()).collect();
-        self.db.upsert_many("logo", &["network"], &["network", "path"], logos).await?;
+        // Only new ones, because whether a logo is light has to be looked at again when it changes.
+        let known = self.logos().await?;
+        let logos = logos.into_iter().filter(|(n, p)| known.get(n).is_none_or(|l| l.path != *p));
+        let logos = logos.map(|(n, p)| vals![n, p, None::<i64>].to_vec()).collect();
+        self.db.upsert_many("logo", &["network"], &["network", "path", "light"], logos).await?;
         for part in steps.deletes.chunks(200) {
             self.db.batch(part).await?;
         }

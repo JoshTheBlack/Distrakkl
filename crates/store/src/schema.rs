@@ -173,10 +173,12 @@ pub const TABLES: &[Table] = &[
         ],
     )
     .index(&["sort"]),
-    // Where TMDB keeps each network's logo.
-    table("logo", "network", &[("network", Key), ("path", Text)]),
+    // Where TMDB keeps each network's logo, and whether it is light, once someone has looked.
+    table("logo", "network", &[("network", Key), ("path", Text), ("light", OptInt)]),
     // What each service calls a title. One title can have several numbers at one service.
     table("title_ref", "source, movie, ref", &[("source", Key), ("movie", Int), ("ref", Key), ("title", Int)]).index(&["title"]),
+    // Shows a service was asked about and doesn't have, and when.
+    table("absent", "service, title", &[("service", Key), ("title", Int), ("at", Int)]),
     // One episode's place in the calendar.
     table(
         "airing",

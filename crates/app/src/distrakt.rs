@@ -11,6 +11,8 @@ use crate::{
     calendar::as_date,
     error::{Fail, Res},
     ids::now,
+    images::Logo,
+    links::Service,
     titles::Title,
 };
 use distrakkl_rules::{
@@ -20,7 +22,7 @@ use distrakkl_rules::{
     text::sort_key,
 };
 use distrakkl_store::{Error, Row, Stmt, Val, vals};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use utoipa::ToSchema;
 
@@ -38,7 +40,7 @@ pub struct Line {
     pub network: String,
     pub poster: Option<String>,
     /// A picture of its network.
-    pub logo: Option<String>,
+    pub logo: Option<Logo>,
     pub watched: i64,
     pub total: i64,
     /// The days its first and last episodes air, such as 2026-10-05.
@@ -50,6 +52,8 @@ pub struct Line {
     pub last: Option<i64>,
     /// The next episode you haven't seen: its number, and the day it airs.
     pub next: Option<Next>,
+    /// What each linked service has to do with the count.
+    pub reads: Vec<Read>,
     /// Being watched again. Only what was seen since then counts.
     pub again: bool,
     /// Why a finished season is still on the list.
@@ -61,6 +65,49 @@ pub struct Line {
     /// The day it became whole, and whether it is.
     #[serde(skip)]
     pub finished: Option<i64>,
+}
+
+/// Whether a linked service can say that someone watched this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Standing {
+    Reads,
+    /// The service hasn't been asked yet whether it has the show.
+    Unknown,
+    /// It doesn't have the show, so nothing watched there will ever count.
+    Unlisted,
+    /// It refused the login, so what it said last is all there is.
+    Broken,
+}
+
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct Read {
+    pub service: Service,
+    pub standing: Standing,
+    /// How many episodes of the season it says were seen.
+    pub watched: i64,
+    /// When it was last read, in seconds since 1970.
+    pub at: i64,
+}
+
+/// When something was seen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum When {
+    #[default]
+    Now,
+    /// When it aired.
+    Aired,
+    /// Nobody remembers.
+    Unknown,
+}
+
+/// The number of an episode, when it was seen, and who says so.
+type Play = (i64, i64, String);
+
+pub enum Moment {
+    When(When),
+    At(i64),
 }
 
 #[derive(Clone, Copy, Debug, Serialize, ToSchema)]
@@ -210,11 +257,28 @@ impl App {
             let on = r.opt_int(4).map_or(r.int(3), |t| day::of_moment(t, &u.zone));
             dates.entry((r.int(0), r.int(1))).or_default().insert(r.int(2), on);
         }
-        let mut plays: HashMap<(i64, i64), Vec<(i64, i64)>> = HashMap::new();
+        let sql = "SELECT service, secret, synced FROM link WHERE person = ? AND service IN ('trakt', 'simkl') ORDER BY service DESC";
+        let linked: Vec<(Service, bool, i64)> = self
+            .db
+            .rows(sql, &vals![u.id])
+            .await?
+            .iter()
+            .filter_map(|r| Some((Service::parse(r.text(0))?, r.text(1).is_empty(), r.int(2))))
+            .collect();
+        let (mut there, mut absent) = (HashSet::new(), HashSet::new());
+        if !linked.is_empty() {
+            let pairs = |rows: Vec<Row>| rows.into_iter().map(|mut r| (r.int(0), r.take(1))).collect::<HashSet<_>>();
+            there = pairs(
+                self.about("SELECT DISTINCT title, source FROM title_ref WHERE title IN ({}) AND source IN ('trakt', 'simkl')", &ids)
+                    .await?,
+            );
+            absent = pairs(self.about("SELECT title, service FROM absent WHERE title IN ({})", &ids).await?);
+        }
+        let mut plays: HashMap<(i64, i64), Vec<Play>> = HashMap::new();
         // The person is a number of ours, not text from outside, so it can be written in.
-        let sql = format!("SELECT title, season, number, at FROM play WHERE person = {} AND title IN ({{}})", u.id);
-        for r in self.about(&sql, &ids).await? {
-            plays.entry((r.int(0), r.int(1))).or_default().push((r.int(2), r.int(3)));
+        let sql = format!("SELECT title, season, number, at, service FROM play WHERE person = {} AND title IN ({{}})", u.id);
+        for mut r in self.about(&sql, &ids).await? {
+            plays.entry((r.int(0), r.int(1))).or_default().push((r.int(2), r.int(3), r.take(4)));
         }
         Ok(wanted
             .iter()
@@ -233,9 +297,22 @@ impl App {
                     shape.last = shape.last.map(|l| on.get(&shape.episodes).copied().unwrap_or(l));
                 }
                 let mut seen: BTreeMap<i64, i64> = BTreeMap::new();
-                for &(number, at) in plays.get(&(title, season)).into_iter().flatten().filter(|p| p.1 >= since) {
+                let counted = || plays.get(&(title, season)).into_iter().flatten().filter(|p| p.1 >= since);
+                for &(number, at, _) in counted() {
                     seen.entry(number).and_modify(|t| *t = at.min(*t)).or_insert(at);
                 }
+                let reads = linked.iter().filter(|_| season > 0).map(|&(service, broken, at)| {
+                    let key = (title, service.name().to_string());
+                    let standing = match () {
+                        _ if broken => Standing::Broken,
+                        _ if there.contains(&key) => Standing::Reads,
+                        _ if absent.contains(&key) => Standing::Unlisted,
+                        _ => Standing::Unknown,
+                    };
+                    let own: HashSet<i64> = counted().filter(|p| p.0 > 0 && p.2 == service.name()).map(|p| p.0).collect();
+                    Read { service, standing, watched: own.len() as i64, at }
+                });
+                let reads = reads.collect();
                 let watched = if season == 0 { seen.len() as i64 } else { seen.keys().filter(|n| **n > 0).count() as i64 };
                 // Someone may have seen more episodes than the service has listed so far.
                 if shape.episodes > 0 && season > 0 {
@@ -257,6 +334,7 @@ impl App {
                     first: shape.first,
                     last: shape.last,
                     next: next.filter(|_| !whole),
+                    reads,
                     again: since > 0,
                     unfiled: None,
                     shape,
@@ -745,12 +823,12 @@ impl App {
     }
 
     /// Marks an episode as seen, or everything up to it. Season and episode are 0 for a film.
-    /// Nothing is sent to a linked service. Returns the moment written down, which is what undoing
+    /// Nothing is sent to a linked service. A moment of 0 is one nobody remembers. Returns the moment written down, which is what undoing
     /// it goes by.
     pub async fn saw(&self, u: &User, title: i64, season: i64, number: i64, up_to: bool, at: Option<i64>) -> Res<i64> {
         let movie =
             self.db.row("SELECT movie FROM title WHERE id = ?", &vals![title]).await?.ok_or_else(|| Fail::missing("title"))?.flag(0);
-        if movie != (season == 0 && number == 0) || at.is_some_and(|t| t > now() + 60 || t < 1) {
+        if movie != (season == 0 && number == 0) || at.is_some_and(|t| t > now() + 60 || t < 0) {
             return Err(Fail::bad("That can't be marked as seen."));
         }
         let at = at.unwrap_or(now());
@@ -766,11 +844,29 @@ impl App {
         Ok(at)
     }
 
+    /// The moment meant by one of the ways to say when something was seen.
+    pub async fn moment(&self, u: &User, title: i64, season: i64, number: i64, when: When) -> Res<i64> {
+        Ok(match when {
+            When::Now => now(),
+            When::Unknown => 0,
+            When::Aired => {
+                let sql = "SELECT day, at FROM airing WHERE title = ? AND season = ? AND number = ?";
+                let r = self.db.row(sql, &vals![title, season, number]).await?.ok_or_else(|| Fail::bad("Nobody knows when it aired."))?;
+                // Noon, for an episode that only has a day.
+                r.opt_int(1).unwrap_or(day::begins(r.int(0), &u.zone) + 43_200).min(now())
+            }
+        })
+    }
+
     /// Marks the next episode that has aired as seen.
-    pub async fn saw_next(&self, u: &User, title: i64, season: i64) -> Res<()> {
+    pub async fn saw_next(&self, u: &User, title: i64, season: i64, seen: Moment) -> Res<()> {
         let next = self.on_list(u, title, season).await?.next.filter(|n| n.day <= u.today());
         let next = next.ok_or_else(|| Fail::bad("There is no episode to mark yet."))?;
-        self.saw(u, title, season, next.number, false, None).await?;
+        let at = match seen {
+            Moment::At(at) => at,
+            Moment::When(w) => self.moment(u, title, season, next.number, w).await?,
+        };
+        self.saw(u, title, season, next.number, false, Some(at)).await?;
         Ok(())
     }
 

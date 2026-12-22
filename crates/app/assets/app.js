@@ -27,10 +27,32 @@
     if (d && !d.open) d.showModal();
   });
   document.addEventListener('htmx:load', e => ready(e.target));
-  // Swapping the board leaves its pool scrolled to where it was.
-  let scrolled = 0;
-  document.addEventListener('htmx:beforeSwap', () => { scrolled = $('.pool')?.scrollTop ?? 0; });
-  document.addEventListener('htmx:afterSettle', () => { const p = $('.pool'); if (p) p.scrollTop = scrolled; });
+  // Lists that scroll by themselves stay where they were when what they are in is swapped.
+  let scrolled = [];
+  document.addEventListener('htmx:beforeSwap', () => { scrolled = all('.pool, .keep').map(p => p.scrollTop); });
+  document.addEventListener('htmx:afterSwap', e => {
+    all('.pool, .keep').forEach((p, i) => { p.scrollTop = scrolled[i] ?? 0; });
+    // Something hidden leaves the calendar, and the last of a day takes the day along.
+    const card = e.detail.elt.closest?.('.hiding .card');
+    if (card && $('.h.on', card)) {
+      const day = card.closest('.day');
+      card.remove();
+      if (day && !$('.card', day)) day.remove();
+    }
+  });
+
+  // --- the frame ---
+  const root = document.documentElement;
+  const top = $('.top');
+  if (top) new ResizeObserver(() => root.style.setProperty('--top', `${top.offsetHeight}px`)).observe(top);
+  const tuck = () => document.body.classList.toggle('tucked', scrollY > 40);
+  addEventListener('scroll', tuck, { passive: true });
+  tuck();
+  // What slides out beside a poster goes to the side that has room.
+  document.addEventListener('pointerover', e => {
+    const card = e.target.closest('.posters .card');
+    if (card && !card.contains(e.relatedTarget)) card.classList.toggle('flip', card.getBoundingClientRect().right + 310 > root.clientWidth);
+  });
   document.addEventListener('keydown', e => {
     if (e.target.closest('input, select, textarea, dialog') || $('dialog[open]') || e.ctrlKey || e.metaKey || e.altKey) return;
     const b = $(`[data-key="${CSS.escape(e.key)}"]`);
@@ -46,6 +68,10 @@
   document.addEventListener('say', e => say(e.detail.value ?? e.detail));
 
   document.addEventListener('click', async e => {
+    // Menus close when something else is pressed, and a card opens wherever it has nothing of its own.
+    all('details.menu[open], details.fact[open]').forEach(m => { if (!m.contains(e.target)) m.open = false; });
+    const card = e.target.closest('.card');
+    if (card && !e.target.closest('a, button, details, form') && !String(getSelection())) $('.name', card)?.click();
     const d = e.target.closest('dialog');
     if (d && (e.target === d || e.target.closest('[data-close]'))) { e.preventDefault(); d.close(); d.replaceChildren(); return; }
     const copy = e.target.closest('[data-copy]');
@@ -103,11 +129,40 @@
     button.disabled = false;
   };
 
+  // --- picking titles on a board ---
+  const picks = () => all('.tile :checked');
+  const tally = () => {
+    const board = $('#board');
+    if (!board) return;
+    const n = picks().length;
+    board.classList.toggle('many', n > 1);
+    all('[data-picked]').forEach(p => { p.textContent = n > 1 ? `${n} picked.` : ''; });
+  };
+  const drop = () => { picks().forEach(i => { i.checked = false; }); tally(); };
+  let before = null;
+  document.addEventListener('click', e => {
+    const box = e.target.matches('.tile input') && e.target;
+    if (!box) return;
+    // Everything between the last one and this, when Shift is held.
+    const row = all('.tile input', box.closest('.tiles'));
+    if (e.shiftKey && row.includes(before)) {
+      const [a, b] = [row.indexOf(before), row.indexOf(box)].sort((x, y) => x - y);
+      row.slice(a, b + 1).forEach(i => { i.checked = true; });
+    }
+    before = box;
+    tally();
+  });
+  // A form's own reset would put back what the server had picked.
+  document.addEventListener('reset', e => { if (e.target.id === 'place') { e.preventDefault(); drop(); } });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('dialog[open]')) drop(); });
+
   // --- dragging ---
   // The page already shows the new order, so the server only confirms it. Moves are sent one after
   // another, each with the version the last one led to. One that fails is taken back.
   let turn = Promise.resolve();
+  let along = [], places = [];
   const ready = root => {
+    tally();
     all('[data-zone]', root).forEach(i => { if (!i.value || i.value === 'UTC') i.value = Intl.DateTimeFormat().resolvedOptions().timeZone; });
     if (!window.Sortable) return;
     all('[data-sort]', root).concat(root.matches?.('[data-sort]') ? [root] : []).forEach(el => {
@@ -119,13 +174,29 @@
         animation: 120,
         delay: 150,
         delayOnTouchOnly: true,
+        onStart: e => {
+          const { item } = e;
+          along = $(':checked', item) ? picks().map(i => i.closest('.tile')) : [item];
+          along.forEach(t => t.classList.toggle('along', t !== item));
+          places = all('.tiles').concat(e.from).map(l => [l, [...l.children]]);
+        },
         onEnd: e => {
-          if (e.from === e.to && e.oldDraggableIndex === e.newDraggableIndex) return;
-          const { item, from, to, oldDraggableIndex: old, newDraggableIndex: position } = e;
-          const back = [...from.children].filter(c => c !== item && c.matches('[data-id]'))[old] ?? null;
+          const { item, from, to } = e;
+          along.forEach(t => t.classList.remove('along'));
+          if (along.length < 2 && from === to && e.oldDraggableIndex === e.newDraggableIndex) return;
+          // Those that were picked with it go with it, in the order they had.
+          const after = along.slice(along.indexOf(item) + 1);
+          item.before(...along.slice(0, along.indexOf(item)));
+          item.after(...after);
+          const id = along.map(t => t.dataset.id).join(' ');
+          const position = [...to.children].filter(c => c.matches('[data-id]')).indexOf(along[0]);
+          const were = places;
+          if (along.length > 1) drop();
+          const left = $('[data-left]');
+          if (left) left.textContent = all('.pool .tile').length.toLocaleString('en');
           turn = turn.then(async () => {
-            undo = () => from.insertBefore(item, back);
-            const values = { id: item.dataset.id, to: to.dataset.sort, position, version: version() };
+            undo = () => were.forEach(([l, c]) => l.append(...c));
+            const values = { id, to: to.dataset.sort, position, version: version() };
             await htmx.ajax('POST', el.dataset.url, { values, target: 'body', swap: 'none' });
             undo = null;
           });

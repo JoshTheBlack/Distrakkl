@@ -5,8 +5,7 @@ use crate::{
     App,
     auth::KeyUser,
     calendar::{Ask, Found, Kind, Mark, Tally, View, parse_query},
-    distrakt::Details,
-    distrakt::Viewing,
+    distrakt::{Details, Viewing, When},
     error::{ApiFail, Fail},
     feeds::Feed,
     libraries::{Kind as Library, Sent, Standing},
@@ -98,8 +97,10 @@ struct CalendarQuery {
     known: Option<String>,
     /// `yes` uses your usual filter instead of the values above.
     usual: Option<String>,
-    /// `yes` also gives what the filter leaves out or you hid, saying which it is.
+    /// `yes` also gives what you hid.
     hidden: Option<String>,
+    /// `yes` also gives what the filter leaves out, saying why.
+    left_out: Option<String>,
 }
 
 /// What is on.
@@ -118,7 +119,14 @@ async fn calendar(State(app): State<Arc<App>>, KeyUser(u): KeyUser, RawQuery(raw
         return Err(ApiFail(Fail::bad("Ask for up to 93 days at once, the first one first.")));
     }
     let since = get("since").and_then(|s| s.parse().ok());
-    Ok(Json(app.calendar(&u, &Ask { hidden: yes("hidden"), mine: yes("mine"), since, ..Ask::new(kind, from, to, filter) }).await?))
+    let mut found = app
+        .calendar(
+            &u,
+            &Ask { hidden: yes("hidden"), left_out: yes("left_out"), mine: yes("mine"), since, ..Ask::new(kind, from, to, filter) },
+        )
+        .await?;
+    app.dress(&u, &mut found.cards).await?;
+    Ok(Json(found))
 }
 
 /// How many titles a month of one of your calendars had, on the days you looked at it.
@@ -359,8 +367,11 @@ struct Seen {
     up_to: bool,
     /// The day you saw it. Now when both this and `at` are left out.
     on: Option<String>,
-    /// The moment you saw it, in seconds since 1970.
+    /// The moment you saw it, in seconds since 1970, or 0 when nobody remembers.
     at: Option<i64>,
+    /// Instead of `on` and `at`.
+    #[serde(default)]
+    when: When,
 }
 
 /// Mark something as seen here. Linked accounts aren't told.
@@ -368,7 +379,11 @@ struct Seen {
 async fn saw(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(id): Path<i64>, Body(s): Body<Seen>) -> Done {
     // Noon, for a day without a time.
     let on = s.on.as_deref().map(day_of).transpose()?.map(|d| day::begins(d, &u.zone) + 43_200);
-    app.saw(&u, id, s.season, s.episode, s.up_to, s.at.or(on)).await?;
+    let at = match s.at.or(on) {
+        Some(at) => at,
+        None => app.moment(&u, id, s.season, s.episode, s.when).await?,
+    };
+    app.saw(&u, id, s.season, s.episode, s.up_to, Some(at)).await?;
     DONE
 }
 

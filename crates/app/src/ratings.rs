@@ -133,7 +133,15 @@ impl App {
         let taken: HashSet<(i64, i64)> = self.removed_items(u, b.id).await?.iter().map(|r| (r.item.title, r.item.season)).collect();
         let pool: HashSet<(i64, i64)> = b.pool.iter().map(|i| (i.title, i.season)).collect();
         let before = scores.len();
-        scores.retain(|k, _| !placed.contains(k) && !taken.contains(k));
+        // Ranked as a whole or by the season, a show has its place.
+        let seasons: HashSet<i64> = b.items().filter(|i| i.season > 0).map(|i| i.title).collect();
+        scores.retain(|k, _| {
+            let twice = if k.1 == 0 { seasons.contains(&k.0) } else { placed.contains(&(k.0, 0)) };
+            !twice && !placed.contains(k) && !taken.contains(k)
+        });
+        // One that waits in the pool as a whole makes way for its seasons.
+        let whole: HashSet<i64> = scores.keys().filter(|k| k.1 > 0).map(|k| k.0).collect();
+        let whole: Vec<i64> = whole.into_iter().filter(|t| pool.contains(&(*t, 0)) && !scores.contains_key(&(*t, 0))).collect();
         let mut order: Vec<((i64, i64), i64)> = scores.into_iter().collect();
         order.sort_unstable_by_key(|(k, r)| (-r, *k));
         let added = order.iter().filter(|(k, _)| !pool.contains(k)).count();
@@ -167,6 +175,9 @@ impl App {
                 all.iter().enumerate().map(|(i, k)| vals![b.id, k.0, k.1, list, tier, from + i as i64, now(), None::<i64>].to_vec()),
             );
         }
+        steps.extend(
+            whole.iter().map(|t| Stmt::new("DELETE FROM board_item WHERE board = ? AND title = ? AND season = 0", vals![b.id, *t])),
+        );
         let columns = ["board", "title", "season", "list", "tier", "position", "added", "removed"];
         steps.extend(self.db.upserts("board_item", &columns[..3], &columns, rows));
         self.change_board(u, b.id, b.version, steps).await?;

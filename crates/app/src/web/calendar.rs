@@ -4,8 +4,9 @@
 //! needed to change it.
 
 use super::{
+    assets::{self, icon},
     names,
-    shell::{self, At, csrf, page},
+    shell::{self, At, Bar, csrf, page, page_with},
 };
 use crate::{
     App,
@@ -26,7 +27,7 @@ use distrakkl_rules::{
 };
 use maud::{Html, html};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, atomic::Ordering::Relaxed},
 };
 
@@ -34,6 +35,7 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/calendar", get(show))
         .route("/calendar/filter", post(save_filter))
+        .route("/calendar/filters", get(filters))
         .route("/calendar/fact", get(fact))
         .route("/calendar/look", post(look))
         .route("/calendar/changed", get(changed))
@@ -64,7 +66,10 @@ struct Q {
     filter: Filter,
     /// The filter is this address's own and not the person's usual one.
     own: bool,
+    /// What the person hid is shown too.
     hidden: bool,
+    /// What the filter leaves out is shown too.
+    left_out: bool,
 }
 
 impl Q {
@@ -93,6 +98,7 @@ impl Q {
             own: own || !filter.is_empty(),
             filter: if own || !filter.is_empty() { filter } else { u.prefs.usual(kind == Kind::Movies) },
             hidden: get("hidden").is_some(),
+            left_out: get("left_out").is_some(),
         }
     }
 
@@ -109,11 +115,11 @@ impl Q {
 
     fn ask(&self) -> Ask {
         let (from, to) = self.span();
-        Ask { hidden: self.hidden, ..Ask::new(self.kind, from, to, self.filter.clone()) }
+        Ask { hidden: self.hidden, left_out: self.left_out, ..Ask::new(self.kind, from, to, self.filter.clone()) }
     }
 
     /// The address of this page with something changed.
-    fn to(&self, kind: Kind, view: Option<View>, on: i64, hidden: bool) -> String {
+    fn to(&self, kind: Kind, view: Option<View>, on: i64) -> String {
         let mut q = url::form_urlencoded::Serializer::new(String::new());
         q.append_pair("kind", kind.slug());
         let usual = if kind.by_month() { View::Month } else { View::Day };
@@ -133,8 +139,11 @@ impl Q {
         } else {
             q.append_pair("day", &day::date(on).to_string());
         }
-        if hidden {
+        if self.hidden {
             q.append_pair("hidden", "yes");
+        }
+        if self.left_out {
+            q.append_pair("left_out", "yes");
         }
         if self.own {
             q.append_pair("own", "1");
@@ -144,7 +153,25 @@ impl Q {
     }
 
     fn here(&self) -> String {
-        self.to(self.kind, Some(self.view), self.on, self.hidden)
+        self.to(self.kind, Some(self.view), self.on)
+    }
+
+    /// The same address for another page about this one.
+    fn at(&self, page: &str) -> String {
+        self.here().replacen("/calendar?", &format!("/calendar/{page}?"), 1)
+    }
+
+    /// The same page with the person's usual filter.
+    fn usual(&self) -> String {
+        Self { filter: Filter::default(), own: false, left_out: false, ..*self }.here()
+    }
+
+    fn films(&self) -> bool {
+        self.kind == Kind::Movies
+    }
+
+    fn month(&self) -> i64 {
+        day::month_of(self.on)
     }
 }
 
@@ -156,108 +183,96 @@ async fn show(State(app): State<Arc<App>>, u: User, RawQuery(raw): RawQuery) -> 
     let q = Q::read(raw.as_deref().unwrap_or(""), &u);
     let since = app.last_look(&u).await?;
     let written = app.written.load(Relaxed);
-    let found = app.calendar(&u, &Ask { since, ..q.ask() }).await?;
-    // Only a whole month with the usual filter can be compared with the last time.
-    let month = day::month_of(q.on);
-    let counted = q.view == View::Month && !q.own && !q.hidden;
-    let tallies = if counted { app.tallies(&u, q.kind, month).await? } else { vec![] };
-    if counted {
-        app.note_tally(&u, q.kind, month, found.titles() as i64, &tallies).await?;
-    }
-    let servers = if overview_of(&q) || found.cards.iter().all(|c| c.mark != Mark::Watching) { vec![] } else { app.servers_of(&u).await? };
-    let views = app.views(&u).await?;
-    let networks = app.networks(u.today()).await?;
+    let mut found = app.calendar(&u, &Ask { since, ..q.ask() }).await?;
     let overview = overview_of(&q);
-    let body = html! {
-        div.row.between {
-            nav.chips aria-label="Which calendar" {
-                @for (k, _, label) in Kind::EVERY { a.btn.on[k == q.kind] href=(q.to(k, None, q.on, false)) aria-current=[(k == q.kind).then_some("page")] { (label) } }
-            }
-            div.row {
-                @if !views.is_empty() {
-                    details.menu {
-                        summary.btn.small { "Saved views" }
-                        div {
-                            @for v in &views {
-                                span.row.between {
-                                    a.grow href={ "/calendar?own=1&" (v.query) } { (v.name) }
-                                    (shell::act(&u, "/calendar/views/remove", &[("id", &v.id.to_string())], "small plain", "✕"))
-                                }
-                            }
-                        }
-                    }
+    if !overview {
+        app.dress(&u, &mut found.cards).await?;
+    }
+    // Only a whole month with the usual filter can be compared with the last time.
+    let counted = q.view == View::Month && !q.own && !q.hidden && !q.left_out;
+    let tallies = if counted { app.tallies(&u, q.kind, q.month()).await? } else { vec![] };
+    if counted {
+        app.note_tally(&u, q.kind, q.month(), found.titles() as i64, &tallies).await?;
+    }
+    let send = !overview && found.cards.iter().any(|c| c.mark == Mark::Watching) && !app.servers_of(&u).await?.is_empty();
+    let bar = Bar {
+        lead: moves(&q, u.today()),
+        controls: html! { (kinds(&q)) (looks(&u, &q, &app.views(&u).await?)) },
+        count: html! { "📊 " (number(found.titles())) },
+        acts: html! {
+            (filter_pill(&u, &q))
+            @let with = Q { hidden: !q.hidden, filter: q.filter.clone(), ..q };
+            a.pill.on[!q.hidden] href=(with.here()) title=(if q.hidden { "Leave out what you hid" } else { "Show what you hid as well" }) { @if q.hidden { (shell::label("👁️", "Showing all")) } @else { (shell::label("🚫", "Hiding")) } }
+            @if send { a.pill href=(q.at("send")) { (shell::label("📥", "Add all")) } }
+            details.menu {
+                summary.pill { (shell::label("🔗", "Share")) }
+                div {
+                    a href={ "/shares?kind=" (q.kind.slug()) } { "🔗 Share a page" }
+                    a href={ "/calendar/feeds?" (write_query(q.kind, &q.filter)) } { "🗓️ Subscribe in another calendar" }
                 }
-                (looks(&u, &q))
-                @if !servers.is_empty() { a.btn.small href=(q.here().replacen("/calendar?", "/calendar/send?", 1)) { "Add all" } }
-                a.btn.small href={ "/calendar/feeds?" (write_query(q.kind, &q.filter)) } { "Subscribe" }
-                a.btn.small href={ "/shares?kind=" (q.kind.slug()) } { "Share" }
             }
-        }
-        (moves(&q, u.today()))
-        (filters(&u, &q, &networks))
-        (tally(&u, &found, &tallies))
-        (left_out(&q, &found))
-        // Asks now and then whether anything was added or moved since the page was made.
-        div hx-get={ (q.here().replacen("/calendar?", "/calendar/changed?", 1)) "&was=" (found.version) "&written=" (written) } hx-trigger="every 60s" hx-swap="outerHTML" {}
-        @if q.view == View::Month && !overview { (strip(&found, u.today())) }
-        @if overview { (month_grid(&q, &found, u.today())) } @else { (days(&u, &q, &found)) }
+        },
     };
-    Ok(page(&app, &u, q.kind.label(), At::Calendar, "", body).into_response())
+    let body = html! {
+        @if q.view != View::Week && !overview { (strip_of(&q, &found)) }
+        // Asks now and then whether anything was added or moved since the page was made.
+        div hx-get={ (q.at("changed")) "&was=" (found.version) "&written=" (written) } hx-trigger="every 60s" hx-swap="outerHTML" {}
+        @if q.left_out { p.panel.row { span.grow { "Showing what your filter leaves out as well." } a.btn.small href=(Q { left_out: false, filter: q.filter.clone(), ..q }.here()) { "Leave it out again" } } }
+        @if overview { (month_grid(&q, &found, u.today())) } @else { (days(&u, &q, &found)) (stats(&u, &q, &found, &tallies)) }
+    };
+    Ok(page_with(&app, &u, q.kind.label(), At::Calendar, if q.hidden { "cal" } else { "cal hiding" }, bar, body).into_response())
 }
 
-/// Going to other days, weeks and months.
+/// What is being looked at, with the way to what comes before and after it. Pressing the title
+/// leads to any other month or day.
 fn moves(q: &Q, today: i64) -> Html {
+    let (kind, view) = (q.kind, Some(q.view));
     let step = |n: i64| match q.view {
         View::Day => q.on + n,
         View::Week => q.on + n * 7,
         View::Month => {
-            let m = day::month_of(q.on) + n;
+            let m = q.month() + n;
             if m == day::month_of(today) { today } else { day::month_start(m) }
         }
     };
-    let title = match q.view {
-        View::Day => long(q.on),
-        View::Week => format!("{} to {}", brief(q.on), brief(q.on + 6)),
-        View::Month => day::month_label(day::month_of(q.on)),
+    let (title, short, what) = match q.view {
+        View::Day => (long(q.on), brief(q.on), "day"),
+        View::Week => (format!("{} to {}", brief(q.on), brief(q.on + 6)), brief(q.on), "week"),
+        View::Month => (day::month_label(q.month()), day::date(q.on).strftime("%b %Y").to_string(), "month"),
     };
-    html! {
-        div.row.moves {
-            a.btn href=(q.to(q.kind, Some(q.view), step(-1), q.hidden)) rel="prev" aria-label="Earlier" { "‹" }
-            h1 { (title) }
-            a.btn href=(q.to(q.kind, Some(q.view), step(1), q.hidden)) rel="next" aria-label="Later" { "›" }
-            @if q.view != View::Month || day::month_of(q.on) != day::month_of(today) { a.btn.small href=(q.to(q.kind, Some(q.view), today, q.hidden)) { "Today" } }
-            @if q.view == View::Month && q.kind.by_month() && day::month_of(q.on) == day::month_of(today) { a.btn.small href={ "#d" (today) } { "Jump to today" } }
-            span.grow {}
-            @if q.kind == Kind::All || q.kind == Kind::Watching {
-                @for (v, name) in [(View::Day, "Day"), (View::Week, "Week"), (View::Month, "Month")] {
-                    a.btn.small.on[v == q.view] href=(q.to(q.kind, Some(v), q.on, q.hidden)) { (name) }
+    let january = q.month() - q.month().rem_euclid(12);
+    let title = html! {
+        details.menu.jump {
+            summary title={ "Go to another " (what) } { h1 { span.words { (title) } span.short aria-hidden="true" { (short) } } }
+            div {
+                div.steps { a.step href=(q.to(kind, view, day::month_start(q.month() - 12))) aria-label="A year earlier" { (icon("left")) } b { (day::date(q.on).year()) } a.step href=(q.to(kind, view, day::month_start(q.month() + 12))) aria-label="A year later" { (icon("right")) } }
+                div.months {
+                    @for m in january..january + 12 {
+                        @let to = if m == day::month_of(today) { today } else { day::month_start(m) };
+                        a.on[m == q.month()] href=(q.to(kind, view, to)) { (day::date(day::month_start(m)).strftime("%b").to_string()) }
+                    }
                 }
+                @if q.view != View::Month {
+                    form.row method="get" action="/calendar" {
+                        input type="hidden" name="kind" value=(kind.slug());
+                        @if q.own { input type="hidden" name="own" value="1"; @for (n, v) in q.filter.pairs() { input type="hidden" name=(n) value=(v); } }
+                        input type="hidden" name="view" value=(if q.view == View::Day { "day" } else { "week" });
+                        input.grow type="date" name="day" value=(day::date(q.on)) required aria-label="Day";
+                        button.small { "Go" }
+                    }
+                }
+                a.today href=(q.to(kind, view, today)) { "Today" }
             }
-            (jump(q))
         }
-        @if q.view == View::Day {
-            nav.chips.week aria-label="Nearby days" {
-                @for d in q.on - 3..=q.on + 3 { a.btn.small.on[d == q.on] href=(q.to(q.kind, Some(View::Day), d, q.hidden)) { (brief(d)) } }
-            }
-        }
-    }
+    };
+    shell::steps(&q.to(kind, view, step(-1)), title, &q.to(kind, view, step(1)), what)
 }
 
-/// Going straight to any month or day.
-fn jump(q: &Q) -> Html {
+fn kinds(q: &Q) -> Html {
     html! {
-        form.row.jump method="get" action="/calendar" {
-            input type="hidden" name="kind" value=(q.kind.slug());
-            @if q.own {
-                input type="hidden" name="own" value="1";
-                @for (n, v) in q.filter.pairs() { input type="hidden" name=(n) value=(v); }
-            }
-            @if q.view == View::Month { input.short type="month" name="month" value=(day::month_name(day::month_of(q.on))) required aria-label="Month"; }
-            @else {
-                input type="hidden" name="view" value=(if q.view == View::Day { "day" } else { "week" });
-                input.short type="date" name="day" value=(day::date(q.on)) required aria-label="Day";
-            }
-            button.small { "Go" }
+        details.menu.left {
+            summary.pill.arrow { (shell::label("📡", q.kind.label())) }
+            nav aria-label="Which calendar" { @for (k, _, label) in Kind::EVERY { a href=(q.to(k, None, q.on)) aria-current=[(k == q.kind).then_some("page")] { (label) } } }
         }
     }
 }
@@ -267,54 +282,97 @@ fn overview_of(q: &Q) -> bool {
     q.kind == Kind::All && q.view == View::Month
 }
 
-/// The days of the month that have something, to jump to.
-fn strip(found: &Found, today: i64) -> Html {
+/// The numbers of a month's days, each with where it leads if there is something to see. It
+/// slides away once someone scrolls, and comes back when they point at the top of the page.
+pub fn strip(month: i64, on: Option<i64>, to: impl Fn(i64) -> Option<String>) -> Html {
     html! {
-        nav.chips.week aria-label="Days" {
-            @for g in found.cards.chunk_by(|a, b| a.day == b.day) {
-                a.btn.small.on[g[0].day == today] href={ "#d" (g[0].day) } { (day::date(g[0].day).strftime("%a %-d").to_string()) " " span.faint { (g.len()) } }
+        div.peek {}
+        nav.strip aria-label="Days" {
+            @for d in day::month_start(month)..day::month_start(month + 1) {
+                @let n = day::date(d).day();
+                @match to(d) { Some(a) => a.on[on == Some(d)] href=(a) title=(long(d)) { (n) }, None => span { (n) } }
             }
         }
     }
 }
 
-/// How much there is, and how that compares with the last day someone looked.
-fn tally(u: &User, found: &Found, earlier: &[Tally]) -> Html {
-    let n = found.titles();
+fn strip_of(q: &Q, found: &Found) -> Html {
+    let some: BTreeSet<i64> = found.cards.iter().map(|c| c.day).collect();
+    if q.view == View::Day {
+        return strip(q.month(), Some(q.on), |d| Some(q.to(q.kind, Some(View::Day), d)));
+    }
+    strip(q.month(), None, |d| some.contains(&d).then(|| format!("#d{d}")))
+}
+
+/// How much there is and what isn't shown, in a corner of the page. On a phone it opens from a button.
+fn stats(u: &User, q: &Q, found: &Found, earlier: &[Tally]) -> Html {
+    let shown: BTreeMap<i64, Mark> = found.cards.iter().filter(|c| c.left_out.is_none()).map(|c| (c.title, c.mark)).collect();
+    let watching = shown.values().filter(|m| **m == Mark::Watching).count();
+    let total = shown.values().filter(|m| **m != Mark::Hidden).count();
+    let left: usize = found.left_out.values().sum();
+    let why: Vec<String> = found.left_out.iter().map(|(w, n)| format!("{} by {}", number(*n), names::why(w))).collect();
     let before: Vec<&Tally> = earlier.iter().filter(|t| t.day != u.today()).collect();
     html! {
-        div.row.tally {
-            b { (number(n)) (if n == 1 { " title" } else { " titles" }) }
+        button.pill.stats-pill type="button" popovertarget="stats" { "📊 " b { (number(total)) } }
+        aside.stats id="stats" popover="auto" aria-label="What this calendar holds" {
+            p { span { "📺 Total:" } b { (number(total)) } }
             @if let Some(t) = before.first() {
-                span.dim {
-                    @match n as i64 - t.titles {
-                        0 => "the same as on ",
-                        d if d > 0 => { (number(d as usize)) " more than on " },
-                        d => { (number(-d as usize)) " fewer than on " },
-                    }
-                    (brief(t.day))
+                @match total as i64 - t.titles {
+                    0 => p.same { "✅ As many as " (brief(t.day)) },
+                    d if d > 0 => p.good { "📈 +" (d) " since " (brief(t.day)) },
+                    d => p.bad { "📉 " (d) " since " (brief(t.day)) },
                 }
-                @if before.len() > 1 {
-                    details.menu { summary.btn.small { "Earlier" } div { @for t in &before { span.row.between { (brief(t.day)) b { (number(t.titles as usize)) } } } } }
+            }
+            hr;
+            p { span { "👀 Watching:" } b { (number(watching)) } }
+            @if found.hidden > 0 { p { span { "🚫 Hidden:" } b { (number(found.hidden)) } } }
+            @if left > 0 { p.bad title=(why.join(", ")) { a href=(q.at("filters")) hx-get=(q.at("filters")) hx-target="#panel" { "🎚️ Filtered:" } b { (number(left)) } } }
+            @if before.len() > 1 { hr; div.history { "History:" @for t in before.iter().take(5) { p { span { (brief(t.day)) } span { (number(t.titles as usize)) " items" } } } } }
+        }
+    }
+}
+
+/// How the calendar looks, which one opens first, and the views someone saved.
+fn looks(u: &User, q: &Q, views: &[crate::calendar::View]) -> Html {
+    let act = |name: &str, value: &str, label: &str, on: bool| {
+        shell::act(u, "/calendar/look", &[(name, value)], if on { "small on" } else { "small" }, label)
+    };
+    html! {
+        details.menu.left {
+            summary.pill { (shell::label("🎛️", "View")) }
+            div.view {
+                span { "🎬 Cards" }
+                div.row { (act("cards", "beside", "Poster beside", !u.prefs.posters)) (act("cards", "posters", "Poster only", u.prefs.posters)) }
+                @if matches!(q.kind, Kind::All | Kind::Watching) {
+                    span { "🗓️ Show a" }
+                    div.row { @for (v, name) in [(View::Day, "Day"), (View::Week, "Week"), (View::Month, "Month")] { a.btn.small.on[v == q.view] href=(q.to(q.kind, Some(v), q.on)) { (name) } } }
+                }
+                span { "🏁 Start with" }
+                div { @if u.prefs.start == q.kind.slug() { "This one" } @else { (act("start", q.kind.slug(), &format!("Always {}", q.kind.label().to_lowercase()), false)) } }
+                span { "🌐 Time zone" }
+                a href="/account?tab=preferences" { (u.zone_name) }
+                span { "⭐ Views" }
+                div.stack.tight {
+                    @for v in views {
+                        div.row { a.grow href={ "/calendar?own=1&" (v.query) } { (v.name) } (shell::act(u, "/calendar/views/remove", &[("id", &v.id.to_string())], "small plain", "✕")) }
+                    }
+                    form.row method="post" action="/calendar/views" {
+                        (csrf(u))
+                        input type="hidden" name="query" value=(write_query(q.kind, &q.filter));
+                        input.grow name="name" placeholder="Save this one as" aria-label="Name for this view" maxlength="60" required;
+                        button.small { "Save" }
+                    }
                 }
             }
         }
     }
 }
 
-/// How the calendar looks, and which one opens first.
-fn looks(u: &User, q: &Q) -> Html {
-    let act = |name: &str, value: &str, label: &str| shell::act(u, "/calendar/look", &[(name, value)], "small plain", label);
-    html! {
-        details.menu {
-            summary.btn.small { "View" }
-            div {
-                (act("cards", if u.prefs.posters { "beside" } else { "posters" }, if u.prefs.posters { "Show facts beside the posters" } else { "Show only posters" }))
-                @if u.prefs.start != q.kind.slug() { (act("start", q.kind.slug(), &format!("Always start with {}", q.kind.label().to_lowercase()))) }
-                (act("paused", if u.prefs.paused { "no" } else { "yes" }, if u.prefs.paused { "Use my usual filter again" } else { "Switch my usual filter off for now" }))
-            }
-        }
-    }
+fn filter_pill(u: &User, q: &Q) -> Html {
+    let on = !q.filter.is_empty();
+    let paused = u.prefs.paused && !q.own;
+    let to = q.at("filters");
+    html! { a.pill.on[on].paused[paused] href=(to) hx-get=(to) hx-target="#panel" title=(if paused { "Your filter is switched off" } else { "What this calendar leaves out" }) { (shell::label("🎚️", if on { "Filtered" } else { "Filters" })) } }
 }
 
 async fn look(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
@@ -351,42 +409,47 @@ fn came_from(headers: &HeaderMap, app: &App) -> String {
     from.strip_prefix(&app.cfg.link("/calendar?")).unwrap_or("").split('#').next().unwrap_or("").to_string()
 }
 
+/// A fact on a card that was pressed, now with what can be done about it.
 async fn fact(State(app): State<Arc<App>>, u: User, headers: HeaderMap, RawQuery(raw): RawQuery) -> Res<Html> {
     let raw = raw.unwrap_or_default();
     let (name, value) = url::form_urlencoded::parse(raw.as_bytes()).into_owned().next().unwrap_or_default();
     let value = value.to_lowercase();
     let q = Q::read(&came_from(&headers, &app), &u);
     let kind = if q.kind == Kind::Watching { Kind::Premieres } else { q.kind };
-    let with = |mut f: Filter, only: bool| {
+    // 1 lets only this through, -1 keeps it out, 0 forgets about it.
+    let with = |mut f: Filter, way: i8| {
         let r = f.rule_mut(&name)?;
-        let (to, from) = if only { (&mut r.only, &mut r.never) } else { (&mut r.never, &mut r.only) };
-        from.remove(&value);
-        to.insert(value.clone());
+        r.only.remove(&value);
+        r.never.remove(&value);
+        match way {
+            1 => drop(r.only.insert(value.clone())),
+            -1 => drop(r.never.insert(value.clone())),
+            _ => {}
+        }
         Some(f)
     };
-    let (Some(only), Some(without)) = (with(q.filter.clone(), true), with(q.filter.clone(), false)) else {
+    let base = if q.own { q.filter.clone() } else { u.prefs.kept(kind == Kind::Movies) };
+    let (Some(only), Some(out), Some(neither)) = (with(q.filter.clone(), 1), with(base.clone(), -1), with(base.clone(), 0)) else {
         return Err(Fail::missing("such filter"));
     };
     let to = |filter: Filter| Q { filter, own: true, kind, view: if kind == q.kind { q.view } else { View::Month }, ..q }.here();
-    let films = kind == Kind::Movies;
-    let always = with(u.prefs.kept(films), false).unwrap_or_default();
-    let label = names::fact(&name, &value);
-    let body = html! {
-        div.stack {
-            div.row.between { h2 { (label) } button.small data-close aria-label="Close" { "✕" } }
-            p { "What should this calendar do with " b { (label) } "?" }
-            div.row {
-                a.btn.main href=(to(only)) { "Show only this" }
-                a.btn href=(to(without)) { "Leave it out" }
-                (shell::act(&u, "/calendar/filter", &[("query", &write_query(kind, &always))], "", if films { "Always leave it out of films" } else { "Always leave it out" }))
-            }
-            p.faint { "Titles you are watching, or have watched before, are always shown." }
+    // Someone looking through a filter of the moment changes that one, anyone else the one they keep.
+    let change = |f: Filter, class: &str, label: &str| {
+        if q.own {
+            html! { a class=(class) href=(to(f)) { (label) } }
+        } else {
+            shell::act(&u, "/calendar/filter", &[("query", &write_query(kind, &f)), ("stay", "yes")], class, label)
         }
     };
+    let offer = html! { (change(out, "out", "Filter out")) a.in href=(to(only)) { "Only this" } @if neither != base { (change(neither, "undo", "Undo")) } };
+    let label = names::fact(&name, &value);
     if headers.contains_key("hx-request") {
-        return Ok(body);
+        return Ok(
+            html! { details.fact.at-net[name == "network"] open { summary.chip { (label) } div.offer hx-boost="false" { (offer) } } },
+        );
     }
-    Ok(page(&app, &u, &label, At::Calendar, "narrow stack", html! { div.panel { (body) } }))
+    let body = html! { div.panel.stack { h2 { (label) } div.row.offers { (offer) } p.faint { "Titles you are watching, or have watched before, are always shown." } } };
+    Ok(page(&app, &u, &label, At::Calendar, "narrow stack", body))
 }
 
 // ---- Sending a whole month to Sonarr and friends ----
@@ -464,27 +527,12 @@ fn chips(name: &str, sign: &str, chosen: &BTreeSet<String>, list: &[(String, Str
     }
 }
 
-pub fn group(title: &str, name: &str, r: &Rule, list: &[(String, String)]) -> Html {
-    let n = r.only.len() + r.never.len();
-    html! {
-        details.panel {
-            summary { (title) @if n > 0 { " " span.tag.gold { (n) } } }
-            div.stack {
-                h3 { "Only these" }
-                (chips(name, "", &r.only, list))
-                h3 { "Never these" }
-                (chips(name, "-", &r.never, list))
-            }
-        }
-    }
-}
-
 pub fn words(list: &[(&str, &str)]) -> Vec<(String, String)> {
     list.iter().map(|(c, w)| (c.to_string(), w.to_string())).collect()
 }
 
-fn ages(kind: Kind) -> Vec<(String, String)> {
-    let all = names::AGES.iter().filter(|a| a.0 == UNKNOWN || a.0.starts_with("tv-") != (kind == Kind::Movies));
+fn ages(films: bool) -> Vec<(String, String)> {
+    let all = names::AGES.iter().filter(|a| a.0 == UNKNOWN || a.0.starts_with("tv-") != films);
     all.map(|(c, w)| (c.to_string(), w.to_string())).collect()
 }
 
@@ -492,83 +540,142 @@ pub fn genre_words() -> Vec<(String, String)> {
     names::GENRES.iter().map(|g| (g.to_string(), names::genre(g))).collect()
 }
 
-fn filters(u: &User, q: &Q, networks: &[String]) -> Html {
-    let f = &q.filter;
-    let networks: Vec<_> = networks.iter().map(|n| (n.to_lowercase(), n.clone())).collect();
-    let query = write_query(q.kind, f);
+/// Something that can be let through alone, kept out, or neither. Each press goes to the next.
+fn tri(name: &str, value: &str, label: &str, r: &Rule) -> Html {
+    let now = if r.only.contains(value) {
+        "only"
+    } else if r.never.contains(value) {
+        "never"
+    } else {
+        ""
+    };
     html! {
-        details.filterbar {
-            summary.btn.small { "Filter" @if !f.is_empty() { " " span.tag.gold { @if q.own { "on" } @else { "your usual" } } } }
-            div.stack {
-                @if u.prefs.paused && !q.own { p.row { "Your usual filter is switched off." (shell::act(u, "/calendar/look", &[("paused", "no")], "small", "Switch it on")) } }
-                form.stack method="get" action="/calendar" {
-                    input type="hidden" name="own" value="1";
-                    input type="hidden" name="kind" value=(q.kind.slug());
-                    @if q.view == View::Month { input type="hidden" name="month" value=(day::month_name(day::month_of(q.on))); }
-                    @else { input type="hidden" name="day" value=(day::date(q.on)); input type="hidden" name="view" value=(if q.view == View::Day { "day" } else { "week" }); }
-                    div.filters {
-                        (group("Genres", "genre", &f.genre, &genre_words()))
-                        (group("Languages", "language", &f.language, &words(names::LANGUAGES)))
-                        (group("Countries", "country", &f.country, &words(names::COUNTRIES)))
-                        (group("Networks", "network", &f.network, &networks))
-                        (group("Status", "status", &f.status, &words(names::STATUSES)))
-                        (group("Age rating", "age", &f.age, &ages(q.kind)))
-                        @if q.kind != Kind::Movies { (group("Kind of show", "form", &f.form, &words(names::FORMS))) }
-                        (group("Listed by", "service", &f.service, &words(names::SERVICES)))
-                        @if q.kind == Kind::Movies {
-                            (group("Released where", "market", &f.market, &words(&names::COUNTRIES[..names::COUNTRIES.len() - 1])))
-                            (group("Released how", "release", &f.release, &words(names::RELEASES)))
-                        }
-                    }
-                    label { "Keywords, with commas between them and a minus before the ones to leave out"
-                        input name="keyword" value=(f.pairs().iter().find(|p| p.0 == "keyword").map_or("", |p| &p.1)) placeholder="heist, -christmas" maxlength="500";
-                    }
-                    (shell::check("poster", "yes", f.poster, shell::text("Leave out titles without a poster")))
-                    (shell::check("known", "yes", f.known, shell::text("Leave out films hardly anyone has heard of")))
-                    (shell::check("whole", "yes", f.whole, shell::text("Leave out titles missing two of: country, language, poster")))
-                    (shell::check("shared", "yes", f.shared, shell::text("Leave out titles only one service lists")))
-                    @if q.kind != Kind::Movies { (shell::check("placed", "yes", f.placed, shell::text("Leave out shows that only TMDB lists, without a network"))) }
-                    p.faint { "Titles you are watching, or have watched before, are always shown." }
-                    div.row {
-                        button.main { "Apply" }
-                        @if q.own { a.btn href=(q.usual()) { "Back to your usual filter" } }
-                        a.btn href={ "/calendar?own=1&kind=" (q.kind.slug()) } { "No filter" }
-                    }
-                }
-                div.row {
-                    @if q.own && q.kind != Kind::Watching { (shell::act(u, "/calendar/filter", &[("query", &query)], "small", if q.kind == Kind::Movies { "Make this your usual filter for films" } else { "Make this your usual filter for shows" })) }
-                    form.row method="post" action="/calendar/views" {
-                        (csrf(u))
-                        input type="hidden" name="query" value=(query);
-                        input.short name="name" placeholder="Name" aria-label="Name for this view" maxlength="60" required;
-                        button.small { "Save as a view" }
-                    }
-                }
-            }
+        span.tri role="radiogroup" aria-label=(label) {
+            @for (v, says) in [("", "not filtered"), ("only", "only these"), ("never", "filtered out")] { label { input type="radio" name={ (name) ":" (value) } value=(v) checked[v == now] aria-label=(says); (label) } }
         }
     }
 }
 
-impl Q {
-    fn usual(&self) -> String {
-        Self { filter: Filter::default(), own: false, ..*self }.here()
+/// One kind of fact in the filter window. Admins choose from the same lists for everyone.
+pub fn group(title: &str, name: &str, r: &Rule, list: &[(String, String)]) -> Html {
+    let n = r.only.len() + r.never.len();
+    let extra = r.only.iter().chain(&r.never).filter(|c| !list.iter().any(|l| l.0 == **c)).map(|c| (c.clone(), names::fact(name, c)));
+    html! {
+        section.facts {
+            h3 { (title) @if n > 0 { " " span { (n) " set" } } }
+            div.tris { @for (v, label) in extra.chain(list.iter().cloned()) { (tri(name, &v, &label, r)) } }
+        }
     }
 }
 
-/// Says what isn't shown and why, so that nobody wonders where a show went.
-fn left_out(q: &Q, found: &Found) -> Html {
-    let n: usize = found.left_out.values().sum();
-    let why: Vec<String> = found.left_out.iter().map(|(w, n)| format!("{} by {}", number(*n), names::why(w))).collect();
+/// What a form with `group`s in it says. Values nobody touched are left out of it.
+pub fn chosen(fields: &[(String, String)]) -> Filter {
+    let tris = fields.iter().filter_map(|(n, v)| {
+        let (name, value) = n.split_once(':')?;
+        match v.as_str() {
+            "only" => Some((name, value.to_string())),
+            "never" => Some((name, format!("-{value}"))),
+            _ => None,
+        }
+    });
+    let plain = fields.iter().filter(|(n, _)| !n.contains(':')).map(|(n, v)| (n.as_str(), v.clone()));
+    let all: Vec<(&str, String)> = tris.chain(plain).collect();
+    Filter::parse(all.iter().map(|(n, v)| (*n, v.as_str())))
+}
+
+/// The rows of a filter, for the kind of calendar it is for.
+pub fn fields(f: &Filter, films: bool, networks: &[(String, String)]) -> Html {
     html! {
-        @if q.hidden { p.dim { "Showing everything, also what is usually left out. " a href=(q.to(q.kind, Some(q.view), q.on, false)) { "Leave it out again" } } }
-        @else if n + found.hidden > 0 {
-            p.dim {
-                @if n > 0 { "Your filter leaves out " (number(n)) (if n == 1 { " title" } else { " titles" }) ": " (why.join(", ")) ". " }
-                @if found.hidden > 0 { "You hid " (number(found.hidden)) ". " }
-                a href=(q.to(q.kind, Some(q.view), q.on, true)) { "Show them" }
+        p.legend { span { "Press once for only these, twice to filter out." } span.any { "not filtered" } span.only { "only these" } span.never { "filtered out" } }
+        (group("Services", "service", &f.service, &words(names::SERVICES)))
+        (group("Genres", "genre", &f.genre, &genre_words()))
+        @if !films { (group("Kind of show", "form", &f.form, &words(names::FORMS))) }
+        (group("Countries", "country", &f.country, &words(names::COUNTRIES)))
+        (group("Languages", "language", &f.language, &words(names::LANGUAGES)))
+        (group("Networks", "network", &f.network, networks))
+        label { "Another network, or several with commas between them" input name="network" placeholder="BBC One, -MTV" maxlength="500"; }
+        (group("Age rating", "age", &f.age, &ages(films)))
+        (group("Status", "status", &f.status, &words(names::STATUSES)))
+        @if films {
+            (group("Released where", "market", &f.market, &words(&names::COUNTRIES[..names::COUNTRIES.len() - 1])))
+            (group("Released how", "release", &f.release, &words(names::RELEASES)))
+        }
+        section.facts.stack {
+            h3 { "Keywords" }
+            label { "With commas between them, and a minus before the ones to leave out"
+                input name="keyword" value=(f.pairs().iter().find(|p| p.0 == "keyword").map_or("", |p| &p.1)) placeholder="heist, -christmas" maxlength="500";
             }
         }
+        section.facts.stack {
+            h3 { "Leave out" }
+            (shell::check("poster", "yes", f.poster, shell::text("Titles without a poster")))
+            @if films { (shell::check("known", "yes", f.known, shell::text("Films hardly anyone has heard of"))) }
+            (shell::check("whole", "yes", f.whole, shell::text("Titles missing two of: country, language, poster")))
+            (shell::check("shared", "yes", f.shared, shell::text("Titles only one service lists")))
+            @if !films { (shell::check("placed", "yes", f.placed, shell::text("Shows that only TMDB lists, without a network"))) }
+        }
     }
+}
+
+/// The filter window, or the same as a page.
+async fn filters(State(app): State<Arc<App>>, u: User, headers: HeaderMap, RawQuery(raw): RawQuery) -> Res<Html> {
+    let raw = raw.unwrap_or_default();
+    let get = |n: &str| url::form_urlencoded::parse(raw.as_bytes()).find(|p| p.0 == n).map(|p| p.1.into_owned());
+    let q = Q::read(&raw, &u);
+    // The other tab and an emptied form still lead back to the calendar this was opened from.
+    let back = get("back").unwrap_or_else(|| q.here().replacen("/calendar?", "", 1));
+    let films = q.films();
+    let f = if q.own { q.filter.clone() } else { u.prefs.kept(films) };
+    let kept = u.prefs.kept(!films);
+    let others = kept.rules().iter().map(|r| r.1.only.len() + r.1.never.len()).sum::<usize>();
+    let networks: Vec<_> = app.networks(u.today()).await?.iter().take(40).map(|n| (n.to_lowercase(), n.clone())).collect();
+    let to = |kind: Kind, empty: bool| {
+        format!("/calendar/filters?kind={}{}&back={}", kind.slug(), if empty { "&own=1" } else { "" }, encode(&back))
+    };
+    let shows = if films { Kind::Premieres } else { q.kind };
+    let over = headers.contains_key("hx-request");
+    let paused = u.prefs.paused;
+    let body = html! {
+        div.window {
+            header { h2 { "🎚️ Filters" } @if over { button.small.plain data-close aria-label="Close" { "✕" } } }
+            form.switch method="post" action="/calendar/look" {
+                (csrf(&u))
+                button name="paused" value=(if paused { "no" } else { "yes" }) role="switch" aria-checked=(if paused { "false" } else { "true" }) {
+                    span.grow { b { "Filters" } br; span.faint { @if paused { "Off. Everything is shown, and nothing is forgotten." } @else { "On. Turn them off to see everything for a while. Nothing is forgotten." } } }
+                    i {}
+                }
+            }
+            nav.tabs hx-boost="true" hx-push-url="false" hx-target="#panel" hx-swap="innerHTML" aria-label="Which filter" {
+                a href=(to(shows, false)) aria-current=[(!films).then_some("page")] { "📺 TV" @if films && others > 0 { span.tag { (others) } } }
+                a href=(to(Kind::Movies, false)) aria-current=[films.then_some("page")] { "🎬 Films" @if !films && others > 0 { span.tag { (others) } } }
+            }
+            form.stack method="post" action="/calendar/filter" {
+                (csrf(&u))
+                input type="hidden" name="kind" value=(q.kind.slug());
+                input type="hidden" name="back" value=(back);
+                (fields(&f, films, &networks))
+                p.faint { "Titles you are watching, or have watched before, are always shown." }
+                footer {
+                    a.btn href=(to(q.kind, true)) hx-get=(to(q.kind, true)) hx-target="#panel" { "Clear" }
+                    a.btn href={ "/calendar?" (back) "&left_out=yes" } { "Show what's left out" }
+                    span.grow {}
+                    button name="once" value="yes" { "Only this time" }
+                    button.main { "Save" }
+                }
+            }
+        }
+    };
+    if over {
+        return Ok(body);
+    }
+    Ok(page(
+        &app,
+        &u,
+        "Filters",
+        At::Calendar,
+        "narrow stack",
+        html! { p { a href={ "/calendar?" (back) } { "‹ Back" } } div.panel { (body) } },
+    ))
 }
 
 pub fn number(n: usize) -> String {
@@ -597,11 +704,18 @@ fn days(u: &User, q: &Q, found: &Found) -> Html {
         div hx-boost="true" hx-push-url="false" hx-target="#panel" hx-swap="innerHTML show:none" {
             @for group in found.cards.chunk_by(|a, b| a.day == b.day) {
                 @let d = group[0].day;
-                section.day.today[d == today] id={ "d" (d) } {
-                    h2 { (long(d)) span.faint { (group.len()) } }
-                    div.cards.posters[u.prefs.posters] { @for c in group { (card(u, c, true, &format!("/title/{}", c.title))) } }
-                }
+                (day_of(d, d == today, group.len(), u.prefs.posters, html! { @for c in group { (card(u, c, true, &format!("/title/{}", c.title))) } }))
             }
+        }
+    }
+}
+
+/// One day with its cards.
+pub fn day_of(d: i64, today: bool, n: usize, posters: bool, cards: Html) -> Html {
+    html! {
+        section.day.today[today] id={ "d" (d) } {
+            h2 { span aria-hidden="true" { "📅" } " " (day::date(d).strftime("%A, %d %B").to_string()) span { (n) (if n == 1 { " item" } else { " items" }) } }
+            div.cards.posters[posters] { (cards) }
         }
     }
 }
@@ -616,8 +730,11 @@ pub fn poster(address: Option<&str>, name: &str) -> Html {
 }
 
 /// Something on a card that can be pressed to filter by it. Visitors only read it.
-fn fact_link(on: bool, name: &str, value: &str, label: Html) -> Html {
-    html! { @if on { a href={ "/calendar/fact?" (name) "=" (encode(&value.to_lowercase())) } { (label) } } @else { (label) } }
+fn fact_link(on: bool, name: &str, value: &str, class: &str, label: Html) -> Html {
+    html! {
+        @if on { a class={ "fact " (class) } href={ "/calendar/fact?" (name) "=" (encode(&value.to_lowercase())) } { (label) } }
+        @else { span class=(class) { (label) } }
+    }
 }
 
 pub fn score(n: i64) -> String {
@@ -627,62 +744,64 @@ pub fn score(n: i64) -> String {
 /// A title's picture and name both lead to its details. The same card serves both ways a calendar
 /// can look; the style sheet decides what shows.
 pub fn card(u: &User, c: &Card, acts: bool, to: &str) -> Html {
-    let time = c.at.and_then(|t| jiff::Timestamp::from_second(t).ok()).map(|t| u.zone.to_datetime(t).strftime("%-I:%M %p").to_string());
-    let mut facts = vec![];
-    if !c.network.is_empty() {
-        let logo = c.logo.as_deref().filter(|_| acts || !c.network.is_empty());
-        let name = html! { @if let Some(l) = logo { img.logo src=(l) alt=(c.network) title=(c.network) loading="lazy" height="16"; } @else { (c.network) } };
-        facts.push(fact_link(acts, "network", &c.network, name));
-    }
-    if let Some(m) = c.runtime.filter(|m| *m > 0) {
-        facts.push(html! { (m) " min" });
-    }
-    if !c.age.is_empty() {
-        facts.push(fact_link(acts, "age", &c.age, html! { (c.age.to_uppercase()) }));
-    }
-    let mut kinds = vec![];
-    if !c.country.is_empty() {
-        kinds.push(fact_link(acts, "country", &c.country, html! { (names::of(names::COUNTRIES, &c.country)) }));
-    }
-    if !c.language.is_empty() && c.language != "en" {
-        kinds.push(fact_link(acts, "language", &c.language, html! { (names::of(names::LANGUAGES, &c.language)) }));
-    }
-    kinds.extend(c.genres.iter().take(3).map(|g| fact_link(acts, "genre", g, html! { (names::genre(g)) })));
+    let time = c.at.and_then(|t| jiff::Timestamp::from_second(t).ok()).map(|t| u.zone.to_datetime(t).strftime("%H:%M").to_string());
+    let dated = |d: i64| day::date(d).strftime("%d %b %Y").to_string();
+    let network = html! { @if let Some(l) = &c.logo { img.logo.light[l.light] src=(l.address) alt=(c.network) title=(c.network) loading="lazy" width="26" height="26"; } @else { "📡 " (c.network) } };
+    // On a chip that can be pressed, htmx puts the choice in its own place.
+    let swap = |on: bool| on.then_some("closest .fact");
     html! {
-        article.card.hid[c.left_out.is_some() || c.mark == Mark::Hidden] {
-            a href=(to) tabindex="-1" aria-hidden="true" { (poster(c.picture.as_deref(), &c.name)) }
+        article.card.premiere[c.season == 1 && c.first == 1].out[c.left_out.is_some()] {
+            div.pic {
+                a href=(to) tabindex="-1" aria-hidden="true" { img src=(c.picture.as_deref().unwrap_or(&assets::url("no-poster.webp"))) alt="" loading="lazy" width="200" height="300"; }
+                @if let Some(m) = c.runtime.filter(|m| *m > 0) { span.b.run { "⏱️ " (m) "m" } }
+                @if let Some(r) = c.rating.filter(|r| *r > 0) { span.b.rate title="Rating at TMDB" { "⭐ " (score(r)) } }
+                @if c.new { span.b.new { "✨ NEW" } }
+                @if let Some(o) = c.occasion() { span.b.occ.gold[c.first == 1 && c.season == 1] { (match o { "New series" => "Series premiere", "New season" => "Returning", o => o }) } }
+                span.b.ep.seen[c.seen] title=[c.seen.then_some("You've seen it")] { @if c.seen { "✓ " } (c.code()) }
+                @if !c.network.is_empty() { div.net hx-target=[swap(acts)] hx-swap=[acts.then_some("outerHTML")] { (fact_link(acts, "network", &c.network, if c.logo.is_some() { "" } else { "b" }, network)) } }
+                @if acts { (buttons(u, c.title, c.season, c.mark)) }
+                @if let Some(w) = c.left_out { span.ribbon title={ "Left out by " (w.words()) } { "FILTERED" } }
+            }
             div.in {
-                a.name href=(to) { (c.name) }
-                span.dim { (c.code()) @if let Some(t) = &time { " · " (t) } @if c.movie { @if let Some(y) = c.year { " · " (y) } } }
-                @if !facts.is_empty() { span.faint.dots { @for f in &facts { span { (f) } } } }
-                @if !kinds.is_empty() { span.faint.dots { @for f in &kinds { span { (f) } } } }
-                @if c.rating.is_some() || c.imdb.is_some() {
-                    span.faint.dots { @if let Some(r) = c.rating { span { "★ " (score(r)) } } @if let Some(r) = c.imdb { span { "IMDb " (score(r)) } } }
+                div.head { a.name href=(to) { (c.name) } @if let Some(y) = c.year { span { (y) } } }
+                div.meta hx-target=[swap(acts)] hx-swap=[acts.then_some("outerHTML")] {
+                    @if !c.age.is_empty() { (fact_link(acts, "age", &c.age, "chip rated", html! { (c.age.to_uppercase()) })) }
+                    @if !c.country.is_empty() { (fact_link(acts, "country", &c.country, "chip where", html! { "🌍 " abbr title=(names::of(names::COUNTRIES, &c.country)) { (c.country.to_uppercase()) } })) }
+                    @if !c.language.is_empty() { (fact_link(acts, "language", &c.language, "chip lang", html! { "🗣️ " abbr title=(names::of(names::LANGUAGES, &c.language)) { (c.language.to_uppercase()) } })) }
+                    span.chip.weekday { "📆 " (day::date(c.day).strftime("%A").to_string()) }
+                    @for g in &c.genres { (fact_link(acts, "genre", g, "chip", html! { (names::genre(g)) })) }
                 }
-                @if c.occasion().is_some() || c.new || c.seen {
-                    span.row.tags {
-                        @if let Some(o) = c.occasion() { span.tag.gold[c.first == 1].red[c.first != 1] { (o) } }
-                        @if c.new { span.tag.blue { "New here" } }
-                        @if c.seen { span.tag.green { "✓ Seen" } }
+                p.about tabindex=[(c.overview.len() > 250).then_some("0")] { (c.overview) }
+                div.when {
+                    b { (dated(c.day)) }
+                    @if let Some(r) = c.imdb.filter(|r| *r > 0) { span { b.imdb { "IMDb" } " " (score(r)) } }
+                    span.time { @if let Some(t) = &time { (t) } @else if c.movie { (c.code()) } }
+                }
+                @if let Some(s) = &c.in_season {
+                    div.season {
+                        span { "📋 " b { (s.episodes) } @if s.episodes == 1 { " ep · S" } @else { " eps · S" } (c.season) }
+                        @if let Some(d) = s.latest { span { "🏁 Latest: " b { (day::date(d)) } } }
+                        @if let Some(d) = s.next { span { "📡 Next: " b.good { (day::date(d)) } } }
                     }
                 }
-                @if let Some(w) = c.left_out { span.faint { "Left out by " (w.words()) } }
+                @if !c.links.is_empty() {
+                    div.links hx-boost="false" { @for l in &c.links { a href=(l.address) target="_blank" rel="noreferrer" { img src=(assets::url(if l.service == "tmdb" { "tmdb-name.svg" } else if l.service == "trakt" { "trakt-name.svg" } else { "simkl-name.webp" })) alt=(l.service) loading="lazy" height="13"; } } }
+                }
             }
-            @if acts { (buttons(u, c.title, c.season, c.mark)) }
         }
     }
 }
 
 /// Watching and Hide. Pressing the one that is on takes it back.
 pub fn buttons(u: &User, title: i64, season: i64, mark: Mark) -> Html {
-    let on = |m: Mark| mark == m;
+    let (w, h) = (mark == Mark::Watching, mark == Mark::Hidden);
     html! {
         form.acts method="post" action="/mark" hx-post="/mark" hx-target="this" hx-swap="outerHTML" {
             (csrf(u))
             input type="hidden" name="title" value=(title);
             input type="hidden" name="season" value=(season);
-            button.small.w.on[on(Mark::Watching)] name="do" value=(if on(Mark::Watching) { "unwatch" } else { "watch" }) aria-pressed=(on(Mark::Watching)) { "Watching" }
-            button.small.on[on(Mark::Hidden)] name="do" value=(if on(Mark::Hidden) { "unhide" } else { "hide" }) aria-pressed=(on(Mark::Hidden)) { @if on(Mark::Hidden) { "Hidden" } @else { "Hide" } }
+            button.small.w.on[w] name="do" value=(if w { "unwatch" } else { "watch" }) aria-pressed=(w) title=(if w { "You're watching this" } else { "Watch this" }) { (icon("eye")) span.words { "Watching" } }
+            button.small.h.on[h] name="do" value=(if h { "unhide" } else { "hide" }) aria-pressed=(h) title=(if h { "Stop hiding this" } else { "Hide this from the calendar" }) { (icon("hide")) span.words { @if h { "Hidden" } @else { "Hide" } } }
         }
     }
 }
@@ -713,16 +832,30 @@ fn month_grid(q: &Q, found: &Found, today: i64) -> Html {
             @for _ in 0..(day::weekday(from) + 6) % 7 { div.off {} }
             @for d in from..=to {
                 @let n = count(d);
-                a.today[d == today] href=(q.to(q.kind, Some(View::Day), d, q.hidden)) { b { (day::date(d).day()) } span.dim { (number(n)) } }
+                a.today[d == today] href=(q.to(q.kind, Some(View::Day), d)) { b { (day::date(d).day()) } span.dim { (number(n)) } }
             }
         }
     }
 }
 
 async fn save_filter(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
-    let (kind, f) = parse_query(p.form.get("query"))?;
-    app.save_filter(&p.user, kind, &f).await?;
-    Ok(Redirect::to(&format!("/calendar?kind={}", kind.slug())).into_response())
+    if p.form.has("query") {
+        let (kind, f) = parse_query(p.form.get("query"))?;
+        app.save_filter(&p.user, kind, &f).await?;
+        return Ok(if p.form.has("stay") { p.done() } else { Redirect::to(&format!("/calendar?kind={}", kind.slug())).into_response() });
+    }
+    let kind = Kind::parse(p.form.get("kind")).ok_or_else(|| Fail::bad("Say which calendar this filter is for."))?;
+    let filter = chosen(&p.form.0);
+    let mut q = Q::read(p.form.get("back"), &p.user);
+    // A filter for films says nothing about a calendar of shows, and the other way round.
+    if q.films() != (kind == Kind::Movies) {
+        q = Q { kind, view: View::Month, ..q };
+    }
+    if p.form.has("once") {
+        return Ok(Redirect::to(&Q { filter, own: true, ..q }.here()).into_response());
+    }
+    app.save_filter(&p.user, kind, &filter).await?;
+    Ok(Redirect::to(&q.usual()).into_response())
 }
 
 async fn save_view(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {

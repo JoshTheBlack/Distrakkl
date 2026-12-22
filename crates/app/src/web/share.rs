@@ -1,8 +1,8 @@
 //! Shared pages: making them, and what visitors see.
 
 use super::{
-    calendar::{brief, card},
-    shell::{self, At, act, csrf, page},
+    calendar::{brief, card, day_of, strip},
+    shell::{self, At, Bar, act, csrf, page},
     title,
 };
 use crate::{
@@ -24,7 +24,7 @@ use distrakkl_rules::day;
 use jiff::tz;
 use maud::{Html, html};
 use serde::Deserialize;
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -230,7 +230,8 @@ fn path(form: &str, name: &str) -> Res<String> {
 async fn visit(State(app): State<Arc<App>>, Path((form, name)): Path<(String, String)>, Query(q): Query<Of>) -> Res<Html> {
     let path = path(&form, &name)?;
     app.watch_proxy();
-    let s = app.shared(&path, q.visit()).await?;
+    let mut s = app.shared(&path, q.visit()).await?;
+    app.dress(&s.owner, &mut s.cards).await?;
     let (u, today) = (&s.owner, s.owner.today());
     let at = |m: i64| q.with(&path, "month", &day::month_name(m));
     let what = format!("{}, {}", s.kind.label(), day::month_label(s.month));
@@ -238,31 +239,45 @@ async fn visit(State(app): State<Arc<App>>, Path((form, name)): Path<(String, St
     let about = format!("{} on {}'s calendar", preview.count(), u.name);
     let picture = app.cfg.link(&format!("/{}", card_address(&path, &q, s.month, &preview)));
     let posters = if q.cards.is_empty() { s.page.posters } else { q.cards == "posters" };
-    let body = html! {
-        nav.chips aria-label="Which calendar" {
-            @for (k, slug, label) in Kind::EVERY { a.btn.small.on[k == s.kind] href=(q.with(&path, "kind", slug)) { (if k == Kind::Watching { "Everything" } else { label }) } }
-        }
-        div.row.moves {
-            a.btn href=(at(s.month - 1)) rel="prev" aria-label="Previous month" { "‹" }
-            h1 { (what) }
-            a.btn href=(at(s.month + 1)) rel="next" aria-label="Next month" { "›" }
-            span.grow {}
-            a.btn.small href=(q.with(&path, "cards", if posters { "beside" } else { "posters" })) { (if posters { "Show facts" } else { "Only posters" }) }
-        }
-        div.row.between {
-            p.dim { "What " (u.name) " is watching." }
-            form.row method="get" action={ "/" (path) } {
-                @for (n, v) in [("kind", &q.kind), ("month", &q.month), ("cards", &q.cards)] { @if !v.is_empty() { input type="hidden" name=(n) value=(v); } }
-                label.row { "Times for" input.short name="zone" list="zones" value=(u.zone_name); }
-                (shell::zones())
-                button.small { "Change" }
-                button.small type="button" data-here="zone" { "Use mine" }
+    let look = |cards: &str, label: &str, on: bool| html! { a.btn.small.on[on] href=(q.with(&path, "cards", cards)) { (label) } };
+    let bar = Bar {
+        lead: shell::steps(
+            &at(s.month - 1),
+            html! { h1 { span.words { (day::month_label(s.month)) } span.short aria-hidden="true" { (day::date(day::month_start(s.month)).strftime("%b %Y").to_string()) } } },
+            &at(s.month + 1),
+            "month",
+        ),
+        controls: html! {
+            details.menu.left {
+                summary.pill.arrow { (shell::label("📡", if s.kind == Kind::Watching { "Everything" } else { s.kind.label() })) }
+                nav aria-label="Which calendar" { @for (k, slug, label) in Kind::EVERY { a href=(q.with(&path, "kind", slug)) aria-current=[(k == s.kind).then_some("page")] { (if k == Kind::Watching { "Everything" } else { label }) } } }
             }
-        }
+            details.menu.left {
+                summary.pill { (shell::label("🎛️", "View")) }
+                div.view {
+                    span { "🎬 Cards" }
+                    div.row { (look("beside", "Poster beside", !posters)) (look("posters", "Poster only", posters)) }
+                    span { "🌐 Time zone" }
+                    form.row method="get" action={ "/" (path) } {
+                        @for (n, v) in [("kind", &q.kind), ("month", &q.month), ("cards", &q.cards)] { @if !v.is_empty() { input type="hidden" name=(n) value=(v); } }
+                        input.grow name="zone" list="zones" value=(u.zone_name) aria-label="Time zone";
+                        (shell::zones())
+                        button.small { "Change" }
+                        button.small type="button" data-here="zone" { "Use mine" }
+                    }
+                }
+            }
+        },
+        count: html! { "What " (u.name) " is watching · 📊 " (s.cards.iter().map(|c| c.title).collect::<BTreeSet<_>>().len()) },
+        acts: html! {},
+    };
+    let some: BTreeSet<i64> = s.cards.iter().map(|c| c.day).collect();
+    let body = html! {
+        (strip(s.month, None, |d| some.contains(&d).then(|| format!("#d{d}"))))
         (listing(&s, &path, &q, posters, today))
     };
     let address = app.cfg.link(&if q.month.is_empty() { q.with(&path, "", "") } else { at(s.month) });
-    Ok(shell::public(&what, &about, Some(&picture), &address, body))
+    Ok(shell::public(&what, &about, Some(&picture), &address, bar, body))
 }
 
 fn listing(s: &Shared, path: &str, q: &Of, posters: bool, today: i64) -> Html {
@@ -270,7 +285,8 @@ fn listing(s: &Shared, path: &str, q: &Of, posters: bool, today: i64) -> Html {
     html! {
         div hx-boost="true" hx-push-url="false" hx-target="#panel" hx-swap="innerHTML show:none" {
             @for group in s.cards.chunk_by(|a, b| a.day == b.day) {
-                section.day.today[group[0].day == today] { h2 { (brief(group[0].day)) } div.cards.posters[posters] { @for c in group { (card(&s.owner, c, false, &details.replacen('#', &c.title.to_string(), 1))) } } }
+                @let d = group[0].day;
+                (day_of(d, d == today, group.len(), posters, html! { @for c in group { (card(&s.owner, c, false, &details.replacen('#', &c.title.to_string(), 1))) } }))
             }
         }
         @if s.cards.is_empty() { div.panel.empty { p { "Nothing this month." } } }
@@ -321,6 +337,7 @@ async fn visit_title(
         "",
         None,
         &app.cfg.link(&format!("/{path}/title/{id}")),
+        Bar::default(),
         html! { p { a href={ "/" (path) } { "‹ Back" } } div.panel { (panel) } },
     ))
 }

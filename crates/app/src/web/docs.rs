@@ -22,7 +22,7 @@ async fn show(State(app): State<Arc<App>>, u: User) -> Html {
     let body = html! {
         h1 { "The API" }
         div.panel.stack {
-            p { "Everything you can do in Distrakkl, for programs. Make a key on " a href="/account" { "your account page" } " and send it with each request:" }
+            p { "Everything you can do in Distrakkl, for programs. Make a key on " a href="/account?tab=connections" { "your account page" } " and send it with each request:" }
             pre { "curl -H \"Authorization: Bearer YOUR-KEY\" " (app.cfg.link("/api/v1/me")) }
             p.dim { "A key acts as you, and a read-only key can only use GET. Days are written as 2026-12-31 and moments are seconds since 1970. When something can't be done, the answer has an " code { "error" } " that says why." }
             p { a href="/api/v1/openapi.json" { "The OpenAPI document" } span.dim { " describes all of this to programs." } }
@@ -207,6 +207,7 @@ mod tests {
         ("/seen", &["post /titles/{id}/seen", "delete /titles/{id}/seen"]),
         ("/title/{id}/servers", &["post /titles/{id}/servers/{kind}"]),
         ("/distrakt/do", &["post /tracker", "delete /months/{month}/{part}/{title}/{season}"]),
+        ("/distrakt/emoji", &["patch /me/settings"]),
         ("/distrakt/layout", &["put /layout", "delete /layout"]),
         ("/distrakt/layout/import", &["put /layout"]),
         ("/distrakt/fill", &["post /months/{month}/fill"]),

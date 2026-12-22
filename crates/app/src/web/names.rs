@@ -78,6 +78,8 @@ pub const COUNTRIES: &[(&str, &str)] = &[
     ("br", "Brazil"),
     ("kr", "South Korea"),
     ("ca", "Canada"),
+    ("bt", "Bhutan"),
+    ("io", "British Indian Ocean Territory"),
     ("es", "Spain"),
     ("in", "India"),
     ("it", "Italy"),

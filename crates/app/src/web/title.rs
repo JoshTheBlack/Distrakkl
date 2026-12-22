@@ -1,6 +1,7 @@
 //! One title's details, in a panel over any page or on a page of its own, and searching.
 
 use super::{
+    assets,
     calendar::{back_link, buttons, number, poster, score},
     names,
     shell::{At, csrf, page},
@@ -11,6 +12,7 @@ use crate::{
     distrakt::{Details, SeasonDetails},
     error::{Fail, Res},
     libraries::Kind,
+    titles::elsewhere,
 };
 use axum::{
     Router,
@@ -49,22 +51,6 @@ async fn show(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, headers
 
 fn date(d: i64) -> String {
     day::date(d).strftime("%-d %b %Y").to_string()
-}
-
-/// The page about a title at a service we have its number for.
-pub fn elsewhere(service: &str, movie: bool, id: &str) -> Option<(&'static str, String)> {
-    let id = encode(id);
-    Some(match (service, movie) {
-        ("tmdb", false) => ("TMDB", format!("https://www.themoviedb.org/tv/{id}")),
-        ("tmdb", true) => ("TMDB", format!("https://www.themoviedb.org/movie/{id}")),
-        ("imdb", _) => ("IMDb", format!("https://www.imdb.com/title/{id}/")),
-        ("tvdb", false) => ("TheTVDB", format!("https://www.thetvdb.com/dereferrer/series/{id}")),
-        ("trakt", false) => ("Trakt", format!("https://trakt.tv/shows/{id}")),
-        ("trakt", true) => ("Trakt", format!("https://trakt.tv/movies/{id}")),
-        ("simkl", false) => ("Simkl", format!("https://simkl.com/tv/{id}")),
-        ("simkl", true) => ("Simkl", format!("https://simkl.com/movies/{id}")),
-        _ => return None,
-    })
 }
 
 const KINDS: [&str; 7] = ["Release", "Premiere", "Limited release", "In cinemas", "Digital", "On disc", "On TV"];
@@ -263,7 +249,7 @@ async fn change_season(State(app): State<Arc<App>>, Path((id, number)): Path<(i6
 }
 
 /// What a field for a day and a time says, where the person is.
-fn moment(u: &User, s: &str) -> Res<Option<i64>> {
+pub fn moment(u: &User, s: &str) -> Res<Option<i64>> {
     if s.is_empty() {
         return Ok(None);
     }
@@ -443,13 +429,15 @@ async fn search(State(app): State<Arc<App>>, u: User, Query(w): Query<Words>) ->
             @for t in &found {
                 @let to = format!("/title/{}", t.id);
                 article.card {
-                    a href=(to) hx-get=(to) tabindex="-1" aria-hidden="true" { (poster(app.poster(&t.poster, 168).as_deref(), &t.name)) }
-                    div.in {
-                        a.name href=(to) hx-get=(to) { (t.name) }
-                        span.dim { @if t.movie { "Film" } @else { "Show" } @if let Some(y) = t.year { " · " (y) } }
-                        @if !t.network.is_empty() { span.faint { (t.network) } }
+                    div.pic {
+                        a href=(to) hx-get=(to) tabindex="-1" aria-hidden="true" { img src=(app.poster(&t.poster, 400).unwrap_or_else(|| assets::url("no-poster.webp"))) alt="" loading="lazy" width="200" height="300"; }
+                        span.b.ep { @if t.movie { "Movie" } @else { "Show" } }
+                        (buttons(&u, t.id, 0, marks.of(t.id)))
                     }
-                    (buttons(&u, t.id, 0, marks.of(t.id)))
+                    div.in {
+                        div.head { a.name href=(to) hx-get=(to) { (t.name) } @if let Some(y) = t.year { span { (y) } } }
+                        @if !t.network.is_empty() { span.dim { "📡 " (t.network) } }
+                    }
                 }
             }
         }

@@ -17,10 +17,12 @@ Distrakkl has been rewritten from the ground up. Your shows, history, rankings, 
 ### Distrakt
 - **Write posts your way.** Choose what goes in each post and how a line looks, and share that layout with others.
 - **Long posts are split** to fit Discord's limit.
+- **See where services disagree.** A dot on each show says whether Trakt or Simkl knows it and has the same count.
 - **Your watchlist** at Trakt, Simkl or TMDB can follow what you mark as watching.
 
 ### Ranker
 - **Several lists on a board,** each with tiers of its own that you drag into order.
+- **Pick several at once,** with Shift for a whole row, and drag them together.
 - **Help me rank** finds a title's place with a few questions.
 - **Start from your ratings** at Trakt, Simkl or TMDB.
 

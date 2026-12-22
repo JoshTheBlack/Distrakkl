@@ -230,10 +230,10 @@ fn read(c: &Connection, vault: &Vault, keys: &OldKeys) -> Res<(Batch, Report)> {
 
 fn logos(c: &Connection, b: &mut Batch) -> Res<()> {
     let mut seen = HashSet::new();
-    each(c, "SELECT network, logo_path FROM network_logos WHERE logo_path <> ''", |r| {
+    each(c, "SELECT network, logo_path, light FROM network_logos WHERE logo_path <> ''", |r| {
         let name: String = s(r, "network").chars().take(191).collect();
         if !name.is_empty() && seen.insert(name.clone()) {
-            b.add("logo", vals![name, s(r, "logo_path")]);
+            b.add("logo", vals![name, s(r, "logo_path"), n(r, "light")]);
         }
         Ok(())
     })

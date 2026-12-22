@@ -40,35 +40,91 @@ fn document(title: &str, csrf: &str, body: Html) -> Html {
     html! { (DOCTYPE) html lang="en" { head { (head(title, csrf)) } body { (body) } } }
 }
 
+/// What a page puts in the bar at the top of every page.
+#[derive(Default)]
+pub struct Bar {
+    /// Beside the name of the app: what is being looked at, and the way to what is next to it.
+    pub lead: Html,
+    /// Beside that: ways of looking at it.
+    pub controls: Html,
+    /// At the other side: how much there is.
+    pub count: Html,
+    /// And what can be done here.
+    pub acts: Html,
+}
+
+impl Bar {
+    pub fn titled(title: &str) -> Self {
+        Self { lead: html! { span.here { (title) } }, ..Self::default() }
+    }
+}
+
+/// The previous and next month (or day) around a title.
+pub fn steps(before: &str, title: Html, after: &str, what: &str) -> Html {
+    html! {
+        nav.steps aria-label=(what) {
+            a.step href=(before) rel="prev" aria-label={ "Previous " (what) } title={ "Previous " (what) } { (assets::icon("left")) }
+            (title)
+            a.step href=(after) rel="next" aria-label={ "Next " (what) } title={ "Next " (what) } { (assets::icon("right")) }
+        }
+    }
+}
+
+/// A label in the bar whose emoji stays when there is no room for words.
+pub fn label(emoji: &str, words: &str) -> Html {
+    html! { span aria-hidden="true" { (emoji) } " " span.words { (words) } }
+}
+
 pub fn page(app: &App, u: &User, title: &str, at: At, width: &str, body: Html) -> Html {
+    let bar = Bar::titled(match at {
+        At::Calendar => "Calendar",
+        At::Distrakt => "",
+        At::Ranker => "Rankings",
+        At::Admin => "Admin",
+        At::Account => "Account",
+        At::Elsewhere => "",
+    });
+    page_with(app, u, title, at, width, bar, body)
+}
+
+pub fn page_with(app: &App, u: &User, title: &str, at: At, width: &str, bar: Bar, body: Html) -> Html {
     let here = |a: At| (a == at).then_some("page");
+    let news = u.prefs.news != VERSION;
     document(
         title,
         &u.form_token,
         html! {
             header.top {
-                a.brand href="/" { img src=(assets::url("wordmark.svg")) alt="Distrakkl" height="34"; }
-                nav aria-label="Main" {
-                    a href="/calendar" aria-current=[here(At::Calendar)] { "Calendar" }
-                    a href="/distrakt" aria-current=[here(At::Distrakt)] { "Distrakt" }
-                    a href="/ranker" aria-current=[here(At::Ranker)] { "Ranker" }
+                div.lead {
+                    @if at == At::Distrakt { a.brand.distrakt href="/distrakt" { img src=(assets::url("discord.svg")) alt="" width="33" height="26"; "Distrakt" } }
+                    @else { a.brand href="/" { img src=(assets::url("wordmark.svg")) alt="Distrakkl" width="175" height="34"; } }
+                    (bar.lead)
+                    (bar.controls)
                 }
                 div.end {
-                    form.search action="/search" role="search" {
-                        input type="search" name="q" placeholder="Find a title" aria-label="Find a title" maxlength="100" autocomplete="off" hx-get="/search/quick" hx-trigger="input changed delay:200ms" hx-target="next .lines" hx-sync="this:replace";
-                        ul.lines tabindex="-1" {}
-                    }
+                    span.count { (bar.count) }
+                    button.pill type="button" popovertarget="find" { (label("🔍", "Search")) }
+                    (bar.acts)
                     details.menu {
-                        summary aria-label="Your menu" .unread[u.prefs.news != VERSION] { (avatar(u.picture.as_deref(), &u.name)) }
-                        div {
-                            span.faint { (u.name) }
-                            a href="/account" { "Your account" }
-                            @if u.admin { a href="/admin" { "Administration" } }
-                            a href="/news" { "What's new" @if u.prefs.news != VERSION { " " span.tag.gold { "New" } } }
-                            a href="/api/docs" { "API" }
-                            form method="post" action="/logout" { (csrf(u)) button { "Sign out" } }
+                        summary.pill.unread[news] { (label("☰", "Menu")) }
+                        nav aria-label="Main" {
+                            a href="/account" aria-current=[here(At::Account)] { @if u.picture.is_some() { (avatar(u.picture.as_deref(), &u.name)) " " (u.name) } @else { "👤 Account" } }
+                            a href="/calendar" aria-current=[here(At::Calendar)] { "📅 Calendar" }
+                            a href="/ranker" aria-current=[here(At::Ranker)] { "🏆 Rankings" }
+                            a href="/distrakt" aria-current=[here(At::Distrakt)] { "🧵 Distrakt" }
+                            @if u.admin { a href="/admin" aria-current=[here(At::Admin)] { "🛠️ Admin" } }
+                            a href="/news" { "📜 What's new" @if news { " " span.tag.gold { "New" } } }
+                            a href="/api/docs" { "🔌 API" }
+                            form method="post" action="/logout" { (csrf(u)) button { "🚪 Sign out" } }
                         }
                     }
+                }
+            }
+            div id="find" popover="auto" {
+                form.search action="/search" role="search" {
+                    input type="search" name="q" placeholder="Find a title" aria-label="Find a title" maxlength="100" autocomplete="off" autofocus hx-get="/search/quick" hx-trigger="input changed delay:200ms" hx-target="next .lines" hx-sync="this:replace";
+                    ul.lines tabindex="-1" {}
+                    p.faint { "Titles the calendar already has show up as you type. Press Enter to search everywhere." }
                 }
             }
             @if app.cfg.rehearsal {
@@ -108,7 +164,7 @@ pub fn outside(title: &str, body: Html) -> Html {
 }
 
 /// A page for anyone, with what other sites need to show a preview of it.
-pub fn public(title: &str, about: &str, picture: Option<&str>, address: &str, body: Html) -> Html {
+pub fn public(title: &str, about: &str, picture: Option<&str>, address: &str, bar: Bar, body: Html) -> Html {
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -127,8 +183,11 @@ pub fn public(title: &str, about: &str, picture: Option<&str>, address: &str, bo
                 }
             }
             body {
-                header.top { a.brand href="/" { img src=(assets::url("wordmark.svg")) alt="Distrakkl" height="34"; } }
-                main { (body) }
+                header.top {
+                    div.lead { a.brand href="/" { img src=(assets::url("wordmark.svg")) alt="Distrakkl" width="175" height="34"; } (bar.lead) (bar.controls) }
+                    div.end { span.count { (bar.count) } (bar.acts) }
+                }
+                main.cal { (body) }
                 (credits())
                 dialog id="panel" aria-label="Details" {}
                 div id="notices" role="status" {}

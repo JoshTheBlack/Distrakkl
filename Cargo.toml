@@ -30,5 +30,6 @@ codegen-units = 16
 incremental = true
 
 [profile.quick.package.distrakkl]
-opt-level = 1
+opt-level = 0
 codegen-units = 256
+debug-assertions = true

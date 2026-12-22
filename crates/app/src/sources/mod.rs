@@ -62,7 +62,7 @@ pub async fn ask(pace: &Pace, name: &str, make: impl Fn() -> reqwest::RequestBui
     for attempt in 0..4u32 {
         pace.turn().await;
         let wait = match make().send().await {
-            Ok(r) if r.status().is_success() || r.status() == 404 => return Ok(r),
+            Ok(r) if r.status().is_success() || r.status().is_redirection() || r.status() == 404 => return Ok(r),
             Ok(r) if r.status() == 401 || r.status() == 403 => {
                 return Err(Fail::new(424, format!("{name} refused the app's key or your login."))
                     .detail(format!("{name} answered {}", r.status())));

@@ -3,9 +3,11 @@
 use crate::{
     App,
     auth::User,
+    distrakt::maybe_date,
     error::{Fail, Res},
     ids::{self, now},
-    titles::{marks, unbar},
+    images::{self, Logo},
+    titles::{elsewhere, marks, unbar},
 };
 use distrakkl_rules::{
     day,
@@ -74,8 +76,10 @@ pub struct Ask {
     pub from: i64,
     pub to: i64,
     pub filter: Filter,
-    /// Show what the filter or the person hid as well, marked as such.
+    /// Show what the person hid as well, marked as such.
     pub hidden: bool,
+    /// Show what the filter leaves out as well, saying why.
+    pub left_out: bool,
     /// Only what the person is watching, whatever the filter says.
     pub mine: bool,
     /// Point out what was first listed after this moment.
@@ -84,7 +88,7 @@ pub struct Ask {
 
 impl Ask {
     pub fn new(kind: Kind, from: i64, to: i64, filter: Filter) -> Self {
-        Self { kind, from, to, filter, hidden: false, mine: false, since: None }
+        Self { kind, from, to, filter, hidden: false, left_out: false, mine: false, since: None }
     }
 
     fn mine(&self) -> bool {
@@ -147,8 +151,8 @@ pub struct Card {
     pub services: i64,
     #[serde(skip)]
     pub described: bool,
-    /// The address of the network's logo, if it has one.
-    pub logo: Option<String>,
+    /// The network's logo, if it has one.
+    pub logo: Option<Logo>,
     /// 1 mid-season finale, 2 season finale, 3 the end of the show.
     pub finale: i64,
     /// For a film: how it is released.
@@ -160,9 +164,34 @@ pub struct Card {
     /// First listed after the moment you asked about.
     pub new: bool,
     pub mark: Mark,
+    pub overview: String,
+    /// How far the season it belongs to has got.
+    pub in_season: Option<InSeason>,
+    /// Its page at each service that lists it.
+    pub links: Vec<Link>,
     /// Why the filter leaves it out, when it was asked to be shown anyway.
     #[schema(value_type = Option<String>)]
     pub left_out: Option<Why>,
+}
+
+/// The season an episode belongs to.
+#[derive(Clone, Debug, Default, Serialize, ToSchema)]
+pub struct InSeason {
+    pub episodes: i64,
+    /// The last day an episode of it aired, and the next day one will.
+    #[serde(serialize_with = "maybe_date")]
+    #[schema(value_type = Option<String>)]
+    pub latest: Option<i64>,
+    #[serde(serialize_with = "maybe_date")]
+    #[schema(value_type = Option<String>)]
+    pub next: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct Link {
+    /// Such as trakt.
+    pub service: String,
+    pub address: String,
 }
 
 pub fn as_date<S: serde::Serializer>(d: &i64, s: S) -> Result<S::Ok, S::Error> {
@@ -355,14 +384,15 @@ impl App {
                 // Added up, so that the order doesn't matter.
                 found.version = found.version.wrapping_add(fingerprint(c));
             }
+            if let Some(why) = c.left_out {
+                left.insert(c.title, why);
+                return q.left_out;
+            }
             if c.mark == Mark::Hidden {
                 hid.insert(c.title);
                 return q.hidden;
             }
-            if let Some(why) = c.left_out {
-                left.insert(c.title, why);
-            }
-            c.left_out.is_none() || q.hidden
+            true
         });
         found.hidden = hid.len();
         for why in left.into_values() {
@@ -372,11 +402,53 @@ impl App {
         self.mark_seen(u.id, &m.watched, &mut out).await?;
         let logos = self.logos().await?;
         for c in &mut out {
-            c.picture = self.poster(&c.poster, 168);
+            c.picture = self.poster(&c.poster, 400);
             c.logo = logos.get(&c.network).and_then(|l| self.logo(l));
         }
         found.cards = out;
         Ok(found)
+    }
+
+    /// Adds what is only there to be read: descriptions, how far seasons have got, and links.
+    pub async fn dress(&self, u: &User, cards: &mut [Card]) -> Res<()> {
+        let mut ids: Vec<i64> = cards.iter().map(|c| c.title).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut words: HashMap<i64, String> = HashMap::new();
+        for mut r in self.about("SELECT id, overview FROM title WHERE id IN ({})", &ids).await? {
+            words.insert(r.int(0), r.take(1));
+        }
+        let mut refs: HashMap<i64, Vec<(String, String)>> = HashMap::new();
+        for mut r in self.about("SELECT title, source, ref FROM title_ref WHERE title IN ({}) ORDER BY source DESC, ref", &ids).await? {
+            refs.entry(r.int(0)).or_default().push((r.take(1), r.take(2)));
+        }
+        let mut seasons: HashMap<(i64, i64), InSeason> = HashMap::new();
+        for r in self.about("SELECT title, number, episodes FROM season WHERE title IN ({})", &ids).await? {
+            seasons.entry((r.int(0), r.int(1))).or_default().episodes = r.int(2);
+        }
+        // A day is a number of ours, so it can be written in.
+        let sql = format!(
+            "SELECT title, season, MAX(number), MAX(CASE WHEN day <= {0} THEN day END), MIN(CASE WHEN day > {0} THEN day END) FROM airing WHERE title IN ({{}}) GROUP BY title, season",
+            u.today()
+        );
+        for r in self.about(&sql, &ids).await? {
+            let s = seasons.entry((r.int(0), r.int(1))).or_default();
+            s.episodes = s.episodes.max(r.int(2));
+            (s.latest, s.next) = (r.opt_int(3), r.opt_int(4));
+        }
+        for c in cards {
+            c.overview = words.get(&c.title).cloned().unwrap_or_default();
+            c.in_season = seasons.get(&(c.title, c.season)).filter(|_| !c.movie).cloned();
+            let refs = refs.get(&c.title).map_or(&[][..], |r| r);
+            for service in ["tmdb", "trakt", "simkl"] {
+                // Some titles have two numbers at one service. One link to it is enough.
+                let id = refs.iter().find(|r| r.0 == service);
+                if let Some((_, address)) = id.and_then(|r| elsewhere(service, c.movie, &r.1)) {
+                    c.links.push(Link { service: service.into(), address });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Notes which cards show only what someone has seen.
@@ -535,15 +607,16 @@ impl App {
         Ok(self.db.upsert_many("tally", &key, &["person", "kind", "month", "day", "titles", "at"], vec![row]).await?)
     }
 
-    /// The logo of each network, as TMDB names its file.
-    pub async fn logos(&self) -> Res<Arc<HashMap<String, String>>> {
+    /// The logo of each network.
+    pub async fn logos(&self) -> Res<Arc<HashMap<String, images::Mark>>> {
         let known = || self.logos.lock().unwrap_or_else(|e| e.into_inner());
         let (read, all) = known().clone();
         if now() - read < 600 && !all.is_empty() {
             return Ok(all);
         }
-        let rows = self.db.rows("SELECT network, path FROM logo", &[]).await?;
-        let all: Arc<HashMap<_, _>> = Arc::new(rows.into_iter().map(|mut r| (r.take(0), r.take(1))).collect());
+        let rows = self.db.rows("SELECT network, path, light FROM logo", &[]).await?;
+        let all: Arc<HashMap<_, _>> =
+            Arc::new(rows.into_iter().map(|mut r| (r.take(0), images::Mark { path: r.take(1), light: r.opt_int(2) == Some(1) })).collect());
         *known() = (now(), all.clone());
         Ok(all)
     }
