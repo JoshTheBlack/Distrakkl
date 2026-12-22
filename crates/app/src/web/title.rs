@@ -10,6 +10,7 @@ use crate::{
     auth::{Posted, User, encode},
     distrakt::{Details, SeasonDetails},
     error::{Fail, Res},
+    libraries::Kind,
 };
 use axum::{
     Router,
@@ -27,6 +28,7 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/title/{id}", get(show))
         .route("/title/{id}/more", get(more))
+        .route("/title/{id}/servers", get(servers).post(send_to))
         .route("/title/{id}/season/{number}", get(one_season))
         .route("/search", get(search))
         .route("/seen", post(seen))
@@ -118,6 +120,7 @@ pub fn panel(u: &User, d: &Details, over: bool, member: bool) -> Html {
             @if !home.is_empty() {
                 ul.lines { @for r in &home { li { span.grow { (KINDS.get(r.kind as usize).copied().unwrap_or("Release")) @if !r.region.is_empty() { span.faint { " " (r.region.to_uppercase()) } } } (date(r.day)) } } }
             }
+            @if member { div hx-get={ "/title/" (t.id) "/servers" } hx-trigger="load" hx-swap="outerHTML" {} }
             @if member { div hx-get={ "/title/" (t.id) "/more" } hx-trigger="load" hx-swap="outerHTML" {} }
             @for s in d.seasons.iter().rev() { (season(u, d, s, Some(s.number) == open, member)) }
         }
@@ -183,6 +186,35 @@ async fn one_season(State(app): State<Arc<App>>, u: User, Path((id, number)): Pa
     let d = app.details(&u, id).await?;
     let s = d.seasons.iter().find(|s| s.number == number).ok_or_else(|| Fail::missing("season"))?;
     Ok(season(&u, &d, s, true, true))
+}
+
+/// Which of the person's own servers could take this title. Asked for after the panel is open,
+/// because a server at home may be asleep.
+async fn servers(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>) -> Res<Html> {
+    let all = app.standings(&u, id).await?;
+    let to = format!("/title/{id}/servers");
+    Ok(html! {
+        @if !all.is_empty() {
+            div.row {
+                @for s in &all {
+                    @match s.there {
+                        Some(true) => span.tag.green { "On " (s.kind.label()) },
+                        None => span.tag { (s.kind.label()) " isn't answering" },
+                        Some(false) => form method="post" action=(to) hx-post=(to) hx-swap="outerHTML" {
+                            (csrf(&u))
+                            input type="hidden" name="kind" value=(s.kind.name());
+                            button.small { @if s.kind == Kind::Seerr { "Ask Seerr for it" } @else { "Add to " (s.kind.label()) } }
+                        },
+                    }
+                }
+            }
+        }
+    })
+}
+
+async fn send_to(State(app): State<Arc<App>>, Path(id): Path<i64>, p: Posted) -> Res<Response> {
+    let said = app.send_to(&p.user, Kind::parse(p.form.get("kind"))?, id).await?;
+    Ok(if p.part { html! { span.good { (said) } }.into_response() } else { p.done() })
 }
 
 /// Cast and videos: nice to have, not kept, and fetched after the panel is already open.

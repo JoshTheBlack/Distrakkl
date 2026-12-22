@@ -5,7 +5,11 @@ pub mod simkl;
 pub mod tmdb;
 pub mod trakt;
 
-use crate::error::{Fail, Res};
+use crate::{
+    App,
+    error::{Fail, Res},
+    ids::now,
+};
 use serde_json::Value;
 use std::{sync::Mutex, time::Duration};
 use tokio::time::Instant;
@@ -92,6 +96,27 @@ pub async fn json(r: reqwest::Response, name: &str) -> Res<Value> {
 }
 
 /// Text from a field, or nothing.
+impl App {
+    /// Tries each service that is set up.
+    pub async fn test_sources(&self) -> Vec<(&'static str, Res<String>)> {
+        let mut out = vec![];
+        if self.setting("tmdb_api_key").is_some() {
+            out.push(("TMDB", self.tmdb("configuration", &[]).await.map(|_| "The key works.".into())));
+        }
+        if self.setting("trakt_client_id").is_some() {
+            out.push(("Trakt", self.trakt("genres/shows", &[], None).await.map(|_| "The client ID works.".into())));
+        }
+        let month = distrakkl_rules::day::month_of(now().div_euclid(86_400));
+        out.push((
+            "Simkl's calendar",
+            self.simkl_file(month, "tv")
+                .await
+                .map(|f| if f.is_some() { "It answers." } else { "It answers, without a file for this month." }.into()),
+        ));
+        out
+    }
+}
+
 pub fn s(v: &Value) -> String {
     match v {
         Value::String(s) => s.trim().to_string(),

@@ -7,7 +7,7 @@
 //! a later start empties the tables and begins again, so a half-finished import is never used.
 
 use crate::{
-    crypto::{self, Vault},
+    crypto::Vault,
     facts::{home_zone, only_a_day, source, status},
     ids, passkey,
 };
@@ -474,20 +474,32 @@ fn people(c: &Connection, b: &mut Batch, report: &mut Report, vault: &Vault, key
         Ok(())
     })?;
     shares(c, b)?;
-    let plain = ["trakt_client_id", "simkl_client_id", "sonarr_url", "radarr_url", "seer_url"];
+    // What each setting was called, and what it is called now.
+    let plain = [
+        ("trakt_client_id", "trakt_client_id"),
+        ("simkl_client_id", "simkl_client_id"),
+        ("sonarr_url", "sonarr_url"),
+        ("sonarr_quality_profile_id", "sonarr_profile"),
+        ("sonarr_root_folder", "sonarr_folder"),
+        ("radarr_url", "radarr_url"),
+        ("radarr_quality_profile_id", "radarr_profile"),
+        ("radarr_root_folder", "radarr_folder"),
+        ("seer_url", "seer_url"),
+    ];
+    let mut keep = |name: &str, value: String| {
+        if let Some((_, now)) = plain.iter().find(|p| p.0 == name)
+            && !["", "0", "null"].contains(&value.as_str())
+        {
+            b.add("setting", vals![*now, value]);
+        }
+    };
     each(c, "SELECT name, value FROM app_settings", |r| {
         let (name, value) = (s(r, "name"), s(r, "value"));
-        if plain.contains(&name.as_str()) && !value.is_empty() {
-            b.add("setting", vals![name, value]);
-        }
         // Older releases kept every setting in one row of JSON.
-        if let Ok(Value::Object(all)) = serde_json::from_str::<Value>(&s(r, "value")) {
-            for name in plain {
-                if let Some(v) = all.get(name).and_then(Value::as_str).filter(|v| !v.is_empty()) {
-                    b.add("setting", vals![name, v]);
-                }
-            }
+        if let Ok(Value::Object(all)) = serde_json::from_str::<Value>(&value) {
+            all.iter().for_each(|(n, v)| keep(n, v.as_str().map_or_else(|| v.to_string(), String::from)));
         }
+        keep(&name, value);
         Ok(())
     })?;
     each(c, "SELECT name, value FROM app_secrets", |r| {

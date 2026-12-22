@@ -25,6 +25,7 @@ const JOBS: &[(&str, i64)] = &[
     ("TMDB changes", 12 * HOUR),
     ("TMDB calendar", 24 * HOUR),
     ("TMDB details", 10 * 60),
+    ("Email", 60),
     ("Tidying up", 24 * HOUR),
 ];
 
@@ -36,15 +37,21 @@ fn today() -> i64 {
 }
 
 impl App {
+    /// Fetching can take minutes, and mail shouldn't wait for it, so the two go on side by side.
     pub async fn run_jobs(self: Arc<Self>) {
-        for (name, _) in JOBS {
+        let (mail, rest): (Vec<_>, Vec<_>) = JOBS.iter().partition(|j| j.0 == "Email");
+        tokio::join!(self.clone().run_lane(mail), self.run_lane(rest));
+    }
+
+    async fn run_lane(self: Arc<Self>, jobs: Vec<&(&'static str, i64)>) {
+        for (name, _) in &jobs {
             let sql = "INSERT INTO job (name, due, ran, failed, note) SELECT ?, 0, 0, 0, '' FROM (SELECT 1 AS one) AS x WHERE NOT EXISTS (SELECT 1 FROM job WHERE name = ?)";
             if let Err(e) = self.db.run(Stmt::new(sql, vals![*name, *name])).await {
                 tracing::error!("the job list couldn't be written: {e}");
             }
         }
         loop {
-            for (name, every) in JOBS {
+            for (name, every) in &jobs {
                 let due = self.db.count("SELECT COUNT(*) FROM job WHERE name = ? AND due <= ?", &vals![*name, now()]).await;
                 if due.unwrap_or(0) == 0 {
                     continue;
@@ -79,7 +86,7 @@ impl App {
         if self.db.run(Stmt::new("UPDATE job SET due = 0 WHERE name = ?", vals![name])).await? == 0 && !JOBS.iter().any(|j| j.0 == name) {
             return Err(Fail::missing("job"));
         }
-        self.wake.notify_one();
+        self.wake.notify_waiters();
         Ok(())
     }
 
@@ -90,6 +97,7 @@ impl App {
             "TMDB changes" => self.tmdb_changed().await,
             "TMDB calendar" => self.tmdb_calendar().await,
             "TMDB details" => self.describe_some(600).await,
+            "Email" => self.send_queued().await,
             _ => self.tidy().await,
         }
     }
@@ -206,7 +214,7 @@ impl App {
                 new += self.store(&fresh, false).await?.iter().flatten().count();
             }
         }
-        self.wake.notify_one();
+        self.wake.notify_waiters();
         Ok(format!("Found {new} new titles"))
     }
 
@@ -268,6 +276,7 @@ impl App {
             Stmt::new("DELETE FROM board_item WHERE removed < ?", vals![now() - 30 * 86_400]),
         ];
         let moved: i64 = self.note("moved").await?.and_then(|v| v.parse().ok()).unwrap_or(i64::MAX);
+        self.remind_if_due(moved.saturating_add(PASSWORD_LIFE)).await?;
         if now().saturating_sub(moved) > PASSWORD_LIFE {
             steps.push(Stmt::new("UPDATE person SET old_password = NULL WHERE old_password IS NOT NULL", vals![]));
         }

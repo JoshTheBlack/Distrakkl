@@ -28,6 +28,9 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/admin/activity", get(activity))
         .route("/admin/people", get(people))
         .route("/admin/people/{id}", get(person).post(change_person))
+        .route("/admin/jobs/run", post(run_job))
+        .route("/admin/test/{page}", post(test))
+        .route("/admin/switch", post(mail_unswitched))
         .route("/admin/link", post(link))
         .route("/admin/invite", post(invite))
         .route("/admin/invite/cancel", post(cancel_invite))
@@ -177,6 +180,17 @@ async fn people(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
                 }
             }
         }
+        @let old: Vec<_> = all.iter().filter(|p| p.not_switched).collect();
+        @if !old.is_empty() {
+            section.panel.stack {
+                h2 { "Still using an old password" }
+                p { "Passwords from the previous version work once, to set up a new way of signing in, and are deleted after 90 days. " (old.len()) " still to go." }
+                @let reachable = old.iter().filter(|p| p.email.is_some()).count();
+                @if reachable < old.len() { p.dim { "The previous version kept no email addresses. Open each person below to fill theirs in." } }
+                @if !app.sends_mail() { p.dim { "With email set up, they can all be sent a one-time link, and reminders before the end. " a href="/admin/settings/email" { "Set up email" } } }
+                @else if reachable > 0 { (ask(&u, "/admin/switch", &[], &format!("Email a link to {reachable}"), &format!("Each gets a one-time link of their own at: {}.", old.iter().filter_map(|p| Some(format!("{} ({})", p.name, p.email.as_deref()?))).collect::<Vec<_>>().join(", ")), "Send them")) }
+            }
+        }
         section.panel.stack {
             h2 { "Add someone" }
             @if app.cfg.invites.is_some() {
@@ -201,7 +215,10 @@ async fn people(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
 async fn person(State(app): State<Arc<App>>, Admin(u): Admin, Path(id): Path<i64>) -> Res<Html> {
     let p = app.people().await?.into_iter().find(|p| p.id == id).ok_or_else(|| Fail::missing("person"))?;
     let to = format!("/admin/people/{id}");
-    let links = app.db.rows("SELECT service, name, synced FROM link WHERE person = ? ORDER BY service", &vals![id]).await?;
+    let links = app
+        .db
+        .rows("SELECT service, name, synced FROM link WHERE person = ? AND service IN ('trakt', 'simkl') ORDER BY service", &vals![id])
+        .await?;
     let grouped = app.cfg.oidc.as_ref().and_then(|o| o.admin_group.as_deref());
     let body = html! {
         p { a href="/admin/people" { "← People" } }
@@ -222,6 +239,7 @@ async fn person(State(app): State<Arc<App>>, Admin(u): Admin, Path(id): Path<i64
                 @if p.not_switched { p { "Still has a password from the old version. A one-time link lets them switch without it." } }
                 @else if !p.can_sign_in { p.bad { "They have no way to sign in. Send them a one-time link." } }
                 (act(&u, "/admin/link", &[("person", &id.to_string())], "", "Make a one-time link"))
+                @if app.sends_mail() && p.email.is_some() { (act(&u, "/admin/link", &[("person", &id.to_string()), ("mail", "yes")], "", "Email them a one-time link")) }
                 @if let Some(g) = grouped { p.faint { "Administrators are the members of the group \"" (g) "\" at the sign-in provider." } }
                 @else if p.admin { (act(&u, &to, &[("do", "demote")], "", "Stop being an administrator")) }
                 @else { (act(&u, &to, &[("do", "promote")], "", "Make an administrator")) }
@@ -257,6 +275,11 @@ async fn change_person(State(app): State<Arc<App>>, Path(id): Path<i64>, p: Post
 
 async fn link(State(app): State<Arc<App>>, p: Posted) -> Res<Html> {
     let person = if p.form.has("person") { Some(p.form.number("person")?) } else { None };
+    if let Some(id) = person.filter(|_| p.form.has("mail")) {
+        let to = app.mail_link(&p.user, id).await?;
+        let body = html! { p { "A one-time link is on its way to " (to) ". It works once, for a week." } p { a.btn href={ "/admin/people/" (id) } { "Done" } } };
+        return Ok(frame(&app, &p.user, "/admin/people", "Link sent", body));
+    }
     let link = app.sign_in_link(&p.user, person, p.form.get("name")).await?;
     let body = html! {
         (once("One-time link", &link, "Send it to that person only: whoever opens it first can use the account. It works once, for a week."))
@@ -338,6 +361,52 @@ async fn save_settings(State(app): State<Arc<App>>, Path(which): Path<String>, p
     }
     app.save_settings(&p.user.name, &values).await?;
     Ok(p.done())
+}
+
+async fn run_job(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
+    let p = p.admin()?;
+    app.run_soon(p.form.get("name")).await?;
+    Ok(p.done())
+}
+
+/// Tries out what is saved on a settings page, and says what came of each part.
+async fn test(State(app): State<Arc<App>>, Path(which): Path<String>, p: Posted) -> Res<Html> {
+    let p = p.admin()?;
+    let mut results: Vec<(&str, Res<String>)> = vec![];
+    match which.as_str() {
+        "email" => results.push(("Email", app.test_mail(&p.user).await)),
+        "titles" => results = app.test_sources().await,
+        "libraries" => {
+            for kind in crate::libraries::Kind::ALL {
+                if let Some(r) = app.test_shared(kind).await {
+                    let say = |c: crate::libraries::Choices| {
+                        let have = |what: &str, all: &[String]| {
+                            if all.is_empty() { String::new() } else { format!(" {what}: {}.", all.join(", ")) }
+                        };
+                        format!("Version {} answers.{}{}", c.version, have("Quality profiles", &c.profiles), have("Folders", &c.folders))
+                    };
+                    results.push((kind.label(), r.map(say)));
+                }
+            }
+        }
+        _ => return Err(Fail::missing("page")),
+    }
+    let back = format!("/admin/settings/{which}");
+    let body = html! {
+        section.panel.stack {
+            @if results.is_empty() { p { "Nothing is filled in yet." } }
+            ul.lines { @for (name, r) in &results { li { b { (name) } @match r { Ok(t) => span.grow.good { (t) }, Err(f) => span.grow.bad { (f.message) } } } } }
+        }
+        p { a.btn href=(back) { "Back to the settings" } }
+    };
+    results.iter().filter_map(|r| r.1.as_ref().err()).for_each(Fail::log);
+    Ok(frame(&app, &p.user, &back, "Test", body))
+}
+
+async fn mail_unswitched(State(app): State<Arc<App>>, p: Posted) -> Res<Html> {
+    let n = app.mail_unswitched(&p.user).await?;
+    let body = html! { p { "An email with a one-time link is on its way to " (n) @if n == 1 { " person." } @else { " people." } } p { a.btn href="/admin/people" { "Done" } } };
+    Ok(frame(&app, &p.user, "/admin/people", "Emails sent", body))
 }
 
 async fn view_as(State(app): State<Arc<App>>, headers: HeaderMap, p: Posted) -> Res<Response> {

@@ -5,6 +5,7 @@ use crate::{
     App,
     auth::{Posted, User, check_csrf, cookie},
     error::{Fail, Res},
+    libraries::{Kind, Server},
     links::Service,
 };
 use axum::{
@@ -33,6 +34,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/account/links", get(links))
         .route("/account/links/start", get(start_link))
         .route("/account/links/do", post(change_link))
+        .route("/account/servers", get(servers).post(change_server))
         .route("/auth/{service}/callback", get(finish_link))
         .route("/pictures/{name}", get(serve_picture))
 }
@@ -102,6 +104,8 @@ async fn show(State(app): State<Arc<App>>, u: User) -> Res<Html> {
                 h2 { "Your other accounts" }
                 p.dim { "Trakt and Simkl, so that Distrakt knows what you've watched." }
                 p { a.btn href="/account/links" { "Linked accounts" } }
+                p.dim { "Your own Sonarr, Radarr and Seerr, for adding titles from here." }
+                p { a.btn href="/account/servers" { "Your servers" } }
             }
             section.panel.stack {
                 h2 { "API keys" }
@@ -281,6 +285,50 @@ async fn change_link(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
         "unlink" => app.unlink(&p.user, s, false).await?,
         "forget" => app.unlink(&p.user, s, true).await?,
         _ => return Err(Fail::bad("That can't be done here.")),
+    }
+    Ok(p.done())
+}
+
+// ---- Their own servers ----
+
+async fn servers(State(app): State<Arc<App>>, u: User) -> Res<Html> {
+    let own = app.own_servers(&u).await?;
+    let body = html! {
+        h1 { "Your servers" }
+        p { "Connect a Sonarr, Radarr or Seerr of your own, and every title gets a button to add it there. The address has to be one that can be reached from the internet, unless an administrator has approved it." }
+        @if u.admin { p.dim { "The ones shared by administrators are under " a href="/admin/settings/libraries" { "Administration" } ". One you connect here is used instead of it, for you alone." } }
+        @for kind in Kind::ALL {
+            @let now = own.iter().find(|o| o.kind == kind);
+            section.panel.stack {
+                h2 { (kind.label()) }
+                form.stack method="post" action="/account/servers" {
+                    (csrf(&u))
+                    input type="hidden" name="kind" value=(kind.name());
+                    label { "Address" input type="url" name="url" value=[now.map(|o| &o.url)] placeholder={ "https://" (kind.name()) ".example.com" } required; }
+                    label { "Key" input type="password" name="key" autocomplete="off" required[now.is_none()] placeholder=(if now.is_some() { "Saved. Leave empty to keep it" } else { "Under Settings, General" }); }
+                    @if kind != Kind::Seerr {
+                        div.row {
+                            label.grow { "Quality profile" input name="profile" value=[now.map(|o| &o.profile)] placeholder="The first one"; }
+                            label.grow { "Folder" input name="folder" value=[now.map(|o| &o.folder)] placeholder="The first one"; }
+                        }
+                    }
+                    p { button.main { @if now.is_some() { "Save" } @else { "Connect" } } }
+                }
+                @if now.is_some() { (act(&u, "/account/servers", &[("kind", kind.name()), ("do", "remove")], "small risky", "Disconnect")) }
+            }
+        }
+    };
+    Ok(page(&app, &u, "Your servers", At::Account, "narrow stack", body))
+}
+
+async fn change_server(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
+    let f = &p.form;
+    let kind = Kind::parse(f.get("kind"))?;
+    if f.get("do") == "remove" {
+        app.remove_server(&p.user, kind).await?;
+    } else {
+        let get = |n: &str| f.get(n).to_string();
+        app.save_server(&p.user, kind, Server { url: get("url"), key: get("key"), profile: get("profile"), folder: get("folder") }).await?;
     }
     Ok(p.done())
 }
