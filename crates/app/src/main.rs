@@ -4,6 +4,7 @@ mod calendar;
 mod config;
 mod crypto;
 mod distrakt;
+mod drawing;
 mod error;
 mod facts;
 mod feeds;
@@ -19,6 +20,7 @@ mod net;
 mod passkey;
 mod people;
 mod pictures;
+mod ranker;
 mod settings;
 mod shares;
 mod sources;
@@ -65,6 +67,8 @@ pub struct App {
     pub renewing: Mutex<()>,
     /// Simkl wants one request at a time.
     pub simkl_turn: Mutex<()>,
+    /// One ranking is drawn at a time.
+    pub drawing: Mutex<()>,
     /// Whose history is being read right now, and from where.
     pub busy: SyncMutex<HashSet<(i64, links::Service)>>,
     provider: Mutex<Option<auth::Provider>>,
@@ -183,6 +187,7 @@ async fn run() -> Result<(), String> {
         wake: Default::default(),
         renewing: Default::default(),
         simkl_turn: Default::default(),
+        drawing: Default::default(),
         busy: Default::default(),
         provider: Default::default(),
         recheck: Default::default(),

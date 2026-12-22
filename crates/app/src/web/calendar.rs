@@ -239,7 +239,7 @@ fn chips(name: &str, sign: &str, chosen: &BTreeSet<String>, list: &[(String, Str
     }
 }
 
-fn group(title: &str, name: &str, r: &Rule, list: &[(String, String)]) -> Html {
+pub fn group(title: &str, name: &str, r: &Rule, list: &[(String, String)]) -> Html {
     let n = r.only.len() + r.never.len();
     html! {
         details.panel {
@@ -254,11 +254,11 @@ fn group(title: &str, name: &str, r: &Rule, list: &[(String, String)]) -> Html {
     }
 }
 
-fn words(list: &[(&str, &str)]) -> Vec<(String, String)> {
+pub fn words(list: &[(&str, &str)]) -> Vec<(String, String)> {
     list.iter().map(|(c, w)| (c.to_string(), w.to_string())).collect()
 }
 
-fn genre_words() -> Vec<(String, String)> {
+pub fn genre_words() -> Vec<(String, String)> {
     names::GENRES.iter().map(|g| (g.to_string(), names::genre(g))).collect()
 }
 

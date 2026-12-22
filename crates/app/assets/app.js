@@ -15,17 +15,34 @@
   };
 
   // --- parts of pages ---
+  // A page that is changed in place carries its version once, and every form in it sends the same.
+  const version = () => $('[data-version]')?.dataset.version;
   document.addEventListener('htmx:configRequest', e => { e.detail.headers['X-CSRF'] = csrf(); });
+  document.addEventListener('version', e => {
+    $('[data-version]').dataset.version = e.detail.value;
+    all('[name=version]').forEach(i => { i.value = e.detail.value; });
+  });
   document.addEventListener('htmx:afterSwap', e => {
     const d = e.target.closest?.('dialog');
     if (d && !d.open) d.showModal();
   });
   document.addEventListener('htmx:load', e => ready(e.target));
+  // Swapping the board leaves its pool scrolled to where it was.
+  let scrolled = 0;
+  document.addEventListener('htmx:beforeSwap', () => { scrolled = $('.pool')?.scrollTop ?? 0; });
+  document.addEventListener('htmx:afterSettle', () => { const p = $('.pool'); if (p) p.scrollTop = scrolled; });
+  document.addEventListener('keydown', e => {
+    if (e.target.closest('input, select, textarea, dialog') || $('dialog[open]') || e.ctrlKey || e.metaKey || e.altKey) return;
+    const b = $(`[data-key="${CSS.escape(e.key)}"]`);
+    if (b) { e.preventDefault(); b.click(); }
+  });
+  let undo;
   document.addEventListener('htmx:responseError', e => {
+    undo?.();
     const page = new DOMParser().parseFromString(e.detail.xhr.responseText, 'text/html');
     say($('[data-message]', page)?.textContent || 'That didn’t work. Please try again.', true);
   });
-  document.addEventListener('htmx:sendError', () => say('The server can’t be reached.', true));
+  document.addEventListener('htmx:sendError', () => { undo?.(); say('The server can’t be reached.', true); });
   document.addEventListener('say', e => say(e.detail.value ?? e.detail));
 
   document.addEventListener('click', async e => {
@@ -84,8 +101,9 @@
   };
 
   // --- dragging ---
-  // A list with data-sort sends its new order through the form it is in. The buttons in that form
-  // do the same without dragging.
+  // The page already shows the new order, so the server only confirms it. Moves are sent one after
+  // another, each with the version the last one led to. One that fails is taken back.
+  let turn = Promise.resolve();
   const ready = root => {
     all('[data-zone]', root).forEach(i => { if (!i.value || i.value === 'UTC') i.value = Intl.DateTimeFormat().resolvedOptions().timeZone; });
     if (!window.Sortable) return;
@@ -100,8 +118,14 @@
         delayOnTouchOnly: true,
         onEnd: e => {
           if (e.from === e.to && e.oldDraggableIndex === e.newDraggableIndex) return;
-          const values = { id: e.item.dataset.id, to: e.to.dataset.sort, position: e.newDraggableIndex, version: $('[data-version]')?.dataset.version ?? '' };
-          htmx.ajax('POST', el.dataset.url, { values, target: el.dataset.target || 'body', swap: 'outerHTML' });
+          const { item, from, to, oldDraggableIndex: old, newDraggableIndex: position } = e;
+          const back = [...from.children].filter(c => c !== item && c.matches('[data-id]'))[old] ?? null;
+          turn = turn.then(async () => {
+            undo = () => from.insertBefore(item, back);
+            const values = { id: item.dataset.id, to: to.dataset.sort, position, version: version() };
+            await htmx.ajax('POST', el.dataset.url, { values, target: 'body', swap: 'none' });
+            undo = null;
+          });
         },
       });
     });

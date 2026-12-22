@@ -1,0 +1,808 @@
+//! Ranking: boards, each with one or more lists of tiers, and a pool of titles still to be ranked.
+//!
+//! A title is on a board once: in the pool, or in one tier of one list. Every change names the
+//! version of the board it was made against, so two open tabs can't overwrite each other.
+
+use crate::{
+    App,
+    auth::User,
+    error::{Fail, Res},
+    ids::{self, now},
+};
+use distrakkl_rules::{
+    filter::{Facts, Filter},
+    place::{Answer, Range, Step},
+    text::sort_key,
+};
+use distrakkl_store::{Stmt, Val, vals};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use utoipa::ToSchema;
+
+/// The most titles on one board.
+pub const MOST: usize = 2_000;
+
+const TIERS: [(&str, &str); 6] =
+    [("S", "#ff7f7f"), ("A", "#ffbf7f"), ("B", "#ffdf7f"), ("C", "#bfff7f"), ("D", "#7fdfff"), ("F", "#bf9fff")];
+
+/// Which titles of the pool a list offers. It never changes what is already ranked.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct Rules {
+    /// Only films, or only shows.
+    pub movie: Option<bool>,
+    /// Written as in a calendar's address, such as `drama,-crime`.
+    pub genre: String,
+    pub language: String,
+    pub country: String,
+    pub network: String,
+    pub from_year: Option<i64>,
+    pub to_year: Option<i64>,
+    /// Words that have to be in the title.
+    pub words: String,
+}
+
+impl Rules {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn filter(&self) -> Filter {
+        Filter::parse([
+            ("genre", self.genre.as_str()),
+            ("language", &self.language),
+            ("country", &self.country),
+            ("network", &self.network),
+        ])
+    }
+
+    /// The items these rules let through, in the same order.
+    pub fn pick<'a>(&self, items: impl IntoIterator<Item = &'a Item>) -> Vec<&'a Item> {
+        let (f, words) = (self.filter(), sort_key(&self.words));
+        let years = self.from_year.is_some() || self.to_year.is_some();
+        items
+            .into_iter()
+            .filter(|i| self.movie.is_none_or(|m| m == i.movie))
+            .filter(|i| !years || i.year.is_some_and(|y| self.from_year.is_none_or(|a| y >= a) && self.to_year.is_none_or(|b| y <= b)))
+            .filter(|i| words.is_empty() || sort_key(&i.name).contains(&words))
+            .filter(|i| {
+                let network = i.network.to_lowercase();
+                f.hides(&Facts {
+                    genres: &i.genres,
+                    language: &i.language,
+                    country: &i.country,
+                    network: &network,
+                    status: "",
+                    poster: true,
+                })
+                .is_none()
+            })
+            .collect()
+    }
+}
+
+/// Something to rank: a show, one season of it, or a film.
+#[derive(Clone, Debug, Default, Serialize, ToSchema)]
+pub struct Item {
+    pub title: i64,
+    /// 0 for a whole show or a film.
+    pub season: i64,
+    pub name: String,
+    pub movie: bool,
+    pub year: Option<i64>,
+    #[serde(skip)]
+    pub poster: String,
+    #[serde(skip)]
+    pub genres: String,
+    #[serde(skip)]
+    pub language: String,
+    #[serde(skip)]
+    pub country: String,
+    #[serde(skip)]
+    pub network: String,
+    #[serde(skip)]
+    pub tier: Option<i64>,
+    #[serde(skip)]
+    pub position: i64,
+}
+
+impl Item {
+    pub fn dated(&self) -> String {
+        self.year.map_or(self.name.clone(), |y| format!("{} ({y})", self.name))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct Tier {
+    pub id: i64,
+    pub name: String,
+    pub colour: String,
+    /// Best first.
+    pub items: Vec<Item>,
+}
+
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct List {
+    pub id: i64,
+    pub name: String,
+    pub rules: Rules,
+    /// Best first.
+    pub tiers: Vec<Tier>,
+}
+
+impl List {
+    /// Everything ranked in this list, best first.
+    pub fn ranked(&self) -> Vec<&Item> {
+        self.tiers.iter().flat_map(|t| &t.items).collect()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct Board {
+    pub id: i64,
+    pub name: String,
+    /// Send this with a change to be told if the board changed in the meantime.
+    pub version: i64,
+    pub lists: Vec<List>,
+    /// Not ranked yet.
+    pub pool: Vec<Item>,
+}
+
+impl Board {
+    pub fn count(&self) -> usize {
+        self.pool.len() + self.lists.iter().map(|l| l.ranked().len()).sum::<usize>()
+    }
+
+    pub fn list(&self, id: i64) -> Option<&List> {
+        self.lists.iter().find(|l| l.id == id).or(self.lists.first())
+    }
+
+    /// The pool, then every list from the best.
+    pub fn items(&self) -> impl Iterator<Item = &Item> {
+        self.pool.iter().chain(self.lists.iter().flat_map(|l| l.tiers.iter().flat_map(|t| &t.items)))
+    }
+
+    pub fn item(&self, title: i64, season: i64) -> Option<&Item> {
+        self.items().find(|i| (i.title, i.season) == (title, season))
+    }
+
+    /// Where a title is ranked: its place counted from the best, and the tier.
+    pub fn standing(&self, title: i64, season: i64) -> Option<(usize, &Tier)> {
+        self.lists.iter().find_map(|l| {
+            let mut all = l.tiers.iter().flat_map(|t| t.items.iter().map(move |i| (i, t))).enumerate();
+            all.find(|(_, (i, _))| (i.title, i.season) == (title, season)).map(|(n, (_, t))| (n + 1, t))
+        })
+    }
+
+    /// The board as text for a post or a note.
+    pub fn markdown(&self) -> String {
+        let plain = |s: &str| {
+            let special = |c: char| "\\`*_[]<>#|~".contains(c);
+            s.chars().flat_map(|c| special(c).then_some('\\').into_iter().chain([c])).collect::<String>()
+        };
+        let mut out = format!("# {}\n", plain(&self.name));
+        for l in &self.lists {
+            out += &format!("\n## {}\n", plain(&l.name));
+            let mut n = 0;
+            for t in l.tiers.iter().filter(|t| !t.items.is_empty()) {
+                out += &format!("\n### {}\n\n", plain(&t.name));
+                for i in &t.items {
+                    n += 1;
+                    out += &format!("{n}. {}\n", plain(&i.dated()));
+                }
+            }
+        }
+        out
+    }
+
+    fn tier(&self, id: i64) -> Res<(&List, &Tier)> {
+        self.lists.iter().find_map(|l| Some((l, l.tiers.iter().find(|t| t.id == id)?))).ok_or_else(|| Fail::missing("tier"))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct BoardName {
+    pub id: i64,
+    pub name: String,
+    pub titles: i64,
+}
+
+/// Something on a board that was taken off and can still be put back.
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct Removed {
+    pub item: Item,
+    pub at: i64,
+}
+
+/// Something someone has seen and could rank.
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct Seen {
+    pub item: Item,
+    pub last_seen: i64,
+    pub finished: bool,
+}
+
+/// Where the questions about one title have got to.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct Question {
+    pub item: Item,
+    /// The title to compare it with. None when its place is found.
+    pub against: Option<Item>,
+    pub low: usize,
+    pub high: usize,
+    /// The most questions still to come.
+    pub left: u32,
+}
+
+const ITEM: &str = "i.title, i.season, t.name, t.movie, t.year, COALESCE(NULLIF(s.poster, ''), t.poster), t.genres, t.language, t.country, t.network, i.tier, i.position";
+const FROM: &str =
+    "FROM board_item i JOIN title t ON t.id = i.title LEFT JOIN season s ON s.title = i.title AND s.number = i.season AND i.season > 0";
+
+fn item(r: &distrakkl_store::Row) -> Item {
+    let season = r.int(1);
+    let name = r.text(2);
+    Item {
+        title: r.int(0),
+        season,
+        name: if season > 0 { format!("{name} S{season:02}") } else { name.into() },
+        movie: r.flag(3),
+        year: r.opt_int(4),
+        poster: r.text(5).into(),
+        genres: r.text(6).into(),
+        language: r.text(7).into(),
+        country: r.text(8).into(),
+        network: r.text(9).into(),
+        tier: r.opt_int(10),
+        position: r.int(11),
+    }
+}
+
+fn name(s: &str) -> Res<String> {
+    let s: String = s.trim().chars().filter(|c| !c.is_control()).take(80).collect();
+    if s.is_empty() { Err(Fail::bad("Give it a name.")) } else { Ok(s) }
+}
+
+fn colour(s: &str) -> Res<String> {
+    let hex = s.strip_prefix('#').is_some_and(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    if hex { Ok(s.to_lowercase()) } else { Err(Fail::bad("A colour looks like #ff7f7f.")) }
+}
+
+/// The parts of a stored colour. Some boards from the previous version have none.
+pub fn colour_of(s: &str) -> (u8, u8, u8) {
+    let part = |n: usize| s.get(n..n + 2).and_then(|h| u8::from_str_radix(h, 16).ok());
+    match (s.len() == 7, part(1), part(3), part(5)) {
+        (true, Some(r), Some(g), Some(b)) => (r, g, b),
+        _ => (138, 147, 166),
+    }
+}
+
+/// A board as a file, which another copy of the app can read too.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct Backup {
+    /// Always "distrakkl board 1".
+    pub format: String,
+    pub name: String,
+    pub lists: Vec<BackupList>,
+    pub pool: Vec<BackupItem>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct BackupList {
+    pub name: String,
+    #[serde(default)]
+    pub rules: Rules,
+    pub tiers: Vec<BackupTier>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct BackupTier {
+    pub name: String,
+    #[serde(default)]
+    pub colour: String,
+    pub items: Vec<BackupItem>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct BackupItem {
+    pub name: String,
+    pub movie: bool,
+    #[serde(default)]
+    pub season: i64,
+    /// What services call it, such as `{"tmdb": "1438"}`.
+    pub ids: BTreeMap<String, String>,
+}
+
+/// The services whose names for titles are kept.
+fn service(name: &str) -> Option<&'static str> {
+    ["tmdb", "imdb", "tvdb", "simkl", "trakt"].into_iter().find(|s| *s == name)
+}
+
+const FORMAT: &str = "distrakkl board 1";
+
+impl App {
+    pub async fn boards(&self, u: &User) -> Res<Vec<BoardName>> {
+        let sql = "SELECT b.id, b.name, (SELECT COUNT(*) FROM board_item i WHERE i.board = b.id AND i.removed IS NULL) FROM board b WHERE b.person = ? ORDER BY b.position, b.id";
+        Ok(self
+            .db
+            .rows(sql, &vals![u.id])
+            .await?
+            .into_iter()
+            .map(|mut r| BoardName { id: r.int(0), name: r.take(1), titles: r.int(2) })
+            .collect())
+    }
+
+    pub async fn board(&self, u: &User, id: i64) -> Res<Board> {
+        let b = self.db.row("SELECT name, version FROM board WHERE id = ? AND person = ?", &vals![id, u.id]).await?;
+        let mut b = b.ok_or_else(|| Fail::missing("board"))?;
+        let mut lists: Vec<List> = self
+            .db
+            .rows("SELECT id, name, rules FROM board_list WHERE board = ? ORDER BY position, id", &vals![id])
+            .await?
+            .into_iter()
+            .map(|mut r| List { id: r.int(0), name: r.take(1), rules: serde_json::from_str(r.text(2)).unwrap_or_default(), tiers: vec![] })
+            .collect();
+        let sql = "SELECT t.id, t.list, t.name, t.colour FROM tier t JOIN board_list l ON l.id = t.list WHERE l.board = ? ORDER BY t.position, t.id";
+        let mut place = HashMap::new();
+        for mut r in self.db.rows(sql, &vals![id]).await? {
+            if let Some(i) = lists.iter().position(|l| l.id == r.int(1)) {
+                place.insert(r.int(0), (i, lists[i].tiers.len()));
+                lists[i].tiers.push(Tier { id: r.int(0), name: r.take(2), colour: r.take(3), items: vec![] });
+            }
+        }
+        let mut pool = vec![];
+        let sql = format!("SELECT {ITEM} {FROM} WHERE i.board = ? AND i.removed IS NULL ORDER BY i.position, i.added, i.title, i.season");
+        for r in self.db.rows(&sql, &vals![id]).await? {
+            let i = item(&r);
+            match i.tier.and_then(|t| place.get(&t)) {
+                Some(&(l, t)) => lists[l].tiers[t].items.push(i),
+                None => pool.push(i),
+            }
+        }
+        pool.sort_by_cached_key(|i| (sort_key(&i.name), i.season));
+        Ok(Board { id, name: b.take(0), version: b.int(1), lists, pool })
+    }
+
+    /// Runs a change to a board that is still as `version` says. Returns the version after it.
+    async fn change_board(&self, u: &User, board: i64, version: i64, mut steps: Vec<Stmt>) -> Res<i64> {
+        let sql = "UPDATE board SET version = version + 1 WHERE id = ? AND person = ? AND version = ?";
+        steps.insert(0, Stmt::new(sql, vals![board, u.id, version]).expect(1));
+        self.db.batch(&steps).await?;
+        Ok(version + 1)
+    }
+
+    // ---- Boards ----
+
+    fn list_rows(board: i64, list: i64, label: &str, rules: &Rules, position: i64) -> Stmt {
+        let rules = serde_json::to_string(rules).unwrap_or_default();
+        Stmt::new(
+            "INSERT INTO board_list (id, board, name, rules, position) VALUES (?, ?, ?, ?, ?)",
+            vals![list, board, label, rules, position],
+        )
+    }
+
+    fn tier_row(id: i64, list: i64, label: &str, colour: &str, position: i64) -> Stmt {
+        Stmt::new("INSERT INTO tier (id, list, name, colour, position) VALUES (?, ?, ?, ?, ?)", vals![id, list, label, colour, position])
+    }
+
+    fn usual_tiers(list: i64) -> impl Iterator<Item = Stmt> {
+        TIERS.iter().enumerate().map(move |(i, (n, c))| Self::tier_row(ids::next(), list, n, c, i as i64))
+    }
+
+    pub async fn make_board(&self, u: &User, label: &str, tiers: bool) -> Res<i64> {
+        let label = name(label)?;
+        if self.boards(u).await?.len() >= 100 {
+            return Err(Fail::bad("You have 100 boards already. Remove one first."));
+        }
+        let (id, list) = (ids::next(), ids::next());
+        let sql = "INSERT INTO board (id, person, name, version, position, created) VALUES (?, ?, ?, 1, ?, ?)";
+        let mut steps = vec![Stmt::new(sql, vals![id, u.id, label, id, now()]), Self::list_rows(id, list, "Ranking", &Rules::default(), 0)];
+        if tiers {
+            steps.extend(Self::usual_tiers(list));
+        }
+        self.db.batch(&steps).await?;
+        Ok(id)
+    }
+
+    pub async fn rename_board(&self, u: &User, b: &Board, label: &str) -> Res<i64> {
+        self.change_board(u, b.id, b.version, vec![Stmt::new("UPDATE board SET name = ? WHERE id = ?", vals![name(label)?, b.id])]).await
+    }
+
+    pub async fn remove_board(&self, u: &User, id: i64) -> Res<()> {
+        let mine = "(SELECT id FROM board WHERE id = ? AND person = ?)";
+        self.db
+            .batch(&[
+                Stmt::new(format!("DELETE FROM board_item WHERE board IN {mine}"), vals![id, u.id]),
+                Stmt::new(format!("DELETE FROM tier WHERE list IN (SELECT id FROM board_list WHERE board IN {mine})"), vals![id, u.id]),
+                Stmt::new(format!("DELETE FROM board_list WHERE board IN {mine}"), vals![id, u.id]),
+                Stmt::new("DELETE FROM board WHERE id = ? AND person = ?", vals![id, u.id]),
+            ])
+            .await?;
+        Ok(())
+    }
+
+    /// Makes a board from another, whether it comes from here or from a file.
+    pub async fn copy_board(&self, u: &User, from: &Board, label: &str) -> Res<i64> {
+        let id = self.make_board(u, label, false).await?;
+        let mut steps = vec![Stmt::new("DELETE FROM board_list WHERE board = ?", vals![id])];
+        let mut rows = vec![];
+        let row = |i: &Item, list: Option<i64>, tier: Option<i64>, at: usize| {
+            vals![id, i.title, i.season, list, tier, at as i64, now(), None::<i64>].to_vec()
+        };
+        for (n, l) in from.lists.iter().enumerate() {
+            let list = ids::next();
+            steps.push(Self::list_rows(id, list, &l.name, &l.rules, n as i64));
+            for (n, t) in l.tiers.iter().enumerate() {
+                let tier = ids::next();
+                steps.push(Self::tier_row(tier, list, &t.name, &t.colour, n as i64));
+                rows.extend(t.items.iter().enumerate().map(|(n, i)| row(i, Some(list), Some(tier), n)));
+            }
+        }
+        rows.extend(from.pool.iter().map(|i| row(i, None, None, 0)));
+        self.db.batch(&steps).await?;
+        self.put_items(rows).await?;
+        Ok(id)
+    }
+
+    pub async fn back_up(&self, b: &Board) -> Res<Backup> {
+        let all: Vec<i64> = b.items().map(|i| i.title).collect::<HashSet<_>>().into_iter().collect();
+        let mut ids: HashMap<i64, BTreeMap<String, String>> = HashMap::new();
+        for mut r in self.about("SELECT title, source, ref FROM title_ref WHERE title IN ({})", &all).await? {
+            ids.entry(r.int(0)).or_default().insert(r.take(1), r.take(2));
+        }
+        let item = |i: &Item| BackupItem {
+            name: i.name.clone(),
+            movie: i.movie,
+            season: i.season,
+            ids: ids.get(&i.title).cloned().unwrap_or_default(),
+        };
+        let tier = |t: &Tier| BackupTier { name: t.name.clone(), colour: t.colour.clone(), items: t.items.iter().map(item).collect() };
+        let list = |l: &List| BackupList { name: l.name.clone(), rules: l.rules.clone(), tiers: l.tiers.iter().map(tier).collect() };
+        Ok(Backup {
+            format: FORMAT.into(),
+            name: b.name.clone(),
+            lists: b.lists.iter().map(list).collect(),
+            pool: b.pool.iter().map(item).collect(),
+        })
+    }
+
+    /// Makes a board from a file. Returns it, and how many titles aren't known here.
+    pub async fn restore(&self, u: &User, file: &Backup) -> Res<(i64, usize)> {
+        let tiers = || file.lists.iter().flat_map(|l| &l.tiers);
+        let all: Vec<&BackupItem> = tiers().flat_map(|t| &t.items).chain(&file.pool).collect();
+        if file.format != FORMAT || file.lists.is_empty() {
+            return Err(Fail::bad("That isn't a board saved by Distrakkl."));
+        }
+        if all.len() > MOST || file.lists.len() > 30 || file.lists.iter().any(|l| l.tiers.len() > 50) {
+            return Err(Fail::bad(format!("That board is too big. The most is {MOST} titles, 30 lists and 50 tiers in each.")));
+        }
+        let refs = |i: &BackupItem| i.ids.iter().filter_map(|(s, r)| Some((service(s)?, i.movie, r.clone()))).collect::<Vec<_>>();
+        let known = self.known(&all.iter().flat_map(|i| refs(i)).collect()).await?;
+        let (mut used, mut lost) = (HashSet::new(), 0);
+        let mut find = |list: &[BackupItem]| {
+            let mut out = vec![];
+            for i in list {
+                match refs(i).into_iter().find_map(|(s, m, r)| known.get(&(s.to_string(), m, r))) {
+                    Some(&t) if i.season >= 0 => {
+                        if used.insert((t, i.season)) {
+                            out.push(Item { title: t, season: i.season, name: i.name.clone(), movie: i.movie, ..Item::default() });
+                        }
+                    }
+                    _ => lost += 1,
+                }
+            }
+            out
+        };
+        let mut lists = vec![];
+        for l in &file.lists {
+            let mut tiers = vec![];
+            for t in &l.tiers {
+                tiers.push(Tier { id: 0, name: name(&t.name)?, colour: colour(&t.colour).unwrap_or_default(), items: find(&t.items) });
+            }
+            lists.push(List { id: 0, name: name(&l.name)?, rules: l.rules.clone(), tiers });
+        }
+        let pool = find(&file.pool);
+        let id = self.copy_board(u, &Board { id: 0, name: file.name.clone(), version: 0, lists, pool }, &file.name).await?;
+        Ok((id, lost))
+    }
+
+    async fn put_items(&self, rows: Vec<Vec<Val>>) -> Res<()> {
+        let columns = ["board", "title", "season", "list", "tier", "position", "added", "removed"];
+        self.db.upsert_many("board_item", &columns[..3], &columns, rows).await?;
+        Ok(())
+    }
+
+    // ---- Lists and tiers ----
+
+    pub async fn add_list(&self, u: &User, b: &Board, label: &str) -> Res<i64> {
+        if b.lists.len() >= 30 {
+            return Err(Fail::bad("A board can have up to 30 lists."));
+        }
+        let id = ids::next();
+        let mut steps = vec![Self::list_rows(b.id, id, &name(label)?, &Rules::default(), b.lists.len() as i64)];
+        steps.extend(Self::usual_tiers(id));
+        self.change_board(u, b.id, b.version, steps).await?;
+        Ok(id)
+    }
+
+    pub async fn save_list(&self, u: &User, b: &Board, list: i64, label: &str, rules: &Rules) -> Res<i64> {
+        let mut rules = rules.clone();
+        for t in [&mut rules.genre, &mut rules.language, &mut rules.country, &mut rules.network, &mut rules.words] {
+            *t = t.trim().chars().filter(|c| !c.is_control()).take(1_000).collect();
+        }
+        let rules = serde_json::to_string(&rules).unwrap_or_default();
+        self.change_board(
+            u,
+            b.id,
+            b.version,
+            vec![Stmt::new("UPDATE board_list SET name = ?, rules = ? WHERE id = ? AND board = ?", vals![name(label)?, rules, list, b.id])],
+        )
+        .await
+    }
+
+    /// Its titles go back to the pool.
+    pub async fn remove_list(&self, u: &User, b: &Board, list: i64) -> Res<i64> {
+        if b.lists.len() < 2 {
+            return Err(Fail::bad("A board needs at least one list."));
+        }
+        let steps = vec![
+            Stmt::new("UPDATE board_item SET list = NULL, tier = NULL, position = 0 WHERE board = ? AND list = ?", vals![b.id, list]),
+            Stmt::new("DELETE FROM tier WHERE list IN (SELECT id FROM board_list WHERE id = ? AND board = ?)", vals![list, b.id]),
+            Stmt::new("DELETE FROM board_list WHERE id = ? AND board = ?", vals![list, b.id]),
+        ];
+        self.change_board(u, b.id, b.version, steps).await
+    }
+
+    /// Puts a list or tier in another place among its own kind.
+    fn reorder(table: &str, mut ids: Vec<i64>, id: i64, to: usize) -> Vec<Stmt> {
+        ids.retain(|i| *i != id);
+        ids.insert(to.min(ids.len()), id);
+        ids.iter()
+            .enumerate()
+            .map(|(n, i)| Stmt::new(format!("UPDATE {table} SET position = ? WHERE id = ?"), vals![n as i64, *i]))
+            .collect()
+    }
+
+    pub async fn move_list(&self, u: &User, b: &Board, list: i64, to: usize) -> Res<i64> {
+        let ids: Vec<i64> = b.lists.iter().map(|l| l.id).collect();
+        if !ids.contains(&list) {
+            return Err(Fail::missing("list"));
+        }
+        self.change_board(u, b.id, b.version, Self::reorder("board_list", ids, list, to)).await
+    }
+
+    pub async fn add_tier(&self, u: &User, b: &Board, list: i64, label: &str) -> Res<i64> {
+        let l = b.lists.iter().find(|l| l.id == list).ok_or_else(|| Fail::missing("list"))?;
+        if l.tiers.len() >= 50 {
+            return Err(Fail::bad("A list can have up to 50 tiers."));
+        }
+        let colour = TIERS[l.tiers.len() % TIERS.len()].1;
+        self.change_board(u, b.id, b.version, vec![Self::tier_row(ids::next(), list, &name(label)?, colour, l.tiers.len() as i64)]).await
+    }
+
+    pub async fn save_tier(&self, u: &User, b: &Board, tier: i64, label: &str, shade: &str) -> Res<i64> {
+        b.tier(tier)?;
+        self.change_board(
+            u,
+            b.id,
+            b.version,
+            vec![Stmt::new("UPDATE tier SET name = ?, colour = ? WHERE id = ?", vals![name(label)?, colour(shade)?, tier])],
+        )
+        .await
+    }
+
+    /// Its titles go back to the pool.
+    pub async fn remove_tier(&self, u: &User, b: &Board, tier: i64) -> Res<i64> {
+        b.tier(tier)?;
+        let steps = vec![
+            Stmt::new("UPDATE board_item SET list = NULL, tier = NULL, position = 0 WHERE board = ? AND tier = ?", vals![b.id, tier]),
+            Stmt::new("DELETE FROM tier WHERE id = ?", vals![tier]),
+        ];
+        self.change_board(u, b.id, b.version, steps).await
+    }
+
+    pub async fn move_tier(&self, u: &User, b: &Board, tier: i64, to: usize) -> Res<i64> {
+        let ids = b.tier(tier)?.0.tiers.iter().map(|t| t.id).collect();
+        self.change_board(u, b.id, b.version, Self::reorder("tier", ids, tier, to)).await
+    }
+
+    // ---- Titles ----
+
+    /// Puts a title in a tier, before whatever is at `at` there now, or back in the pool.
+    pub async fn place(&self, u: &User, b: &Board, title: i64, season: i64, tier: Option<i64>, at: Option<usize>) -> Res<i64> {
+        b.item(title, season).ok_or_else(|| Fail::missing("title on this board"))?;
+        let set = "UPDATE board_item SET list = ?, tier = ?, position = ? WHERE board = ? AND title = ? AND season = ?";
+        let Some(tier) = tier else {
+            return self
+                .change_board(u, b.id, b.version, vec![Stmt::new(set, vals![None::<i64>, None::<i64>, 0, b.id, title, season])])
+                .await;
+        };
+        let (l, t) = b.tier(tier)?;
+        let others: Vec<&Item> = t.items.iter().filter(|i| (i.title, i.season) != (title, season)).collect();
+        // The title that will follow it says where it goes, so gaps between positions don't matter.
+        let steps = match at.and_then(|n| others.get(n)) {
+            Some(next) => vec![
+                Stmt::new(
+                    "UPDATE board_item SET position = position + 1 WHERE board = ? AND tier = ? AND position >= ?",
+                    vals![b.id, tier, next.position],
+                ),
+                Stmt::new(set, vals![l.id, tier, next.position, b.id, title, season]),
+            ],
+            None => vec![Stmt::new(set, vals![l.id, tier, others.last().map_or(0, |i| i.position + 1), b.id, title, season])],
+        };
+        self.change_board(u, b.id, b.version, steps).await
+    }
+
+    /// Adds titles to the pool. Returns how many were new.
+    pub async fn add_items(&self, u: &User, b: &Board, wanted: &[(i64, i64)]) -> Res<usize> {
+        let mut new: Vec<(i64, i64)> = wanted.iter().filter(|(t, s)| b.item(*t, *s).is_none() && *s >= 0).copied().collect();
+        new.sort_unstable();
+        new.dedup();
+        let ids: Vec<i64> = new.iter().map(|n| n.0).collect();
+        let real: HashSet<i64> = self.about("SELECT id FROM title WHERE id IN ({})", &ids).await?.iter().map(|r| r.int(0)).collect();
+        new.retain(|n| real.contains(&n.0));
+        if b.count() + new.len() > MOST {
+            return Err(Fail::bad(format!(
+                "A board can hold {MOST} titles. This one has {}, and you chose {} more.",
+                b.count(),
+                new.len()
+            )));
+        }
+        // The version moves first, so that a board that changed or isn't theirs gets nothing.
+        self.change_board(u, b.id, b.version, vec![]).await?;
+        self.put_items(new.iter().map(|n| vals![b.id, n.0, n.1, None::<i64>, None::<i64>, 0, now(), None::<i64>].to_vec()).collect())
+            .await?;
+        Ok(new.len())
+    }
+
+    /// Takes a title off. It can be put back for 30 days.
+    pub async fn remove_item(&self, u: &User, b: &Board, title: i64, season: i64) -> Res<i64> {
+        let sql = "UPDATE board_item SET removed = ? WHERE board = ? AND title = ? AND season = ? AND removed IS NULL";
+        self.change_board(u, b.id, b.version, vec![Stmt::new(sql, vals![now(), b.id, title, season]).expect(1)]).await
+    }
+
+    pub async fn restore_item(&self, u: &User, b: &Board, title: i64, season: i64) -> Res<i64> {
+        // Back where it was if that tier still exists. The pool otherwise.
+        let sql = "UPDATE board_item SET removed = NULL WHERE board = ? AND title = ? AND season = ? AND removed IS NOT NULL";
+        let lost = "UPDATE board_item SET list = NULL, tier = NULL WHERE board = ? AND title = ? AND season = ? AND tier NOT IN (SELECT id FROM tier)";
+        let args = vals![b.id, title, season];
+        self.change_board(u, b.id, b.version, vec![Stmt::new(sql, args.clone()).expect(1), Stmt::new(lost, args)]).await
+    }
+
+    pub async fn removed_items(&self, u: &User, board: i64) -> Res<Vec<Removed>> {
+        let sql = format!(
+            "SELECT {ITEM}, i.removed {FROM} JOIN board b ON b.id = i.board WHERE i.board = ? AND b.person = ? AND i.removed IS NOT NULL ORDER BY i.removed DESC"
+        );
+        Ok(self.db.rows(&sql, &vals![board, u.id]).await?.iter().map(|r| Removed { item: item(r), at: r.int(12) }).collect())
+    }
+
+    /// What someone has seen, to choose from: "shows", "seasons" or "films". `year` is the year
+    /// they last watched it in.
+    pub async fn seen_titles(&self, u: &User, what: &str, year: Option<i64>, finished: bool) -> Res<Vec<Seen>> {
+        let films = what == "films";
+        let sql = "SELECT p.title, p.season, t.name, t.movie, t.year, COALESCE(NULLIF(s.poster, ''), t.poster), t.genres, t.language, t.country, t.network, p.seen, p.last, s.episodes
+            FROM (SELECT title, season, COUNT(DISTINCT number) AS seen, MAX(at) AS last FROM play WHERE person = ? GROUP BY title, season) p
+            JOIN title t ON t.id = p.title LEFT JOIN season s ON s.title = p.title AND s.number = p.season AND p.season > 0 WHERE t.movie = ?";
+        let mut out: Vec<Seen> = vec![];
+        let mut place: HashMap<i64, usize> = HashMap::new();
+        for r in self.db.rows(sql, &vals![u.id, films]).await? {
+            let (season, last) = (r.int(1), r.int(11));
+            if !films && season == 0 {
+                continue;
+            }
+            let whole = films || r.opt_int(12).is_some_and(|n| n > 0 && r.int(10) >= n);
+            let mut i = item(&r);
+            (i.tier, i.position) = (None, 0);
+            if what == "shows" {
+                (i.season, i.name) = (0, r.text(2).into());
+                if let Some(&at) = place.get(&i.title) {
+                    let s = &mut out[at];
+                    // A show counts as finished with every season of it that was started.
+                    (s.last_seen, s.finished) = (s.last_seen.max(last), s.finished && whole);
+                    continue;
+                }
+                place.insert(i.title, out.len());
+            }
+            out.push(Seen { item: i, last_seen: last, finished: whole });
+        }
+        let of = |t: i64| distrakkl_rules::day::month_of(distrakkl_rules::day::of_moment(t, &u.zone)) / 12;
+        out.retain(|s| (!finished || s.finished) && year.is_none_or(|y| s.last_seen > 0 && of(s.last_seen) == y));
+        out.sort_by_cached_key(|s| (sort_key(&s.item.name), s.item.season));
+        Ok(out)
+    }
+
+    // ---- Help me rank ----
+
+    /// The part of a list's ranking that a tier covers.
+    pub fn span(l: &List, tier: i64, me: (i64, i64)) -> Range {
+        let mut low = 0;
+        for t in &l.tiers {
+            let high = low + t.items.iter().filter(|i| (i.title, i.season) != me).count();
+            if t.id == tier {
+                return Range { low, high };
+            }
+            low = high;
+        }
+        Range::all(low)
+    }
+
+    pub fn question(&self, b: &Board, list: i64, title: i64, season: i64, range: Option<Range>) -> Res<Question> {
+        let l = b.list(list).ok_or_else(|| Fail::missing("list"))?;
+        let i = b.item(title, season).ok_or_else(|| Fail::missing("title on this board"))?;
+        let ranked: Vec<&Item> = l.ranked().into_iter().filter(|x| (x.title, x.season) != (title, season)).collect();
+        let range = range.unwrap_or(Range::all(ranked.len())).within(ranked.len());
+        let against = match range.step() {
+            Step::Ask(n) => Some(ranked[n].clone()),
+            Step::Done(_) => None,
+        };
+        Ok(Question { item: i.clone(), against, low: range.low, high: range.high, left: range.questions_left() })
+    }
+
+    /// Takes one answer. Returns the range after it, or None when that was the last one and the
+    /// title has been put in its place.
+    pub async fn answer(&self, u: &User, b: &Board, list: i64, q: &Question, tier: Option<i64>, a: Option<Answer>) -> Res<Option<Range>> {
+        let range = Range { low: q.low, high: q.high };
+        let range = a.map_or(range, |a| range.after(a));
+        let Step::Done(at) = range.step() else { return Ok(Some(range)) };
+        let l = b.list(list).ok_or_else(|| Fail::missing("list"))?;
+        let me = (q.item.title, q.item.season);
+        let mut left = at;
+        let mut to = None;
+        for t in &l.tiers {
+            let n = t.items.iter().filter(|i| (i.title, i.season) != me).count();
+            // Between two tiers it could end one or start the next. The tier that was picked
+            // decides; otherwise the upper one.
+            if tier.map_or(n > 0, |x| x == t.id) && left <= n {
+                to = Some((t.id, left));
+                break;
+            }
+            left = left.saturating_sub(n);
+        }
+        let first = l.tiers.first().ok_or_else(|| Fail::bad("Add a tier to this list first."))?;
+        let (tier, place) = to.unwrap_or((first.id, usize::MAX));
+        self.place(u, b, me.0, me.1, Some(tier), Some(place)).await?;
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn it(title: i64, name: &str, movie: bool, year: i64, genres: &str) -> Item {
+        Item {
+            title,
+            season: 0,
+            name: name.into(),
+            movie,
+            year: Some(year),
+            poster: String::new(),
+            genres: genres.into(),
+            language: "en".into(),
+            country: "us".into(),
+            network: "HBO".into(),
+            tier: None,
+            position: 0,
+        }
+    }
+
+    #[test]
+    fn rules_choose_what_a_list_offers() {
+        let pool = [
+            it(1, "The Wire", false, 2002, "|crime|drama|"),
+            it(2, "Heat", true, 1995, "|crime|"),
+            it(3, "Barry", false, 2018, "|comedy|"),
+        ];
+        let got = |r: Rules| r.pick(&pool).iter().map(|i| i.title).collect::<Vec<_>>();
+        assert_eq!(got(Rules::default()), [1, 2, 3]);
+        assert_eq!(got(Rules { movie: Some(false), ..Default::default() }), [1, 3]);
+        assert_eq!(got(Rules { genre: "crime".into(), to_year: Some(2000), ..Default::default() }), [2]);
+        assert_eq!(got(Rules { genre: "-crime".into(), ..Default::default() }), [3]);
+        assert_eq!(got(Rules { network: "hbo".into(), words: "wire".into(), ..Default::default() }), [1]);
+    }
+
+    #[test]
+    fn colours_are_colours() {
+        assert_eq!(colour("#FF7f00").unwrap(), "#ff7f00");
+        assert!(colour("#ff7f0").is_err() && colour("red;x").is_err() && colour("#ff7f0g").is_err());
+    }
+}

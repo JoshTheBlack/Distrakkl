@@ -6,6 +6,7 @@ pub mod assets;
 pub mod calendar;
 pub mod distrakt;
 pub mod names;
+pub mod ranker;
 pub mod share;
 pub mod shell;
 pub mod title;
@@ -28,6 +29,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(calendar::routes())
         .merge(title::routes())
         .merge(distrakt::routes())
+        .merge(ranker::routes())
         .merge(share::routes())
         .route("/login", get(auth::login_page))
         .route("/logout", post(auth::logout))
