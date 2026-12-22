@@ -77,6 +77,10 @@ Set `REHEARSAL=true` on a second container with a **copy** of the data. It reads
 
 Back up the data folder and `APP_KEY`. To copy a running SQLite database safely, use `sqlite3 distrakkl.db ".backup copy.db"`, or stop the app first. For another database, use its own tools, and still back up the folder: uploaded pictures are in it, unless you use S3 storage.
 
+## Change the key
+
+Put a new key in `APP_KEY` and the earlier one (`ENCRYPTION_KEY`, if you came from version 1) in `APP_KEY_PREVIOUS`, then restart. Everything saved moves to the new key as the app starts. The log and the overview under Administration then say that `APP_KEY_PREVIOUS` can be removed.
+
 ## Develop
 
 Only Docker is needed. [CLAUDE.md](CLAUDE.md) says how the code is organised, and [docs/drivers.md](docs/drivers.md) how to add a database, file storage or way to send email.

@@ -434,9 +434,11 @@ async fn sent(State(app): State<Arc<App>>, p: Posted) -> Res<Html> {
     let (q, titles) = to_send(&app, &p.user, p.form.get("page")).await?;
     let ids: Vec<i64> = titles.iter().filter(|t| kind.takes(t.2)).map(|t| t.0).collect();
     let done = app.send_all(&p.user, kind, &ids).await?;
+    // What is wrong with the server itself is said once, not for each title.
+    let same = done.len() > 1 && done.iter().all(|s| !s.done && s.said == done[0].said);
     let body = html! {
         h1 { (kind.label()) }
-        ul.lines.panel { @for s in &done { li { span.grow.bad[!s.done] { (s.said) } } } }
+        ul.lines.panel { @for s in done.iter().take(if same { 1 } else { done.len() }) { li { span.grow.bad[!s.done] { (s.said) } } } }
         p { a.btn.main href=(q.here()) { "Back to the calendar" } }
     };
     Ok(page(&app, &p.user, kind.label(), At::Calendar, "narrow stack", body))
