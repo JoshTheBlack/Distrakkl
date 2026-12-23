@@ -5,7 +5,7 @@
 Distrakkl has been rewritten from the ground up. Your shows, history, rankings, shared pages and settings come along; the README says how to move.
 
 ### Signing in
-- **No more passwords.** You sign in with a passkey, or through your own sign-in provider if your administrator has set one up. An old password works once, to set up the new way. Administrators can switch to a provider and back under Admin, Signing in.
+- **No more passwords.** You sign in with a passkey, or through your own sign-in provider if your administrator has set one up. An old password works once, to set up the new way. Administrators can switch to a provider and back under Admin, Signing in. If a device can't make a passkey, a one-time link can sign you in without one.
 - **Invitations** are made from inside the app, which lists who hasn't joined yet, sends an invitation again or cancels it.
 
 ### Calendar

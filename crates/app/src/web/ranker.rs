@@ -171,7 +171,7 @@ async fn boards(State(app): State<Arc<App>>, u: User) -> Res<Response> {
         return Ok(Redirect::to("/ranker/start").into_response());
     }
     let body = html! {
-        div.row.between { h1 { "Your rankings" } a.btn.main href="/ranker/start" { "New ranking" } }
+        div.row.between { h1 { "My rankings" } a.btn.main href="/ranker/start" { "New ranking" } }
         @if all.is_empty() { div.panel.empty { p { "No rankings yet." } } }
         @else {
             ul.lines.panel { @for b in &all {
@@ -200,7 +200,10 @@ async fn make(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
 }
 
 async fn start(State(app): State<Arc<App>>, u: User) -> Res<Html> {
+    // Someone's first visit starts here, with nothing to go back to.
+    let more = !app.boards(&u).await?.is_empty();
     let body = html! {
+        @if more { p { a href="/ranker" { "‹ My rankings" } } }
         h1 { "Start a ranking" }
         p { "Put what you've watched in order, in tiers from best to worst. Titles wait in a pool until you place them: drag them, pick a tier, or answer a few \"which was better?\" questions and let Distrakkl find the spot." }
         form.panel.stack method="post" action="/ranker/start" {
@@ -292,7 +295,8 @@ async fn show(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQuer
             (stay(&v.with(list, if open { Side::Nothing } else { side }).at(id), shell::label(emoji, label), if open { "pill on" } else { "pill" }))
         }
     };
-    let bar = Bar { side: beside(&app, &u, &b, &v).await?, acts, ..Bar::titled("Rankings") };
+    let bar =
+        Bar { side: beside(&app, &u, &b, &v).await?, acts, lead: html! { a.here href="/ranker" { "‹ My rankings" } }, ..Bar::default() };
     Ok(coloured(page_with(&app, &u, &b.name, At::Ranker, "", bar, board(&app, &u, &b, &v, &[]))))
 }
 

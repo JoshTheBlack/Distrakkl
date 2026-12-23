@@ -181,7 +181,10 @@
     } catch (e) {
       // Closing the browser's own window isn't a problem worth reporting.
       if (e.name === 'InvalidStateError') say('This device already has a passkey for you.', true);
-      else if (e.name !== 'NotAllowedError' && e.name !== 'AbortError') say(e.message, true);
+      else if (e.name === 'NotAllowedError' || e.name === 'AbortError') { /* closed by the person */ }
+      // The browser's own words for this don't help anyone.
+      else if (e instanceof DOMException) say(`Your browser or device couldn’t use a passkey (${e.name}). Try another browser, or keep the passkey in a password manager or on your phone.`, true);
+      else say(e.message, true);
     }
     button.disabled = false;
   };

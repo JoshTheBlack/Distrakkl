@@ -445,9 +445,9 @@ fn edge(u: &User, q: &Q) -> Html {
     let tab = |i: &str, words: &str| html! { (icon(i)) span.words { (words) } };
     html! {
         nav.edge aria-label="What is left out" {
-            (stay(&panel, tab("filter", if filtered { "Filtered" } else { "Filters" }), class))
-            @if q.hidden { (stay(&hidden, tab("eye", "Showing what you hid"), "tab")) }
-            @else { (stay(&hidden, tab("hide", "Leaving out what you hid"), "tab on")) }
+            (stay(&panel, tab("filter", "Filters"), class))
+            @if q.hidden { (stay(&hidden, tab("eye", "Showing Not Watching"), "tab")) }
+            @else { (stay(&hidden, tab("hide", "Hiding Not Watching"), "tab on")) }
         }
     }
 }

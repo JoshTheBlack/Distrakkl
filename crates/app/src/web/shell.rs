@@ -320,6 +320,13 @@ pub fn join(secret: &str, name: &str, known: bool, provider: bool) -> Html {
                 p.dim { "You'll sign in with a passkey: your fingerprint, face or device PIN. There is no password." }
                 @if !known { label { "What should we call you?" input name="name" value=(name) maxlength="100" autocomplete="name" required; } }
                 p { button.main data-passkey="create" data-ticket=(secret) { "Create a passkey" } }
+                @if known {
+                    details {
+                        summary { "Can't make one on this device?" }
+                        p.dim { "You can sign in once without it. That uses up this link, so add a passkey while you're signed in, or you'll need a new link next time." }
+                        form method="post" action={ "/join/" (secret) } { button { "Sign in without a passkey" } }
+                    }
+                }
             }
         },
     )

@@ -1142,6 +1142,19 @@ pub async fn join(State(app): State<Arc<App>>, Path(secret): Path<String>) -> Re
     Ok(shell::join(&secret, &name, t.person.is_some(), app.oidc().is_some()).into_response())
 }
 
+/// Signs someone in with their one-time link alone, for a device that can't make a passkey. The link
+/// could have added one for good, so this gives away nothing more. It uses up the old password too,
+/// or that would keep handing out new links.
+pub async fn join_once(State(app): State<Arc<App>>, headers: HeaderMap, Path(secret): Path<String>) -> Res<Response> {
+    app.passkeys_on(&headers)?;
+    let t = app.ticket(&secret).await?;
+    let person = t.person.ok_or_else(|| Fail::bad("A new account needs a passkey."))?;
+    app.db.batch(&[App::use_ticket(&secret), Stmt::new("UPDATE person SET old_password = NULL WHERE id = ?", vals![person])]).await?;
+    let session = app.start_session(person, "", &Tokens::default()).await?;
+    app.record(&app.person_name(person).await?, "Signed in with a one-time link").await;
+    Ok(([session], Redirect::to("/account?tab=sign-in")).into_response())
+}
+
 // ---- Passkeys ----
 
 impl App {
@@ -1218,7 +1231,7 @@ pub async fn passkey_add(State(app): State<Arc<App>>, headers: HeaderMap, Json(n
         check_csrf(&app, &headers, &u, &n.csrf)?;
         app.db.run(keep(u.id)).await?;
         app.record(&u.name, "Added a passkey").await;
-        return Ok(Json(json!({"next": "/account"})).into_response());
+        return Ok(Json(json!({"next": "/account?tab=sign-in"})).into_response());
     }
     let t = app.ticket(&n.ticket).await?;
     let mut steps = vec![App::use_ticket(&n.ticket)];
@@ -1249,7 +1262,7 @@ pub async fn passkey_login(
     app.passkeys_on(&headers)?;
     let sql = "SELECT k.data, p.id, p.name FROM passkey k JOIN person p ON p.id = k.person WHERE k.id = ? AND p.disabled = 0";
     let row = app.db.row(sql, &vals![reply.id.as_str()]).await?;
-    let row = row.ok_or_else(|| Fail::new(403, "That passkey isn't known here. It may have been removed."))?;
+    let row = row.ok_or_else(|| Fail::new(403, "Distrakkl doesn't know that passkey. If you have another one for this site, try again and pick that. You can delete this one from your device."))?;
     let mut key: passkey::Key = serde_json::from_str(row.text(0)).map_err(login_failed)?;
     let (host, origin) = app.site();
     key.count = passkey::verify(&passkey::Site { host: &host, origin: &origin }, &app.challenges, &reply, &key)?;

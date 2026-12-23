@@ -267,6 +267,7 @@ mod tests {
         ("/logout", &[]),
         ("/welcome", &[]),
         ("/auth/old", &[]),
+        ("/join/{ticket}", &[]),
         ("/auth/backchannel-logout", &[]),
         ("/auth/passkey/options", &[]),
         ("/auth/passkey/add", &[]),
