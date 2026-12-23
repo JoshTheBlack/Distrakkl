@@ -2,7 +2,7 @@ name: Build & Push Docker image
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, v1 ]
     tags: [ 'v*' ]
   workflow_dispatch:
 
@@ -35,9 +35,10 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
+          # `latest` is version 1 until version 2 is released and takes it over.
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/v1' || github.ref == 'refs/heads/main' }}
             type=ref,event=branch
             type=semver,pattern={{version}}
             type=sha,format=short
