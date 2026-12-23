@@ -119,7 +119,7 @@ fn month(u: &User, m: &Month) -> Html {
                     @for q in &m.questions {
                         li {
                             (poster(q.line.poster.as_deref(), &q.line.name))
-                            span.grow { (name(&q.line)) br; span.dim { @if q.again { "Finished before. Are you watching it again?" } @else { (q.line.watched) " of " (q.line.total) " seen" } } }
+                            span.grow { span.titled { (name(&q.line)) } span.under.dim { @if q.again { "Finished before. Are you watching it again?" } @else { (q.line.watched) " of " (q.line.total) " seen" } } }
                             (button(u, m, &q.line, if q.again { "again" } else { "track" }, "small main", if q.again { "Watching again" } else { "Add to my list" }))
                             (button(u, m, &q.line, "later", "small", "Not this month"))
                             (button(u, m, &q.line, "drop", "small", "No"))
@@ -135,7 +135,7 @@ fn month(u: &User, m: &Month) -> Html {
                     @for l in &m.returning {
                         li {
                             (poster(l.poster.as_deref(), &l.name))
-                            span.grow { (name(l)) br; span.dim { "Starts " (l.first.map_or("soon".into(), words)) } }
+                            span.grow { span.titled { (name(l)) } span.under.dim { "Starts " (l.first.map_or("soon".into(), words)) } }
                             (button(u, m, l, "track", "small main", "Add"))
                             (button(u, m, l, "later", "small", "Not this month"))
                             (button(u, m, l, "drop", "small", "No"))
@@ -175,7 +175,7 @@ fn month(u: &User, m: &Month) -> Html {
                 }
             }
         }
-        div.cols {
+        div.cols.rest {
             @for g in m.groups.iter().filter(|g| !g.lines.is_empty() && !running.contains(&g.part)) {
                 section.panel {
                     h2 { (g.part.label()) " " span.faint { (number(g.lines.len())) } }
@@ -184,7 +184,7 @@ fn month(u: &User, m: &Month) -> Html {
             }
             @if !m.later.is_empty() {
                 section.panel {
-                    h2 { "Starting later " span.faint { (number(m.later.len())) } }
+                    h2 { "Upcoming " span.faint { (number(m.later.len())) } }
                     ul.lines { @for l in &m.later { (line(u, m, if l.season == 1 { Part::New } else { Part::Returning }, l)) } }
                 }
             }
@@ -210,7 +210,7 @@ fn words(d: i64) -> String {
 
 fn name(l: &Line) -> Html {
     let to = format!("/title/{}", l.title);
-    html! { a.name href=(to) hx-get=(to) hx-target="#panel" hx-swap="innerHTML" { (l.name) } " " span.dim { (l.code()) @if l.season == 0 { @if let Some(y) = l.year { "(" (y) ")" } } } }
+    html! { a.name href=(to) title=(l.name) hx-get=(to) hx-target="#panel" hx-swap="innerHTML" { (l.name) } " " span.dim { (l.code()) @if l.season == 0 { @if let Some(y) = l.year { "(" (y) ")" } } } }
 }
 
 /// Whether a line's count can be relied on: a colour, and what it means.
@@ -300,10 +300,12 @@ fn line(u: &User, m: &Month, part: Part, l: &Line) -> Html {
             @if let Some((state, said)) = &trust { span class={ "dot " (state) } role="img" title=(said) aria-label=(said) {} }
             (poster(l.poster.as_deref(), &l.name))
             span.grow {
-                (name(l))
-                @if l.again { " " span.tag { "again" } }
-                @if trust.as_ref().is_some_and(|t| t.0 == "none") { " " span.tag.red title=(trust.as_ref().map_or("", |t| &t.1)) { "not counted" } }
-                @if let Some(why) = &l.unfiled { br; span.faint { (why) } }
+                span.titled {
+                    (name(l))
+                    @if l.again { " " span.tag { "again" } }
+                    @if trust.as_ref().is_some_and(|t| t.0 == "none") { " " span.tag.red title=(trust.as_ref().map_or("", |t| &t.1)) { "not counted" } }
+                }
+                @if let Some(why) = &l.unfiled { span.under.faint { (why) } }
             }
             span.about {
                 @if let Some((d, what)) = &dates { span.dates title=(what) { (d) } }
