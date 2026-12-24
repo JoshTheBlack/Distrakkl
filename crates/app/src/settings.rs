@@ -37,6 +37,19 @@ pub struct Setting {
     pub advanced: bool,
 }
 
+/// A setting and what it is now, whether that was entered in the app or where the server is started.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct Current {
+    #[serde(flatten)]
+    pub setting: Setting,
+    /// Never given for a secret.
+    pub value: Option<String>,
+    /// Whether it is filled in.
+    pub set: bool,
+    /// Set where the server is started, so it can't be changed here.
+    pub fixed: bool,
+}
+
 const fn s(page: &'static str, name: &'static str, kind: Kind, label: &'static str, help: &'static str) -> Setting {
     Setting { name, page, label, help, kind, advanced: false }
 }
@@ -322,6 +335,48 @@ impl App {
         self.settings().get(name).cloned()
     }
 
+    /// Whether a page's settings come from where the server is started. What was entered in the app
+    /// isn't used then, not even for one that is missing there.
+    pub fn is_fixed(&self, page: &str) -> bool {
+        match page {
+            "signin" => self.cfg.oidc.is_some(),
+            "invites" => self.cfg.invites.is_some(),
+            _ => false,
+        }
+    }
+
+    /// What a setting is in effect.
+    fn in_effect(&self, s: &Setting) -> Option<String> {
+        if !self.is_fixed(s.page) {
+            return self.setting(s.name);
+        }
+        let (o, i) = (self.cfg.oidc.as_ref(), self.cfg.invites.as_ref());
+        match s.name {
+            "oidc_issuer" => o.map(|o| o.issuer.clone()),
+            "oidc_client_id" => o.map(|o| o.client_id.clone()),
+            "oidc_client_secret" => o.and_then(|o| o.client_secret.clone()),
+            "oidc_admin_group" => o.and_then(|o| o.admin_group.clone()),
+            "invite_provider" => i.map(|i| i.provider.name().into()),
+            "invite_url" => i.map(|i| i.url.as_str().trim_end_matches('/').into()),
+            "invite_token" => i.map(|i| i.token.clone()),
+            "invite_days" => i.map(|i| i.days.to_string()),
+            "invite_flow" => i.map(|i| i.flow.clone()),
+            "invite_flow_id" => i.map(|i| i.flow_id.clone()),
+            "invite_groups" => i.map(|i| i.groups.join(", ")),
+            _ => None,
+        }
+        .filter(|v| !v.is_empty())
+    }
+
+    /// Every setting with what it is now.
+    pub fn current(&self) -> Vec<Current> {
+        let one = |s: &Setting| {
+            let value = self.in_effect(s);
+            Current { setting: *s, set: value.is_some(), value: value.filter(|_| s.kind != Kind::Secret), fixed: self.is_fixed(s.page) }
+        };
+        SETTINGS.iter().map(one).collect()
+    }
+
     /// Seals everything again that was sealed with an earlier key, so that key is no longer needed.
     pub async fn renew_secrets(&self) -> Res<usize> {
         let mut steps = vec![];
@@ -391,6 +446,12 @@ impl App {
         for (name, value) in values {
             let s = find(name).ok_or_else(|| Fail::missing("setting"))?;
             let v = check(s, value)?;
+            if self.is_fixed(s.page) {
+                if self.in_effect(s).unwrap_or_default().trim_end_matches('/') == v {
+                    continue;
+                }
+                return Err(Fail::bad(format!("\"{}\" is set where the server is started, so it can't be changed here.", s.label)));
+            }
             if self.setting(name).unwrap_or_default() != v {
                 names.push(s.label);
                 changed.push(s.name);

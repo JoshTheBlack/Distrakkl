@@ -156,6 +156,18 @@ pub struct Person {
     pub picture: Option<String>,
 }
 
+/// An account at the sign-in provider that belongs to someone here.
+#[derive(Serialize, ToSchema)]
+pub struct Identity {
+    pub id: String,
+    pub issuer: String,
+    /// The provider's own ID for them.
+    pub subject: String,
+    pub linked: i64,
+    /// Whether it is at the provider that is set up now.
+    pub current: bool,
+}
+
 const LIST: &str = "SELECT p.id, p.name, p.handle, p.email, p.admin, p.disabled, p.created, p.seen, p.old_password,
     (SELECT COUNT(*) FROM identity i WHERE i.person = p.id), (SELECT COUNT(*) FROM passkey k WHERE k.person = p.id), p.picture FROM person p";
 
@@ -362,6 +374,66 @@ impl App {
         let name = self.person_name(id).await?;
         self.db.run(Stmt::new("DELETE FROM session WHERE person = ?", vals![id])).await?;
         self.record(&by.name, &format!("Signed {name} out everywhere")).await;
+        Ok(())
+    }
+
+    pub async fn identities(&self, by: &User, id: i64) -> Res<Vec<Identity>> {
+        by.needs_admin()?;
+        self.person_name(id).await?;
+        let sql = "SELECT issuer, subject, created FROM identity WHERE person = ? ORDER BY created";
+        let now = self.oidc_entered().map(|o| o.issuer.trim_end_matches('/').to_string());
+        let one = |r: &distrakkl_store::Row| {
+            let (issuer, subject) = (r.text(0).to_string(), r.text(1).to_string());
+            let current = now.as_deref() == Some(issuer.trim_end_matches('/'));
+            Identity { id: hash(&format!("{issuer}#{subject}")), issuer, subject, linked: r.int(2), current }
+        };
+        Ok(self.db.rows(sql, &vals![id]).await?.iter().map(one).collect())
+    }
+
+    /// Connects an account at the provider to someone by hand. An old password stays until they sign
+    /// in that way, in case the wrong account was connected.
+    pub async fn link_identity(&self, by: &User, id: i64, subject: &str) -> Res<Identity> {
+        by.needs_admin()?;
+        let name = self.person_name(id).await?;
+        let subject = subject.trim();
+        if subject.is_empty() || subject.len() > 191 || !subject.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(Fail::bad(
+                "Enter the ID the provider has for them, which it sends as \"sub\". It has no spaces and at most 191 characters.",
+            ));
+        }
+        // As the provider writes it itself, because that is what a sign-in is compared with.
+        let issuer = self.issuer().await?;
+        let taken = "SELECT p.id, p.name FROM identity i JOIN person p ON p.id = i.person WHERE i.issuer = ? AND i.subject = ?";
+        if let Some(r) = self.db.row(taken, &vals![&issuer, subject]).await? {
+            return Err(Fail::bad(if r.int(0) == id {
+                format!("{name} already has that account.")
+            } else {
+                format!("That account already belongs to {} here. Disconnect it there first.", r.text(1))
+            }));
+        }
+        let at = now();
+        self.db
+            .run(Stmt::new("INSERT INTO identity (issuer, subject, person, created) VALUES (?, ?, ?, ?)", vals![&issuer, subject, id, at]))
+            .await?;
+        self.record(&by.name, &format!("Connected an account at the sign-in provider to {name}")).await;
+        Ok(Identity { id: hash(&format!("{issuer}#{subject}")), issuer, subject: subject.into(), linked: at, current: true })
+    }
+
+    /// Disconnects one, and signs the person out, since they may have come in with it.
+    pub async fn unlink_identity(&self, by: &User, id: i64, identity: &str) -> Res<()> {
+        let all = self.identities(by, id).await?;
+        let gone = all.iter().find(|i| i.id == identity).ok_or_else(|| Fail::missing("account"))?;
+        if by.id == id && gone.current && all.iter().filter(|i| i.current).count() == 1 && self.oidc().is_some() {
+            return Err(Fail::bad("That would lock you out yourself."));
+        }
+        let name = self.person_name(id).await?;
+        let mut steps =
+            vec![Stmt::new("DELETE FROM identity WHERE issuer = ? AND subject = ? AND person = ?", vals![&gone.issuer, &gone.subject, id])];
+        if by.id != id {
+            steps.push(Stmt::new("DELETE FROM session WHERE person = ?", vals![id]));
+        }
+        self.db.batch(&steps).await?;
+        self.record(&by.name, &format!("Disconnected an account at the sign-in provider from {name}")).await;
         Ok(())
     }
 

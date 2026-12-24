@@ -278,6 +278,12 @@ impl App {
         (self.cfg.host().into(), self.cfg.origin())
     }
 
+    /// The provider's name for itself, which is part of every identity.
+    pub async fn issuer(&self) -> Res<String> {
+        let o = self.oidc_entered().ok_or_else(|| Fail::bad("No sign-in provider is set up."))?;
+        Ok(self.provider(&o).await?.meta.issuer)
+    }
+
     async fn provider(&self, o: &Oidc) -> Res<Provider> {
         let mut slot = self.provider.lock().await;
         let issuer = &o.issuer;

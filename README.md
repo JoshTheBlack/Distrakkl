@@ -67,7 +67,7 @@ Only versions 1.3.2 and 1.3.3 can be brought over, so update to one of them firs
 4. Start this version on the same folder. It reads `app.db`, writes everything to a new `distrakkl.db`, and says in the log what it brought over and what it couldn't. This takes a few seconds.
 5. If you use a sign-in provider, register the addresses above. For passkeys, the web address must stay the same.
 
-Moving to a sign-in provider? People can connect it on their account page in version 1 first, however they sign in there, and that comes along. Anyone else uses their old password once more, to connect their account to the provider or to add a passkey, or a one-time link from an administrator if they signed in with Plex, Trakt or Simkl. An old password is deleted once it's used, and any that are left are deleted after 90 days.
+Moving to a sign-in provider? People can connect it on their account page in version 1 first, however they sign in there, and that comes along. Anyone else uses their old password once more, to connect their account to the provider or to add a passkey, or a one-time link from an administrator if they signed in with Plex, Trakt or Simkl. An administrator can also connect an account by hand, on that person's page under **Admin**, with the ID the provider has for them (`sub`). An old password is deleted once it's used, and any that are left are deleted after 90 days.
 
 `app.db` isn't changed. To go back, start the old version on it again; anything done in the new version since then stays behind. Once you're happy, delete `app.db`, because it still holds the old passwords in hashed form.
 

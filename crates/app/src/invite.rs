@@ -31,6 +31,14 @@ impl Provider {
             _ => None,
         }
     }
+
+    /// As the settings write it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Authentik => "authentik",
+            Self::PocketId => "pocket-id",
+        }
+    }
 }
 
 #[derive(Clone)]

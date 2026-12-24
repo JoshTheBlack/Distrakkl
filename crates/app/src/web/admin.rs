@@ -357,6 +357,8 @@ async fn person(State(app): State<Arc<App>>, Admin(u): Admin, Path(id): Path<i64
         .db
         .rows("SELECT service, name, synced FROM link WHERE person = ? AND service IN ('trakt', 'simkl') ORDER BY service", &vals![id])
         .await?;
+    let identities = app.identities(&u, id).await?;
+    let mine = app.identities(&u, u.id).await?.into_iter().find(|i| i.current);
     let provider = app.oidc();
     let grouped = provider.as_ref().and_then(|o| o.admin_group.as_deref());
     let body = html! {
@@ -386,6 +388,27 @@ async fn person(State(app): State<Arc<App>>, Admin(u): Admin, Path(id): Path<i64
                 @if p.can_sign_in && id != u.id { (ask(&u, &to, &[("do", "forget-sign-in")], "Remove their ways to sign in", "For a lost or stolen device: their passkeys, sign-in account and API keys stop working. Then send them a one-time link.", "Remove them")) }
                 @if app.cfg.rehearsal { (act(&u, "/view-as", &[("person", &id.to_string())], "", "Look at the app as them")) }
             }
+            @if app.oidc_entered().is_some() || !identities.is_empty() {
+                section.panel.stack {
+                    h2 { "Account at the sign-in provider" }
+                    @if identities.is_empty() { p.dim { "None is connected yet." } }
+                    ul.lines { @for i in &identities {
+                        li {
+                            span.grow { code.long { (i.subject) } br; span.faint { "Connected " (when(&u, i.linked)) @if !i.current { ", at " (i.issuer) ", which isn't in use" } } }
+                            (ask(&u, &to, &[("do", "unlink-identity"), ("identity", &i.id)], "Disconnect", &format!("{} can't sign in with it any more, and is signed out. Nothing else changes.", p.name), "Disconnect"))
+                        }
+                    } }
+                    @if app.oidc_entered().is_some() { details {
+                        summary { "Connect one by hand" }
+                        form.stack method="post" action=(to) {
+                            (csrf(&u))
+                            p { "Whoever has that account can then sign in as " (p.name) ". If they can open a link, a one-time link is safer, because nobody has to copy an ID." }
+                            label { "Their ID at the provider" input name="subject" maxlength="191" required autocomplete="off" spellcheck="false"; span.faint { "What it sends as \"sub\", not a name or email address. In Authentik that is usually the user's UID, a long row of letters and digits." @if let Some(m) = &mine { " Yours is " code.long { (m.subject) } "." } } }
+                            p { button name="do" value="link-identity" { "Connect" } }
+                        }
+                    } }
+                }
+            }
             section.panel.stack {
                 h2 { "Leaving" }
                 @if p.disabled { (act(&u, &to, &[("do", "enable")], "", "Switch account back on")) }
@@ -407,6 +430,8 @@ async fn change_person(State(app): State<Arc<App>>, Path(id): Path<i64>, p: Post
         "enable" => app.set_disabled(&p.user, id, false).await?,
         "disable" => app.set_disabled(&p.user, id, true).await?,
         "sign-out" => app.sign_out(&p.user, id).await?,
+        "link-identity" => app.link_identity(&p.user, id, p.form.get("subject")).await.map(drop)?,
+        "unlink-identity" => app.unlink_identity(&p.user, id, p.form.get("identity")).await?,
         "forget-sign-in" => app.forget_sign_in(&p.user, id).await?,
         "empty" => app.empty_person(&p.user, id).await?,
         "delete" => {
@@ -520,7 +545,7 @@ async fn change_invite(State(app): State<Arc<App>>, p: Posted) -> Res<Response> 
 
 async fn settings(State(app): State<Arc<App>>, Admin(u): Admin, Path(which): Path<String>) -> Res<Html> {
     let (id, title, intro) = PAGES.iter().find(|p| p.0 == which).ok_or_else(|| Fail::missing("page"))?;
-    let now = app.settings();
+    let now = app.current();
     // Services only send people back to an address that was registered with them.
     let more = |name: &str| {
         let s = match name {
@@ -531,17 +556,18 @@ async fn settings(State(app): State<Arc<App>>, Admin(u): Admin, Path(which): Pat
         html! { " There, enter this as the redirect address: " code { (app.callback(s)) } }
     };
     let field = |s: &crate::settings::Setting| {
-        let value = now.get(s.name).map_or("", |v| v);
+        let is = now.iter().find(|c| c.setting.name == s.name);
+        let (value, set) = (is.and_then(|c| c.value.as_deref()).unwrap_or_default(), is.is_some_and(|c| c.set));
         html! {
             @match s.kind {
                 Kind::Switch => (super::shell::check(s.name, "yes", !value.is_empty(), html! { b { (s.label) } br; span.faint { (s.help) (more(s.name)) } })),
                 Kind::Secret => {
                     label {
                         (s.label)
-                        input name=(s.name) type="password" autocomplete="off" placeholder=(if value.is_empty() { "Not set" } else { "Saved. Leave empty to keep it" });
+                        input name=(s.name) type="password" autocomplete="off" placeholder=(if !set { "Not set" } else if is.is_some_and(|c| c.fixed) { "Set" } else { "Saved. Leave empty to keep it" });
                         span.faint { (s.help) (more(s.name)) }
                     }
-                    @if !value.is_empty() { (super::shell::check(&format!("clear:{}", s.name), "yes", false, html! { span.faint { "Remove the saved one" } })) }
+                    @if set && is.is_some_and(|c| !c.fixed) { (super::shell::check(&format!("clear:{}", s.name), "yes", false, html! { span.faint { "Remove the saved one" } })) }
                 }
                 Kind::List => label { (s.label) textarea name=(s.name) rows="2" { (value) } span.faint { (s.help) (more(s.name)) } },
                 _ if !choices(s.name).is_empty() => label {
@@ -558,7 +584,7 @@ async fn settings(State(app): State<Arc<App>>, Admin(u): Admin, Path(which): Pat
         }
     };
     let here = SETTINGS.iter().filter(|s| s.page == *id);
-    let fixed = (*id == "signin" && app.cfg.oidc.is_some()) || (*id == "invites" && app.cfg.invites.is_some());
+    let fixed = app.is_fixed(id);
     let rare: Vec<_> = here.clone().filter(|s| s.advanced).collect();
     let body = html! {
         p.dim { (intro) }

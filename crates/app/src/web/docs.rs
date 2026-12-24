@@ -184,6 +184,8 @@ mod tests {
                 "delete /admin/people/{id}/sessions",
                 "delete /admin/people/{id}/sign-in",
                 "delete /admin/people/{id}/data",
+                "post /admin/people/{id}/identities",
+                "delete /admin/people/{id}/identities/{identity}",
             ],
         ),
         ("/admin/jobs/run", &["post /admin/jobs/{name}/run"]),

@@ -6,8 +6,8 @@ use crate::{
     auth::KeyAdmin,
     error::Fail,
     invite::{Invited, Pending},
-    people::{Open, Person},
-    settings::{Kind, SETTINGS, Setting},
+    people::{Identity, Open, Person},
+    settings::Current,
     shares::Retired,
     web::admin::{Attention, Tried, Upgrade},
 };
@@ -30,6 +30,8 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(change_person, delete_person))
         .routes(routes!(sign_out))
         .routes(routes!(forget_sign_in))
+        .routes(routes!(identities, link_identity))
+        .routes(routes!(unlink_identity))
         .routes(routes!(empty_person))
         .routes(routes!(open_links))
         .routes(routes!(cancel_link))
@@ -123,6 +125,37 @@ async fn change_person(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Path(
     if let Some(off) = c.disabled {
         app.set_disabled(&u, id, off).await?;
     }
+    DONE
+}
+
+/// The accounts at the sign-in provider that someone can sign in with.
+#[utoipa::path(get, path = "/api/v1/admin/people/{id}/identities", tag = "Administration", responses((status = 200, body = Vec<Identity>)))]
+async fn identities(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Path(id): Path<i64>) -> Answer<Vec<Identity>> {
+    Ok(Json(app.identities(&u, id).await?))
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct NewIdentity {
+    /// The provider's own ID for the person, which it sends as `sub`. Not their name or email address.
+    subject: String,
+}
+
+/// Connect an account at the sign-in provider to someone here. Whoever has that account can then sign in as them.
+#[utoipa::path(post, path = "/api/v1/admin/people/{id}/identities", tag = "Administration", request_body = NewIdentity, responses((status = 200, body = Identity)))]
+async fn link_identity(
+    State(app): State<Arc<App>>,
+    KeyAdmin(u): KeyAdmin,
+    Path(id): Path<i64>,
+    Body(n): Body<NewIdentity>,
+) -> Answer<Identity> {
+    Ok(Json(app.link_identity(&u, id, &n.subject).await?))
+}
+
+/// Disconnect such an account, and sign the person out.
+#[utoipa::path(delete, path = "/api/v1/admin/people/{id}/identities/{identity}", tag = "Administration", responses((status = 204)))]
+async fn unlink_identity(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Path((id, identity)): Path<(i64, String)>) -> Done {
+    app.unlink_identity(&u, id, &identity).await?;
     DONE
 }
 
@@ -267,26 +300,10 @@ async fn mail_invite(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Path(id
     DONE
 }
 
-#[derive(Serialize, ToSchema)]
-struct Current {
-    #[serde(flatten)]
-    setting: Setting,
-    /// Never given for a secret.
-    value: Option<String>,
-    /// Whether it is filled in.
-    set: bool,
-}
-
 /// Every setting, what it's for and what it is now.
 #[utoipa::path(get, path = "/api/v1/admin/settings", tag = "Administration", responses((status = 200, body = Vec<Current>)))]
 async fn settings(State(app): State<Arc<App>>, KeyAdmin(_u): KeyAdmin) -> Json<Vec<Current>> {
-    let now = app.settings();
-    let one = |s: &Setting| Current {
-        setting: *s,
-        value: now.get(s.name).filter(|_| s.kind != Kind::Secret).cloned(),
-        set: now.contains_key(s.name),
-    };
-    Json(SETTINGS.iter().map(one).collect())
+    Json(app.current())
 }
 
 /// Change settings, by name. All of them are saved, or none if one isn't right.
