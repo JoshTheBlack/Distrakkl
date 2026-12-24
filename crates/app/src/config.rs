@@ -22,6 +22,8 @@ pub struct Config {
     pub oidc: Option<Oidc>,
     pub invites: Option<invite::Settings>,
     pub mail: Option<mail::Settings>,
+    /// Where people look after their account at the sign-in provider.
+    pub account_url: Option<String>,
     /// Where uploaded files go. Without it they go in the data folder.
     pub s3: Option<S3>,
     /// This is a copy for trying things out: nothing leaves it, and administrators may look at the
@@ -130,6 +132,7 @@ impl Config {
             data_dir,
             invites: invites(https)?,
             mail: mail()?,
+            account_url: var("ACCOUNT_URL")?.map(|v| page(&v).ok_or(format!("ACCOUNT_URL must be {PAGE}"))).transpose()?,
             rehearsal: var("REHEARSAL")?.as_deref() == Some("true"),
             old_keys: old,
             past_keys,
@@ -164,6 +167,16 @@ impl Config {
     pub fn host(&self) -> &str {
         self.app_url.host_str().unwrap_or("localhost")
     }
+}
+
+/// What `page` takes, in words.
+pub const PAGE: &str = "a full address starting with https://, without a user name or password";
+
+/// An address that is safe to give people as a link.
+pub fn page(value: &str) -> Option<String> {
+    let u = Url::parse(value).ok()?;
+    let plain = u.scheme() == "https" && u.host_str().is_some() && u.username().is_empty() && u.password().is_none();
+    plain.then(|| u.into())
 }
 
 fn mail() -> Result<Option<mail::Settings>, String> {
@@ -207,4 +220,25 @@ fn invites(https: bool) -> Result<Option<invite::Settings>, String> {
         return Err("INVITE_DAYS must be from 1 to 30".into());
     }
     Ok(Some(invite::Settings { provider, url, token: required(&["INVITE_TOKEN"])?, days, flow, flow_id, groups }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_plain_encrypted_addresses_become_links() {
+        assert_eq!(page("https://login.test/if/user/").as_deref(), Some("https://login.test/if/user/"));
+        for bad in [
+            "http://login.test/",
+            "javascript:alert(1)",
+            "https://",
+            "https://me:pw@login.test/",
+            "https://me@login.test/",
+            "login.test",
+            "/if/user/",
+        ] {
+            assert_eq!(page(bad), None, "{bad}");
+        }
+    }
 }

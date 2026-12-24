@@ -198,6 +198,20 @@ impl App {
         })
     }
 
+    /// Where someone looks after their account at the sign-in provider. None for whoever has none
+    /// there, and when nobody knows the address.
+    pub async fn account_page(&self, u: &User) -> Res<Option<String>> {
+        let Some(o) = self.oidc() else { return Ok(None) };
+        let known = || {
+            let i = self.invites_entered().filter(|i| i.provider == Provider::Authentik)?;
+            crate::config::page(&format!("{}/if/user/", i.url.as_str().trim_end_matches('/')))
+        };
+        let Some(page) = self.cfg.account_url.clone().or_else(|| self.setting("account_url")).or_else(known) else { return Ok(None) };
+        let mine = self.db.rows("SELECT issuer FROM identity WHERE person = ?", &vals![u.id]).await?;
+        let same = |issuer: &str| issuer.trim_end_matches('/') == o.issuer.trim_end_matches('/');
+        Ok(mine.iter().any(|r| same(r.text(0))).then_some(page))
+    }
+
     /// Makes an invitation at the provider and cancels it again.
     pub async fn test_invites(&self) -> Option<Res<String>> {
         let i = self.invites_entered()?;

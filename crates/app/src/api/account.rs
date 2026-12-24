@@ -55,13 +55,16 @@ struct Me {
     time_zone: String,
     /// The address of your picture.
     picture: Option<String>,
+    /// Where you look after your account at the sign-in provider. Nothing if there is no such page.
+    account_page: Option<String>,
 }
 
 /// Who the key belongs to.
 #[utoipa::path(get, path = "/api/v1/me", tag = "Account", responses((status = 200, body = Me)))]
-async fn me(State(app): State<Arc<App>>, KeyUser(u): KeyUser) -> Json<Me> {
+async fn me(State(app): State<Arc<App>>, KeyUser(u): KeyUser) -> Answer<Me> {
+    let account_page = app.account_page(&u).await?;
     let picture = u.picture.map(|p| app.cfg.link(&format!("/pictures/{p}")));
-    Json(Me { id: u.id, name: u.name, admin: u.admin, time_zone: u.zone_name, picture })
+    Ok(Json(Me { id: u.id, name: u.name, admin: u.admin, time_zone: u.zone_name, picture, account_page }))
 }
 
 #[derive(Deserialize, ToSchema)]

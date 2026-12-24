@@ -90,6 +90,7 @@ async fn show(State(app): State<Arc<App>>, u: User, Query(t): Query<Tab>) -> Res
     let passkeys = if app.oidc().is_none() { app.passkeys(&u).await? } else { vec![] };
     let linked: Vec<_> = app.links(u.id).await?.into_iter().filter(|l| l.linked && l.service != Service::Tmdb).collect();
     let email = app.own_email(&u).await?;
+    let page_there = if tab == "sign-in" { app.account_page(&u).await? } else { None };
     let body = html! {
         nav.tabs aria-label="Your account" { @for (name, label) in TABS { a href={ "/account?tab=" (name) } aria-current=[(name == tab).then_some("page")] { (label) } } }
         @match tab {
@@ -114,6 +115,13 @@ async fn show(State(app): State<Arc<App>>, u: User, Query(t): Query<Tab>) -> Res
                     div.row { input.grow name="label" placeholder="What to call it, such as Phone" maxlength="60" aria-label="Name for the passkey"; button data-passkey="create" { "Add a passkey" } }
                 }
                 (act(&u, "/account/sessions/end", &[], "small", "Sign out everywhere else"))
+            }
+            @if let Some(to) = &page_there {
+                section.panel.stack {
+                    h2 { "Your sign-in, passkeys and other apps" }
+                    p.dim { "Add a passkey, change your name, or open another app you have there." }
+                    p { a.btn href=(to) { "Open your guest page" } }
+                }
             }
             }
             "preferences" => {

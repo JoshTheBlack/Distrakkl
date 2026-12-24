@@ -98,6 +98,13 @@ pub const SETTINGS: &[Setting] = &[
         "Administrators' group",
         "Members of this group at the provider are administrators here, and nobody else is. Leave it empty to choose them here.",
     ),
+    s(
+        "signin",
+        "account_url",
+        Kind::Address,
+        "People's own page at the provider",
+        "Where they look after their passkeys and name, linked from their account page. With Authentik set up under Invitations, leave it empty to use the page there.",
+    ),
     s("invites", "invite_provider", Kind::Text, "Provider", "Those that can make invitations for an app."),
     s("invites", "invite_url", Kind::Address, "Its address", "The one people open, such as https://login.example.com."),
     s(
@@ -303,6 +310,7 @@ fn check(s: &Setting, value: &str) -> Res<String> {
         }
         "zone" if jiff::tz::TimeZone::get(v).is_err() => return no("that isn't a time zone the app knows, such as Europe/London."),
         "tmdb_language" if !(v.len() <= 10 && v.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')) => return no("write it as en-US."),
+        "account_url" => return crate::config::page(v).map_or_else(|| no(&format!("enter {}.", crate::config::PAGE)), Ok),
         _ => {}
     }
     match s.kind {
@@ -335,10 +343,12 @@ impl App {
         self.settings().get(name).cloned()
     }
 
-    /// Whether a page's settings come from where the server is started. What was entered in the app
-    /// isn't used then, not even for one that is missing there.
-    pub fn is_fixed(&self, page: &str) -> bool {
-        match page {
+    /// Whether a setting comes from where the server is started. Those of a provider or mail server
+    /// belong together: what was entered in the app isn't used then, not even for one that is
+    /// missing there.
+    pub fn is_fixed(&self, s: &Setting) -> bool {
+        match s.page {
+            _ if s.name == "account_url" => self.cfg.account_url.is_some(),
             "signin" => self.cfg.oidc.is_some(),
             "invites" => self.cfg.invites.is_some(),
             "email" => self.cfg.mail.is_some(),
@@ -348,11 +358,12 @@ impl App {
 
     /// What a setting is in effect.
     fn in_effect(&self, s: &Setting) -> Option<String> {
-        if !self.is_fixed(s.page) {
+        if !self.is_fixed(s) {
             return self.setting(s.name);
         }
         let (o, i, m) = (self.cfg.oidc.as_ref(), self.cfg.invites.as_ref(), self.cfg.mail.as_ref());
         match s.name {
+            "account_url" => self.cfg.account_url.clone(),
             "oidc_issuer" => o.map(|o| o.issuer.clone()),
             "oidc_client_id" => o.map(|o| o.client_id.clone()),
             "oidc_client_secret" => o.and_then(|o| o.client_secret.clone()),
@@ -378,7 +389,7 @@ impl App {
     pub fn current(&self) -> Vec<Current> {
         let one = |s: &Setting| {
             let value = self.in_effect(s);
-            Current { setting: *s, set: value.is_some(), value: value.filter(|_| s.kind != Kind::Secret), fixed: self.is_fixed(s.page) }
+            Current { setting: *s, set: value.is_some(), value: value.filter(|_| s.kind != Kind::Secret), fixed: self.is_fixed(s) }
         };
         SETTINGS.iter().map(one).collect()
     }
@@ -452,8 +463,8 @@ impl App {
         for (name, value) in values {
             let s = find(name).ok_or_else(|| Fail::missing("setting"))?;
             let v = check(s, value)?;
-            if self.is_fixed(s.page) {
-                if self.in_effect(s).unwrap_or_default().trim_end_matches('/') == v {
+            if self.is_fixed(s) {
+                if self.in_effect(s).unwrap_or_default().trim_end_matches('/') == v.trim_end_matches('/') {
                     continue;
                 }
                 return Err(Fail::bad(format!("\"{}\" is set where the server is started, so it can't be changed here.", s.label)));
@@ -545,6 +556,8 @@ mod tests {
         assert!(f("smtp_port", "99999").is_err());
         assert!(f("invite_days", "31").is_err() && f("invite_flow", "a/../b").is_err() && f("invite_provider", "okta").is_err());
         assert!(f("zone", "Mars/Base").is_err() && f("zone", "Europe/London").is_ok());
+        assert_eq!(f("account_url", "https://login.test/if/user/").as_deref(), Ok("https://login.test/if/user/"));
+        assert!(f("account_url", "http://login.test/if/user/").is_err());
         assert!(f("tmdb_language", "en&x=1").is_err());
     }
 

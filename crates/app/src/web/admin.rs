@@ -590,15 +590,19 @@ async fn settings(State(app): State<Arc<App>>, Admin(u): Admin, Path(which): Pat
         }
     };
     let here = SETTINGS.iter().filter(|s| s.page == *id);
-    let fixed = app.is_fixed(id);
+    let (set, open): (Vec<_>, Vec<_>) = here.clone().filter(|s| !s.advanced).partition(|s| app.is_fixed(s));
     let rare: Vec<_> = here.clone().filter(|s| s.advanced).collect();
     let body = html! {
         p.dim { (intro) }
         form.panel.stack method="post" {
             (csrf(&u))
-            fieldset disabled[fixed] { @for s in here.filter(|s| !s.advanced) { (field(s)) } }
+            @if !set.is_empty() {
+                fieldset disabled { @for s in &set { (field(s)) } }
+                p.dim { "These are set where the server is started, so they can't be changed here." }
+            }
+            @if !open.is_empty() { fieldset { @for s in &open { (field(s)) } } }
             @if !rare.is_empty() { details { summary { "Advanced" } div.stack { @for s in &rare { (field(s)) } } } }
-            @if fixed { p.dim { "These are set where the server is started, so they can't be changed here." } } @else { p { button.main { "Save" } } }
+            @if !open.is_empty() || !rare.is_empty() { p { button.main { "Save" } } }
         }
         @if *id == "invites" && app.oidc().is_none() { p { "People sign in with passkeys now, so these aren't used. Links for new people are made on the " a href="/admin/people" { "People" } " page." } }
         @if *id == "signin" { (provider(&app, &u).await?) }
@@ -652,7 +656,7 @@ async fn leave_provider(State(app): State<Arc<App>>, p: Posted) -> Res<Response>
 async fn save_settings(State(app): State<Arc<App>>, Path(which): Path<String>, p: Posted) -> Res<Response> {
     let p = p.admin()?;
     let mut values = vec![];
-    for s in SETTINGS.iter().filter(|s| s.page == which) {
+    for s in SETTINGS.iter().filter(|s| s.page == which && !app.is_fixed(s)) {
         let v = p.form.get(s.name);
         // A secret is never sent to the browser, so an empty box means it wasn't touched.
         if s.kind == Kind::Secret && v.is_empty() && !p.form.has(&format!("clear:{}", s.name)) {
