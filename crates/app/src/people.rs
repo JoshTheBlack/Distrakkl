@@ -178,7 +178,7 @@ pub struct Passkey {
     pub last_used: i64,
 }
 
-fn tidy(s: &str, most: usize) -> String {
+pub fn tidy(s: &str, most: usize) -> String {
     s.trim().chars().filter(|c| !c.is_control()).take(most).collect()
 }
 

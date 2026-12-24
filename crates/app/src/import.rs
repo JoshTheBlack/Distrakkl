@@ -458,12 +458,15 @@ fn people(c: &Connection, b: &mut Batch, report: &mut Report, vault: &Vault, key
     })?;
     let sql = "SELECT u.*, p.*, u.id AS id, EXISTS (SELECT 1 FROM distrakt_months m WHERE m.user_id = u.id) AS tracks, u.created_at AS created_at, d.network_emojis_json, d.default_network_emoji,
         CASE COALESCE(l.post_link_kind, l.preferred_kind) WHEN 'token' THEN 's/' || l.token WHEN 'username' THEN 'u/' || lower(u.username) WHEN 'slug' THEN 'c/' || lower(l.custom_slug) END AS post_link
+        , (SELECT i.display_name FROM linked_identities i WHERE i.user_id = u.id AND i.display_name <> '' ORDER BY i.id LIMIT 1) AS known_as
         FROM users u LEFT JOIN share_links l ON l.user_id = u.id LEFT JOIN user_prefs p ON p.user_id = u.id LEFT JOIN distrakt_prefs d ON d.user_id = u.id";
     each(c, sql, |r| {
         let id = n(r, "id");
         let handle = s(r, "username");
         let handle = if handle.is_empty() { format!("person-{}", id.unwrap_or(0)) } else { handle };
-        let name = Some(s(r, "display_name")).filter(|v| !v.is_empty()).unwrap_or_else(|| handle.clone());
+        // Someone who only ever came in through another service has no user name, just what they were called there.
+        let called = [s(r, "display_name"), s(r, "username"), s(r, "known_as"), handle.clone()];
+        let name = called.iter().map(|v| crate::people::tidy(v, 100)).find(|v| !v.is_empty()).unwrap_or_default();
         // The old filters used the same minus sign for "never", so they carry over as written.
         let filter = |media: &str| {
             let each = |c: &str| {
