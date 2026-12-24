@@ -5,8 +5,14 @@ use crate::error::{Fail, Res};
 use image::{DynamicImage, ImageFormat, ImageReader, Limits, imageops::FilterType};
 use std::io::Cursor;
 
+/// The largest file, in bytes.
+const MOST: usize = 5 << 20;
+
 pub fn read(body: &[u8]) -> Res<DynamicImage> {
     let no = |e: String| Fail::bad("That picture couldn't be read. Use a PNG, JPEG or WebP file of up to 5 MB.").detail(e);
+    if body.len() > MOST {
+        return Err(no("too large".into()));
+    }
     let mut r = ImageReader::new(Cursor::new(body)).with_guessed_format().map_err(|e| no(e.to_string()))?;
     // A tiny file can claim to be enormous once unpacked.
     let mut limits = Limits::default();

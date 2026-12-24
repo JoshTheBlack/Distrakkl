@@ -68,7 +68,11 @@ impl App {
                     tracing::error!("a job couldn't be started: {e}");
                     continue;
                 }
-                let done = self.clone().job(name).await;
+                let (app, which) = (self.clone(), *name);
+                // On its own, so that one that breaks doesn't take the others with it.
+                let done = tokio::spawn(async move { app.job(which).await })
+                    .await
+                    .unwrap_or_else(|e| Err(Fail::new(500, "That stopped unexpectedly.").detail(e)));
                 let (failed, note, wait) = match done {
                     Ok(note) => (0, note, *every),
                     Err(f) => {

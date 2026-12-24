@@ -19,7 +19,19 @@ pub struct Sqlite {
     /// Makes writers wait without holding a thread each.
     turn: Queue<()>,
     readers: Arc<Mutex<Vec<Connection>>>,
-    free: Semaphore,
+    free: Arc<Semaphore>,
+}
+
+/// A reader on loan. It goes back however the query ends, or there would soon be none left.
+struct Loan {
+    reader: Option<Connection>,
+    home: Arc<Mutex<Vec<Connection>>>,
+}
+
+impl Drop for Loan {
+    fn drop(&mut self) {
+        self.home.lock().unwrap_or_else(PoisonError::into_inner).extend(self.reader.take());
+    }
 }
 
 fn open(path: &PathBuf, write: bool) -> rusqlite::Result<Connection> {
@@ -48,7 +60,7 @@ impl Sqlite {
                 writer: Arc::new(Mutex::new(writer)),
                 turn: Queue::new(()),
                 readers: Arc::new(Mutex::new(readers)),
-                free: Semaphore::new(READERS),
+                free: Arc::new(Semaphore::new(READERS)),
             })
         })
         .await
@@ -125,14 +137,15 @@ impl Driver for Sqlite {
 
     fn query<'a>(&'a self, sql: &'a str, args: &'a [Val]) -> Fut<'a, Vec<Row>> {
         Box::pin(async move {
-            let _permit = self.free.acquire().await.map_err(|e| Error::Failed(e.to_string()))?;
-            let (readers, sql, args) = (self.readers.clone(), sql.to_owned(), args.to_vec());
+            let permit = self.free.clone().acquire_owned().await.map_err(|e| Error::Failed(e.to_string()))?;
+            let (home, sql, args) = (self.readers.clone(), sql.to_owned(), args.to_vec());
             blocking(move || {
-                let c = readers.lock().unwrap_or_else(PoisonError::into_inner).pop();
-                let c = c.ok_or_else(|| Error::Failed("no reader available".into()))?;
-                let out = read(&c, &sql, &args);
-                readers.lock().unwrap_or_else(PoisonError::into_inner).push(c);
-                out
+                // Kept until the reader is back. Whoever asked may have stopped waiting, and the
+                // query goes on regardless.
+                let _permit = permit;
+                let reader = home.lock().unwrap_or_else(PoisonError::into_inner).pop();
+                let loan = Loan { reader, home };
+                read(loan.reader.as_ref().ok_or_else(|| Error::Failed("no reader available".into()))?, &sql, &args)
             })
             .await
         })

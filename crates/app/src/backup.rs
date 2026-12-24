@@ -5,9 +5,11 @@
 use crate::{
     App,
     auth::User,
+    distrakt::{EPISODES, SEASONS},
     error::{Fail, Res},
     ids::now,
     links::Service,
+    people,
     ranker::{Backup, service},
 };
 use distrakkl_rules::{day, post::Layout};
@@ -20,6 +22,9 @@ const FORMAT: &str = "distrakkl tracker 1";
 
 /// Titles nobody here has heard of are looked up one by one, which is as many as anyone waits for.
 const LOOK_UP: usize = 150;
+
+/// The most viewings in one file.
+const MOST_SEEN: usize = 200_000;
 
 const KINDS: [&str; 6] = ["new", "returning", "completed", "abandoned", "off", "later"];
 
@@ -182,6 +187,12 @@ impl App {
         if let Some(l) = &file.layout {
             l.check().map_err(Fail::bad)?;
         }
+        if file.titles.iter().map(|t| t.seen.len()).sum::<usize>() > MOST_SEEN {
+            return Err(Fail::bad(format!("That file has more than {MOST_SEEN} viewings in it.")));
+        }
+        // Numbers in a file can be anything, and others here are worked out from them.
+        let past = |at: i64| at.clamp(0, now());
+        let count = |n: Option<i64>| n.map(|n| n.clamp(*EPISODES.start(), *EPISODES.end()));
         let wanted: Vec<_> = file.titles.iter().map(|t| (t.movie, &t.ids)).collect();
         let found = self.recognise(&wanted).await?;
         // Keyed as the tables are: two entries of a file can turn out to be one title.
@@ -194,27 +205,30 @@ impl App {
         let this = day::month_of(u.today());
         for (t, id) in file.titles.iter().zip(found) {
             let Some(id) = id else {
-                lost.push(t.name.chars().filter(|c| !c.is_control()).take(100).collect());
+                lost.push(people::tidy(&t.name, 100));
                 continue;
             };
-            for s in t.seasons.iter().filter(|s| s.season > 0 && ["watching", "rewatch", "dismissed"].contains(&s.state.as_str())) {
-                tracked.insert((id, s.season), vals![u.id, id, s.season, s.added, s.state.as_str()].to_vec());
+            let known = |s: &&Season| {
+                s.season > 0 && SEASONS.contains(&s.season) && ["watching", "rewatch", "dismissed"].contains(&s.state.as_str())
+            };
+            for s in t.seasons.iter().filter(known) {
+                tracked.insert((id, s.season), vals![u.id, id, s.season, past(s.added), s.state.as_str()].to_vec());
             }
             if let Some(at) = t.to_watch {
-                to_watch.insert(id, vals![u.id, id, at].to_vec());
+                to_watch.insert(id, vals![u.id, id, past(at)].to_vec());
             }
             if let Some(at) = t.hidden {
-                hidden.insert(id, vals![u.id, id, at].to_vec());
+                hidden.insert(id, vals![u.id, id, past(at)].to_vec());
             }
-            for e in &t.record {
+            for e in t.record.iter().filter(|e| SEASONS.contains(&e.season)) {
                 let month = day::parse_month(&e.month).filter(|m| (this - 1200..=this + 24).contains(m));
                 let (Some(month), Some(kind)) = (month, KINDS.into_iter().find(|k| *k == e.kind)) else { continue };
-                let note: String = e.note.chars().filter(|c| !c.is_control()).take(100).collect();
-                let row = vals![u.id, month, id, e.season, kind, e.watched, e.total, note, e.created].to_vec();
+                let note = people::tidy(&e.note, 100);
+                let row = vals![u.id, month, id, e.season, kind, count(e.watched), count(e.total), note, past(e.created)].to_vec();
                 lines.insert((id, month, e.season, kind), row);
             }
             for (season, number, at, from) in &t.seen {
-                if *season >= 0 && *number >= 0 && (0..=now() + 86_400).contains(at) {
+                if SEASONS.contains(season) && EPISODES.contains(number) && (0..=now() + 86_400).contains(at) {
                     plays.insert((id, *season, *number, *at), Service::parse(from).map_or("here", Service::name));
                 }
             }

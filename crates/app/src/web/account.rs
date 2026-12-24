@@ -340,7 +340,7 @@ async fn confirm_email(State(app): State<Arc<App>>, u: User, Path(token): Path<S
 
 async fn letters(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
     if p.form.has("now") {
-        let sent = app.send_letter(&p.user, Letter::parse(p.form.get("now"))?).await?;
+        let sent = app.send_letter_now(&p.user, Letter::parse(p.form.get("now"))?).await?;
         let body = html! { h1 { "Email" } p { @if sent { "It's on its way." } @else { "There's nothing to write about just now." } } p { a.btn href="/account" { "Back to your account" } } };
         return Ok(page(&app, &p.user, "Email", At::Account, "narrow stack", body).into_response());
     }

@@ -17,6 +17,7 @@ mod invite;
 mod jobs;
 mod letters;
 mod libraries;
+mod limits;
 mod links;
 mod listing;
 mod lookup;
@@ -90,7 +91,8 @@ pub struct App {
     /// Until when the sign-in provider is taken to be out of reach.
     provider_away: AtomicI64,
     guessing: Mutex<()>,
-    guesses: SyncMutex<HashMap<String, (i64, u32)>>,
+    guesses: SyncMutex<limits::Tries>,
+    mailed: SyncMutex<limits::Tries>,
     usage: SyncMutex<HashMap<i64, (i64, u32)>>,
     /// The networks offered in the calendar's filter, and when they were counted.
     networks: SyncMutex<(i64, Arc<Vec<String>>)>,
@@ -235,6 +237,7 @@ async fn run() -> Result<(), String> {
         provider_away: Default::default(),
         guessing: Default::default(),
         guesses: Default::default(),
+        mailed: Default::default(),
         usage: Default::default(),
         networks: Default::default(),
         logos: Default::default(),

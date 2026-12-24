@@ -23,12 +23,19 @@ use distrakkl_rules::{
 };
 use distrakkl_store::{Error, Row, Stmt, Val, vals};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    ops::RangeInclusive,
+};
 use utoipa::ToSchema;
 
 /// Only what was watched this recently raises a question, so that linking a service with ten years
 /// of history doesn't raise hundreds.
 const RECENT: i64 = 30 * 86_400;
+
+/// The numbers seasons and episodes can have. Some shows count seasons by the year.
+pub const SEASONS: RangeInclusive<i64> = 0..=9_999;
+pub const EPISODES: RangeInclusive<i64> = 0..=99_999;
 
 /// One season, or one film when `season` is 0.
 #[derive(Clone, Debug, Serialize, ToSchema)]
@@ -711,6 +718,7 @@ impl App {
 
     /// Takes a season off the list without a trace, and without asking about it again.
     pub async fn drop_season(&self, u: &User, title: i64, season: i64) -> Res<()> {
+        self.title_name(title).await?;
         let sql = "DELETE FROM month_line WHERE person = ? AND title = ? AND season = ? AND month >= ? AND kind IN ('new', 'returning')";
         let lines = Stmt::new(sql, vals![u.id, title, season, day::month_of(u.today())]);
         self.db.batch(&[self.track(u.id, title, season, "dismissed", now()), lines]).await?;
@@ -778,6 +786,7 @@ impl App {
 
     /// Removes one line from one month's record.
     pub async fn drop_line(&self, u: &User, month: i64, title: i64, season: i64, kind: &str) -> Res<()> {
+        self.title_name(title).await?;
         let step = if kind == Part::Movies.name() {
             // Kept as a note, because the plays that put it there stay.
             self.line(u.id, month, (title, 0), "off", None, "")
@@ -823,12 +832,13 @@ impl App {
     }
 
     /// Marks an episode as seen, or everything up to it. Season and episode are 0 for a film.
-    /// Nothing is sent to a linked service. A moment of 0 is one nobody remembers. Returns the moment written down, which is what undoing
-    /// it goes by.
+    /// Nothing is sent to a linked service. A moment of 0 is one nobody remembers. Returns the moment
+    /// written down, which is what undoing it goes by.
     pub async fn saw(&self, u: &User, title: i64, season: i64, number: i64, up_to: bool, at: Option<i64>) -> Res<i64> {
         let movie =
             self.db.row("SELECT movie FROM title WHERE id = ?", &vals![title]).await?.ok_or_else(|| Fail::missing("title"))?.flag(0);
-        if movie != (season == 0 && number == 0) || at.is_some_and(|t| t > now() + 60 || t < 0) {
+        let real = SEASONS.contains(&season) && EPISODES.contains(&number) && at.is_none_or(|t| (0..=now() + 60).contains(&t));
+        if !real || movie != (season == 0 && number == 0) {
             return Err(Fail::bad("That can't be marked as seen."));
         }
         let at = at.unwrap_or(now());

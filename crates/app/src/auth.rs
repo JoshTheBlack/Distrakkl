@@ -44,6 +44,9 @@ const AWAY: i64 = 30;
 /// API keys stop working once the provider hasn't vouched for their owner for this long. Using a
 /// key has the owner's session confirmed too, so this is only reached after signing out everywhere.
 const KEY_OWNER_LIMIT: i64 = 14 * 86_400;
+/// The same after the provider has ended someone's last session here. That can mean they signed out
+/// there, or that they no longer have an account, and it doesn't say which.
+const KEY_ENDED_LIMIT: i64 = 86_400;
 /// How old the provider's word about a key's owner may be before it is asked again.
 const KEY_RECHECK: i64 = 15 * 60;
 
@@ -175,6 +178,11 @@ fn login_failed(detail: impl ToString) -> Fail {
 
 fn provider_down(e: impl ToString) -> Fail {
     Fail::new(502, "The sign-in service is not responding. Please try again shortly.").detail(e)
+}
+
+/// Whether an answer says to come back later. That is no refusal, however much its number looks like one.
+fn later(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 425 | 429)
 }
 
 /// What a one-time link is for.
@@ -359,15 +367,38 @@ impl App {
             None => form.push(("client_id", &o.client_id)),
         }
         let r = req.form(&form).send().await.map_err(provider_down)?;
-        if r.status().is_client_error() {
-            tracing::info!(status = r.status().as_u16(), "the provider refused a token request");
+        if r.status().is_client_error() && !later(r.status()) {
+            let status = r.status().as_u16();
+            let why = r.json::<Value>().await.unwrap_or_default();
+            // Then it's this app that was refused, as after a change of its secret, and nobody has to go for that.
+            if why["error"] == "invalid_client" {
+                return Err(provider_down("the provider doesn't accept the client ID or secret"));
+            }
+            tracing::info!(status, "the provider refused a token request");
             return Ok(None);
         }
         r.error_for_status().map_err(provider_down)?.json().await.map(Some).map_err(provider_down)
     }
 
+    /// What the provider says about whoever an access token is for. `Ok(None)` means it refused.
+    async fn user_info(&self, url: &str, access: &str) -> Res<Option<Value>> {
+        let r = self.net.trusted().get(url).timeout(PATIENCE).bearer_auth(access).send().await.map_err(provider_down)?;
+        if r.status().is_client_error() && !later(r.status()) {
+            return Ok(None);
+        }
+        r.error_for_status().map_err(provider_down)?.json().await.map(Some).map_err(provider_down)
+    }
+
+    fn no_answer(f: Fail, renewed: Option<Tokens>) -> Check {
+        f.log();
+        Check::Unreachable(renewed)
+    }
+
     async fn confirm(&self, o: &Oidc, subjects: &[String], t: &Tokens) -> Check {
-        let Ok(p) = self.provider(o).await else { return Check::Unreachable(None) };
+        let p = match self.provider(o).await {
+            Ok(p) => p,
+            Err(f) => return Self::no_answer(f, None),
+        };
         let mut access = t.access.clone();
         let mut renewed = None;
         // Renewing is what proves somebody is still allowed in: some providers keep answering
@@ -383,7 +414,7 @@ impl App {
                     });
                 }
                 Ok(None) => return Check::Ended,
-                Err(_) => return Check::Unreachable(None),
+                Err(f) => return Self::no_answer(f, None),
             }
         }
         let Some(url) = &p.meta.userinfo_endpoint else {
@@ -394,14 +425,10 @@ impl App {
                 Err(_) => Check::Ended,
             };
         };
-        match self.net.trusted().get(url).timeout(PATIENCE).bearer_auth(&access).send().await {
-            Ok(r) if r.status().is_success() => {
-                let Ok(v) = r.json::<Value>().await else { return Check::Unreachable(renewed) };
-                let known = subjects.iter().any(|s| same(s, v["sub"].as_str().unwrap_or_default()));
-                if known { Check::Valid(renewed, v) } else { Check::Ended }
-            }
-            Ok(r) if r.status().is_client_error() => Check::Ended,
-            _ => Check::Unreachable(renewed),
+        match self.user_info(url, &access).await {
+            Ok(Some(v)) if subjects.iter().any(|s| same(s, v["sub"].as_str().unwrap_or_default())) => Check::Valid(renewed, v),
+            Ok(_) => Check::Ended,
+            Err(f) => Self::no_answer(f, renewed),
         }
     }
 
@@ -517,8 +544,7 @@ impl App {
     }
 
     async fn key_user(&self, headers: &HeaderMap) -> Res<Option<(User, bool)>> {
-        let key = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-        let Some(key) = key else { return Ok(None) };
+        let Some(key) = api_key(headers) else { return Ok(None) };
         let sql = format!(
             "SELECT k.id, k.writes, k.used, {PERSON} FROM api_key k JOIN person p ON p.id = k.person WHERE k.hash = ? AND (k.expires = 0 OR k.expires > ?) AND p.disabled = 0 AND p.seen > ?"
         );
@@ -542,8 +568,8 @@ impl App {
 
     /// When the key of a request stops working; 0 for never.
     pub async fn key_ends(&self, headers: &HeaderMap) -> Res<i64> {
-        let key = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
-        let row = self.db.row("SELECT expires FROM api_key WHERE hash = ?", &vals![hash(key)]).await?;
+        let sql = "SELECT expires FROM api_key WHERE hash = ?";
+        let row = self.db.row(sql, &vals![hash(api_key(headers).unwrap_or_default())]).await?;
         Ok(row.ok_or_else(|| Fail::missing("key"))?.int(0))
     }
 
@@ -552,11 +578,11 @@ impl App {
         if self.cfg.https() { "__Host-session" } else { "session" }
     }
 
-    /// The secret that names the session a request belongs to.
     pub async fn user(&self, id: i64) -> Res<Option<User>> {
         Ok(self.db.row(&format!("SELECT {PERSON} FROM person p WHERE p.id = ?"), &vals![id]).await?.map(|r| user(&r, 0)))
     }
 
+    /// The secret that names the session a request belongs to.
     pub fn session_secret(&self, headers: &HeaderMap) -> Option<String> {
         cookie(headers, self.session_cookie())
     }
@@ -645,6 +671,11 @@ impl App {
         tracing::warn!("There is no administrator yet. Open this address within a day to become the first: {link}");
         Ok(())
     }
+}
+
+/// The API key a request came with.
+fn api_key(headers: &HeaderMap) -> Option<&str> {
+    headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
 }
 
 pub fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -934,17 +965,7 @@ pub async fn callback(State(app): State<Arc<App>>, Query(q): Query<Callback>, he
     // Many providers give names and groups only when asked separately. That counts only if it is
     // about the same person.
     if let Some(url) = &p.meta.userinfo_endpoint {
-        let info: Value = app
-            .net
-            .trusted()
-            .get(url)
-            .bearer_auth(&reply.access_token)
-            .send()
-            .await
-            .map_err(provider_down)?
-            .json()
-            .await
-            .map_err(provider_down)?;
+        let info = app.user_info(url, &reply.access_token).await?.ok_or_else(|| login_failed("user information refused"))?;
         if App::admin_by_group(&o, &claims) == Some(true) && info["groups"].is_null() {
             tracing::warn!(
                 "The sign-in provider names someone's groups when they sign in, but not when asked again. Administrators will lose that role within minutes. Have it include the groups in its user information too."
@@ -1088,29 +1109,6 @@ impl App {
         } else {
             Err(Fail::new(403, "That user name and password don't match, or have already been used to switch over."))
         }
-    }
-
-    pub fn allow_guess(&self, who: &str) -> Res<()> {
-        let mut map = self.guesses.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, (since, _)| now() - *since < 900);
-        // Checked before anything is added, so that made-up names can't fill the memory.
-        let refused = || Err(Fail::new(429, "Too many attempts. Wait 15 minutes and try again."));
-        if map.values().map(|v| v.1).sum::<u32>() >= 200 {
-            return refused();
-        }
-        let n = &mut map.entry(who.chars().take(100).collect()).or_insert((now(), 0)).1;
-        *n += 1;
-        if *n > 6 { refused() } else { Ok(()) }
-    }
-
-    /// Keeps a runaway script or a stolen session from slowing the app down for everyone.
-    pub fn allow(&self, who: i64) -> Res<()> {
-        let mut map = self.usage.lock().unwrap_or_else(|e| e.into_inner());
-        let minute = now() / 60;
-        map.retain(|_, (m, _)| *m == minute);
-        let n = &mut map.entry(who).or_insert((minute, 0)).1;
-        *n += 1;
-        if *n > 600 { Err(Fail::new(429, "Too many requests. Wait a minute and try again.")) } else { Ok(()) }
     }
 }
 
@@ -1329,13 +1327,20 @@ pub async fn backchannel_logout(State(app): State<Arc<App>>, Form(f): Form<Logou
         }
         let theirs = "person IN (SELECT person FROM identity WHERE issuer = ? AND subject = ?)";
         let iss = c["iss"].as_str().unwrap_or_default();
-        let end = match (c["sid"].as_str(), c["sub"].as_str()) {
-            (Some(sid), Some(sub)) => Stmt::new(format!("DELETE FROM session WHERE sid = ? AND {theirs}"), vals![hash(sid), iss, sub]),
-            (Some(sid), None) => Stmt::new("DELETE FROM session WHERE sid = ?", vals![hash(sid)]),
-            (None, Some(sub)) => Stmt::new(format!("DELETE FROM session WHERE {theirs}"), vals![iss, sub]),
+        let (which, args) = match (c["sid"].as_str(), c["sub"].as_str()) {
+            (Some(sid), Some(sub)) => (format!("sid = ? AND {theirs}"), vals![hash(sid), iss, sub].to_vec()),
+            (Some(sid), None) => ("sid = ?".into(), vals![hash(sid)].to_vec()),
+            (None, Some(sub)) => (theirs.into(), vals![iss, sub].to_vec()),
             _ => return Err(login_failed("logout notice names nobody")),
         };
-        let ended = app.db.run(end).await?;
+        let people = app.db.rows(&format!("SELECT DISTINCT person FROM session WHERE {which}"), &args).await?;
+        let mut steps = vec![Stmt::new(format!("DELETE FROM session WHERE {which}"), args)];
+        // Without a session there is nothing left to ask the provider with, so their API keys don't get the usual time.
+        let sql =
+            "UPDATE person SET seen = ? WHERE id = ? AND seen > ? AND NOT EXISTS (SELECT 1 FROM session s WHERE s.person = person.id)";
+        let seen = now() - KEY_OWNER_LIMIT + KEY_ENDED_LIMIT;
+        steps.extend(people.iter().map(|p| Stmt::new(sql, vals![seen, p.int(0), seen])));
+        let ended = app.db.batch(&steps).await?[0];
         tracing::info!(ended, "the provider ended sessions");
         Ok(())
     };

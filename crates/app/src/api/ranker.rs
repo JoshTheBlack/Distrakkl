@@ -21,7 +21,7 @@ use axum::{
 };
 use distrakkl_rules::place::{Answer as Say, Range};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -278,8 +278,7 @@ async fn place_all(
     Body(s): Body<Several>,
 ) -> Answer<Changed> {
     let b = at(&app, &u, id, v).await?;
-    let mut seen = HashSet::new();
-    let which: Vec<_> = s.titles.iter().map(|p| (p.title, p.season)).filter(|k| seen.insert(*k)).collect();
+    let which: Vec<_> = s.titles.iter().map(|p| (p.title, p.season)).collect();
     changed(if s.remove { app.remove_items(&u, &b, &which).await? } else { app.place_all(&u, &b, &which, s.tier, s.position).await? })
 }
 
@@ -512,8 +511,7 @@ async fn restore_items(
     Asked(v): Asked<At>,
     Body(s): Body<Back>,
 ) -> Answer<Changed> {
-    let mut seen = HashSet::new();
-    let which: Vec<_> = s.titles.iter().map(|p| (p.title, p.season)).filter(|k| seen.insert(*k)).collect();
+    let which: Vec<_> = s.titles.iter().map(|p| (p.title, p.season)).collect();
     changed(app.restore_items(&u, &at(&app, &u, id, v).await?, &which).await?)
 }
 

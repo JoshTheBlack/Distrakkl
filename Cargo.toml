@@ -19,7 +19,6 @@ tokio = { version = "1.54", default-features = false, features = ["rt-multi-thre
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
 strip = true
 
 # Built in a fraction of the time, with everything we didn't write as fast as in a release.

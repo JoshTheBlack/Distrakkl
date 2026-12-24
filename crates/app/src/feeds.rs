@@ -66,7 +66,8 @@ impl App {
     pub async fn feed(&self, secret: &str) -> Res<(String, String)> {
         let sql = "SELECT f.id, f.person, f.name, f.query, f.all_day, f.used FROM feed f JOIN person p ON p.id = f.person WHERE f.hash = ? AND p.disabled = 0";
         let r = self.db.row(sql, &vals![hash(secret)]).await?.ok_or_else(|| Fail::new(404, "There is no such calendar."))?;
-        self.allow(r.int(1))?;
+        // Counted apart from the owner's own use: whoever has the address could lock them out otherwise.
+        self.allow(-r.int(1))?;
         let u = self.user(r.int(1)).await?.ok_or_else(|| Fail::missing("person"))?;
         let (kind, filter) = parse_query(r.text(3))?;
         // A little of the past stays, so that yesterday evening doesn't vanish overnight.

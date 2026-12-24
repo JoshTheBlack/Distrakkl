@@ -67,6 +67,19 @@ pub struct Reading {
     pub says: String,
 }
 
+/// Says that a read ended, whatever ended it. Without that, one that broke would be shown as going on
+/// for good, and none could be started again.
+struct Busy<'a>(&'a App, i64, Service);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        let mut all = self.0.reading.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = all.get_mut(&(self.1, self.2)).filter(|r| r.busy) {
+            *r = Reading { busy: false, says: "Reading stopped unexpectedly. Try it again.".into() };
+        }
+    }
+}
+
 impl App {
     /// Starts reading someone's history if it's due, and waits a moment for it, because usually
     /// there is little to read and the page can then show it.
@@ -114,6 +127,7 @@ impl App {
             }
             all.insert((person, service), Reading { busy: true, says: "Starting".into() });
         }
+        let _busy = Busy(self, person, service);
         // Two at once would do everything twice.
         let turn = self.turns.lock().unwrap_or_else(|e| e.into_inner()).entry((person, service)).or_default().clone();
         let _turn = turn.lock().await;

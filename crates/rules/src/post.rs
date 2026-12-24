@@ -227,6 +227,9 @@ impl Layout {
             return Err("A layout has one to five posts, each with up to 20 sections.".into());
         }
         for p in &self.posts {
+            if p.name.chars().count() > 60 || p.name.contains(char::is_control) {
+                return Err("A post's name can be at most 60 characters long.".into());
+            }
             for s in &p.sections {
                 if s.heading.len() > 200 {
                     return Err("A heading can be at most 200 characters long.".into());

@@ -71,11 +71,11 @@ pub async fn ask(pace: &Pace, name: &str, make: impl Fn() -> reqwest::RequestBui
                 last = format!("{name} answered {}", r.status());
                 let asked = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
                 let wait = Duration::from_secs(asked.unwrap_or(1 << attempt));
+                // A long wait means the allowance for the day is gone, and waiting here won't help.
+                if wait > Duration::from_secs(60) {
+                    return Err(trouble(format!("{last}, and to come back in {}s", wait.as_secs())));
+                }
                 if r.status() == 429 {
-                    // A long wait means the allowance for the day is gone, and waiting here won't help.
-                    if wait > Duration::from_secs(60) {
-                        return Err(trouble(format!("{last}, and to come back in {}s", wait.as_secs())));
-                    }
                     pace.hold(wait);
                 }
                 wait
@@ -95,7 +95,6 @@ pub async fn json(r: reqwest::Response, name: &str) -> Res<Value> {
     r.json().await.map_err(|e| Fail::new(502, format!("{name}'s answer couldn't be read.")).detail(e.without_url()))
 }
 
-/// Text from a field, or nothing.
 impl App {
     /// Tries each service that is set up.
     pub async fn test_sources(&self) -> Vec<(&'static str, Res<String>)> {
@@ -117,6 +116,7 @@ impl App {
     }
 }
 
+/// Text from a field, or nothing.
 pub fn s(v: &Value) -> String {
     match v {
         Value::String(s) => s.trim().to_string(),

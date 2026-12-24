@@ -49,7 +49,8 @@ fn v4(ip: IpAddr) -> Option<Ipv4Addr> {
             let s = a.segments();
             let last = Ipv4Addr::from(((s[6] as u32) << 16) | s[7] as u32);
             match s {
-                [0x64, 0xff9b, 0, 0, 0, 0, _, _] | [0, 0, 0, 0, 0, 0, _, _] if s[6] != 0 => Some(last),
+                [0x64, 0xff9b, 0, 0, 0, 0, _, _] => Some(last),
+                [0, 0, 0, 0, 0, 0, _, _] if s[6] != 0 => Some(last),
                 [0x2002, a, b, ..] => Some(Ipv4Addr::from(((a as u32) << 16) | b as u32)),
                 _ => None,
             }
@@ -89,7 +90,13 @@ fn private(ip: IpAddr) -> bool {
         }
         (None, IpAddr::V6(a)) => {
             let s = a.segments();
-            (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfec0 || (s[0] == 0x2001 && s[1] == 0xdb8)
+            // The last two stand for older addresses too: 64:ff9b:1::/48 for whatever a network
+            // decides, and 2001::/32 for a tunnel nobody uses any more.
+            (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfec0
+                || (s[0] == 0x2001 && s[1] == 0xdb8)
+                || s[..3] == [0x64, 0xff9b, 1]
+                || s[..2] == [0x2001, 0]
         }
         _ => true,
     }
@@ -206,6 +213,7 @@ mod tests {
             "::ffff:127.0.0.1",
             "fd00:ec2::254",
             "64:ff9b::7f00:1",
+            "64:ff9b::1",
             "2002:7f00:1::",
             "224.0.0.1",
             "255.255.255.255",
@@ -216,12 +224,23 @@ mod tests {
 
     #[test]
     fn private_addresses_are_for_administrators_and_approved_names() {
-        for a in ["10.0.0.5", "192.168.1.9", "172.16.0.1", "100.100.1.1", "fd12::1", "::ffff:10.0.0.5", "64:ff9b::a00:5", "198.18.0.1"] {
+        for a in [
+            "10.0.0.5",
+            "192.168.1.9",
+            "172.16.0.1",
+            "100.100.1.1",
+            "fd12::1",
+            "::ffff:10.0.0.5",
+            "64:ff9b::a00:5",
+            "64:ff9b:1::a00:5",
+            "2001::1",
+            "198.18.0.1",
+        ] {
             assert!(allowed(Trust::Admin, false, ip(a)), "{a}");
             assert!(!allowed(Trust::Person, false, ip(a)), "{a}");
             assert!(allowed(Trust::Person, true, ip(a)), "{a}");
         }
-        for a in ["1.1.1.1", "8.8.8.8", "2606:4700::1111", "100.128.0.1", "172.32.0.1"] {
+        for a in ["1.1.1.1", "8.8.8.8", "2606:4700::1111", "2001:4860:4860::8888", "100.128.0.1", "172.32.0.1"] {
             assert!(allowed(Trust::Person, false, ip(a)), "{a}");
         }
     }

@@ -122,6 +122,16 @@ async fn check(db: &Db, on: &str) {
     assert_eq!(db.count("SELECT COUNT(*) FROM job WHERE due = 12", &[]).await.unwrap(), 2, "{on}: writes that clash");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn questions_nobody_waits_for_dont_get_in_the_way() {
+    let db = Db::connect(&place("abandoned")).await.unwrap();
+    let slow = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300000) SELECT COUNT(*) FROM n";
+    for _ in 0..40 {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(2), db.count(slow, &[])).await;
+        assert_eq!(db.count("SELECT 1", &[]).await.unwrap(), 1);
+    }
+}
+
 #[test]
 fn unknown_addresses_are_refused_without_repeating_them() {
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();

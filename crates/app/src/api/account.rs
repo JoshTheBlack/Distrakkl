@@ -287,7 +287,7 @@ struct Sent {
 /// Send yourself one of the regular emails now.
 #[utoipa::path(post, path = "/api/v1/me/emails/{kind}", tag = "Account", params(("kind" = Letter, Path)), responses((status = 200, body = Sent)))]
 async fn send_letter(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(l): Path<Letter>) -> Answer<Sent> {
-    Ok(Json(Sent { sent: app.send_letter(&u, l).await? }))
+    Ok(Json(Sent { sent: app.send_letter_now(&u, l).await? }))
 }
 
 /// What's new in each version, as Markdown.

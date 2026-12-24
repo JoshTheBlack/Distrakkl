@@ -130,8 +130,14 @@ impl App {
         Ok(if sent == 0 { "Nothing to do".into() } else { format!("Wrote {sent} emails") })
     }
 
-    /// Writes one now. False when there is nothing to say.
-    pub async fn send_letter(self: &Arc<Self>, u: &User, l: Letter) -> Res<bool> {
+    /// Writes one because its reader asked for it just now.
+    pub async fn send_letter_now(self: &Arc<Self>, u: &User, l: Letter) -> Res<bool> {
+        self.allow_mail(u.id)?;
+        self.send_letter(u, l).await
+    }
+
+    /// Writes one. False when there is nothing to say.
+    async fn send_letter(self: &Arc<Self>, u: &User, l: Letter) -> Res<bool> {
         if !self.sends_mail() {
             return Err(Fail::bad("Email isn't set up here."));
         }
@@ -236,6 +242,8 @@ impl App {
         if !self.sends_mail() {
             return Err(Fail::bad("Email isn't set up here."));
         }
+        // It goes to an address nobody has confirmed, so to anyone at all.
+        self.allow_mail(u.id)?;
         let c = Confirm { person: u.id, email: email.clone(), expires: now() + 86_400 };
         let link = self.cfg.link(&format!("/account/email/{}", self.vault.seal("email", &serde_json::to_string(&c).unwrap_or_default())));
         let page = Page {

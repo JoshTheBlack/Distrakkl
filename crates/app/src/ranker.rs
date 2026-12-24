@@ -6,8 +6,10 @@
 use crate::{
     App,
     auth::User,
+    distrakt::SEASONS,
     error::{Fail, Res},
     ids::{self, now},
+    people,
 };
 use distrakkl_rules::{
     filter::{Facts, Filter},
@@ -45,6 +47,21 @@ pub struct Rules {
 impl Rules {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// The same without what a form or a file shouldn't have in it.
+    fn tidied(&self) -> Self {
+        let tidy = |s: &str| people::tidy(s, 1_000);
+        Self {
+            movie: self.movie,
+            genre: tidy(&self.genre),
+            language: tidy(&self.language),
+            country: tidy(&self.country),
+            network: tidy(&self.network),
+            from_year: self.from_year,
+            to_year: self.to_year,
+            words: tidy(&self.words),
+        }
     }
 
     pub fn filter(&self) -> Filter {
@@ -356,8 +373,17 @@ fn item(r: &distrakkl_store::Row) -> Item {
 }
 
 fn name(s: &str) -> Res<String> {
-    let s: String = s.trim().chars().filter(|c| !c.is_control()).take(80).collect();
+    let s = people::tidy(s, 80);
     if s.is_empty() { Err(Fail::bad("Give it a name.")) } else { Ok(s) }
+}
+
+/// Titles chosen together, each once.
+fn chosen(which: &[(i64, i64)]) -> Res<Vec<(i64, i64)>> {
+    if which.len() > MOST {
+        return Err(Fail::bad(format!("That's more than {MOST} titles at once.")));
+    }
+    let mut seen = HashSet::new();
+    Ok(which.iter().copied().filter(|k| seen.insert(*k)).collect())
 }
 
 fn colour(s: &str) -> Res<String> {
@@ -490,14 +516,20 @@ impl App {
         TIERS.iter().enumerate().map(move |(i, (n, c))| Self::tier_row(ids::next(), list, n, c, i as i64))
     }
 
-    pub async fn make_board(&self, u: &User, label: &str, tiers: bool) -> Res<i64> {
+    /// The number of a new board, and what makes it.
+    async fn new_board(&self, u: &User, label: &str) -> Res<(i64, Stmt)> {
         let label = name(label)?;
         if self.boards(u).await?.len() >= 100 {
             return Err(Fail::bad("You have 100 boards already. Remove one first."));
         }
-        let (id, list) = (ids::next(), ids::next());
+        let id = ids::next();
         let sql = "INSERT INTO board (id, person, name, version, position, created) VALUES (?, ?, ?, 1, ?, ?)";
-        let mut steps = vec![Stmt::new(sql, vals![id, u.id, label, id, now()]), Self::list_rows(id, list, "Ranking", &Rules::default(), 0)];
+        Ok((id, Stmt::new(sql, vals![id, u.id, label, id, now()])))
+    }
+
+    pub async fn make_board(&self, u: &User, label: &str, tiers: bool) -> Res<i64> {
+        let ((id, make), list) = (self.new_board(u, label).await?, ids::next());
+        let mut steps = vec![make, Self::list_rows(id, list, "Ranking", &Rules::default(), 0)];
         if tiers {
             steps.extend(Self::usual_tiers(list));
         }
@@ -524,8 +556,8 @@ impl App {
 
     /// Makes a board from another, whether it comes from here or from a file.
     pub async fn copy_board(&self, u: &User, from: &Board, label: &str) -> Res<i64> {
-        let id = self.make_board(u, label, false).await?;
-        let mut steps = vec![Stmt::new("DELETE FROM board_list WHERE board = ?", vals![id])];
+        let (id, make) = self.new_board(u, label).await?;
+        let mut steps = vec![make];
         let mut rows = vec![];
         let row = |i: &Item, list: Option<i64>, tier: Option<i64>, at: usize| {
             vals![id, i.title, i.season, list, tier, at as i64, now(), None::<i64>].to_vec()
@@ -540,8 +572,8 @@ impl App {
             }
         }
         rows.extend(from.pool.iter().map(|i| row(i, None, None, 0)));
+        steps.extend(self.put_items(rows));
         self.db.batch(&steps).await?;
-        self.put_items(rows).await?;
         Ok(id)
     }
 
@@ -581,7 +613,7 @@ impl App {
             let mut out = vec![];
             for i in list {
                 match found.next().flatten() {
-                    Some(t) if i.season >= 0 => {
+                    Some(t) if SEASONS.contains(&i.season) => {
                         if used.insert((t, i.season)) {
                             out.push(Item { title: t, season: i.season, name: i.name.clone(), movie: i.movie, ..Item::default() });
                         }
@@ -603,17 +635,17 @@ impl App {
                     sorted: vec![],
                 });
             }
-            lists.push(List { id: 0, name: name(&l.name)?, rules: l.rules.clone(), tiers });
+            lists.push(List { id: 0, name: name(&l.name)?, rules: l.rules.tidied(), tiers });
         }
         let pool = find(&file.pool);
         let id = self.copy_board(u, &Board { id: 0, name: file.name.clone(), version: 0, lists, pool }, &file.name).await?;
         Ok((id, lost))
     }
 
-    async fn put_items(&self, rows: Vec<Vec<Val>>) -> Res<()> {
+    /// What puts titles on a board, replacing ones that were taken off it.
+    fn put_items(&self, rows: Vec<Vec<Val>>) -> Vec<Stmt> {
         let columns = ["board", "title", "season", "list", "tier", "position", "added", "removed"];
-        self.db.upsert_many("board_item", &columns[..3], &columns, rows).await?;
-        Ok(())
+        self.db.upserts("board_item", &columns[..3], &columns, rows)
     }
 
     // ---- Lists and tiers ----
@@ -630,11 +662,7 @@ impl App {
     }
 
     pub async fn save_list(&self, u: &User, b: &Board, list: i64, label: &str, rules: &Rules) -> Res<i64> {
-        let mut rules = rules.clone();
-        for t in [&mut rules.genre, &mut rules.language, &mut rules.country, &mut rules.network, &mut rules.words] {
-            *t = t.trim().chars().filter(|c| !c.is_control()).take(1_000).collect();
-        }
-        let rules = serde_json::to_string(&rules).unwrap_or_default();
+        let rules = serde_json::to_string(&rules.tidied()).unwrap_or_default();
         self.change_board(
             u,
             b.id,
@@ -762,7 +790,7 @@ impl App {
     /// Puts several titles in a tier in the order given, or back in the pool. They go before what
     /// is at `at` there when they aren't counted, or at the end.
     pub async fn place_all(&self, u: &User, b: &Board, which: &[(i64, i64)], tier: Option<i64>, at: Option<usize>) -> Res<i64> {
-        self.change_board(u, b.id, b.version, Self::placing(b, which, tier, at)?).await
+        self.change_board(u, b.id, b.version, Self::placing(b, &chosen(which)?, tier, at)?).await
     }
 
     fn placing(b: &Board, which: &[(i64, i64)], tier: Option<i64>, at: Option<usize>) -> Res<Vec<Stmt>> {
@@ -798,7 +826,7 @@ impl App {
         let sql = "UPDATE board_item SET removed = ? WHERE board = ? AND title = ? AND season = ? AND removed IS NULL";
         // One moment for all of them, by which they can be put back together.
         let at = now();
-        let steps = which.iter().map(|k| Stmt::new(sql, vals![at, b.id, k.0, k.1]).expect(1)).collect();
+        let steps = chosen(which)?.iter().map(|k| Stmt::new(sql, vals![at, b.id, k.0, k.1]).expect(1)).collect();
         self.change_board(u, b.id, b.version, steps).await
     }
 
@@ -828,9 +856,9 @@ impl App {
     /// again, wherever it is. A season of a show that is there as a whole takes its place, because
     /// the two would rank the same thing twice.
     pub async fn add_items(&self, u: &User, b: &Board, wanted: &[(i64, i64)]) -> Res<usize> {
-        let mut new: Vec<(i64, i64)> = wanted.iter().filter(|(t, s)| !b.has(*t, *s) && *s >= 0).copied().collect();
+        let mut new = chosen(wanted)?;
+        new.retain(|(t, s)| !b.has(*t, *s) && SEASONS.contains(s));
         new.sort_unstable();
-        new.dedup();
         let ids: Vec<i64> = new.iter().map(|n| n.0).collect();
         let real: HashSet<i64> = self.about("SELECT id FROM title WHERE id IN ({})", &ids).await?.iter().map(|r| r.int(0)).collect();
         new.retain(|n| real.contains(&n.0));
@@ -852,16 +880,15 @@ impl App {
         let gone = "DELETE FROM board_item WHERE board = ? AND title = ? AND season = ? AND removed IS NOT NULL";
         let take = "UPDATE board_item SET season = ? WHERE board = ? AND title = ? AND season = 0 AND removed IS NULL";
         let step = |(t, s): (i64, i64)| [Stmt::new(gone, vals![b.id, t, s]), Stmt::new(take, vals![s, b.id, t]).expect(1)];
-        self.change_board(u, b.id, b.version, instead.into_iter().flat_map(step).collect()).await?;
-        self.put_items(new.iter().map(|n| vals![b.id, n.0, n.1, None::<i64>, None::<i64>, 0, now(), None::<i64>].to_vec()).collect())
-            .await?;
+        let rows = new.iter().map(|n| vals![b.id, n.0, n.1, None::<i64>, None::<i64>, 0, now(), None::<i64>].to_vec()).collect();
+        let steps = instead.into_iter().flat_map(step).chain(self.put_items(rows)).collect();
+        self.change_board(u, b.id, b.version, steps).await?;
         Ok(new.len() + changed)
     }
 
     /// Takes a title off. It can be put back for 30 days.
     pub async fn remove_item(&self, u: &User, b: &Board, title: i64, season: i64) -> Res<i64> {
-        let sql = "UPDATE board_item SET removed = ? WHERE board = ? AND title = ? AND season = ? AND removed IS NULL";
-        self.change_board(u, b.id, b.version, vec![Stmt::new(sql, vals![now(), b.id, title, season]).expect(1)]).await
+        self.remove_items(u, b, &[(title, season)]).await
     }
 
     pub async fn restore_item(&self, u: &User, b: &Board, title: i64, season: i64) -> Res<i64> {
@@ -870,6 +897,7 @@ impl App {
 
     /// Puts back all of these that aren't on the board again by now.
     pub async fn restore_items(&self, u: &User, b: &Board, which: &[(i64, i64)]) -> Res<i64> {
+        let which = chosen(which)?;
         let whole = |t: i64| b.item(t, 0).is_some() || which.contains(&(t, 0));
         let which: Vec<_> = which.iter().filter(|(t, s)| !b.has(*t, *s) && (*s == 0 || !whole(*t))).collect();
         if which.is_empty() {
@@ -1089,6 +1117,18 @@ mod tests {
         assert_eq!(got(Rules { genre: "crime".into(), to_year: Some(2000), ..Default::default() }), [2]);
         assert_eq!(got(Rules { genre: "-crime".into(), ..Default::default() }), [3]);
         assert_eq!(got(Rules { network: "hbo".into(), words: "wire".into(), ..Default::default() }), [1]);
+    }
+
+    #[test]
+    fn what_comes_from_a_file_is_tidied() {
+        let r = Rules { genre: " drama\n".into(), words: "x".repeat(5_000), from_year: Some(1990), ..Rules::default() }.tidied();
+        assert_eq!((r.genre.as_str(), r.words.len(), r.from_year), ("drama", 1_000, Some(1990)));
+    }
+
+    #[test]
+    fn titles_chosen_twice_count_once() {
+        assert_eq!(chosen(&[(3, 0), (1, 2), (3, 0), (1, 1)]).unwrap(), [(3, 0), (1, 2), (1, 1)]);
+        assert!(chosen(&vec![(1, 0); MOST + 1]).is_err());
     }
 
     #[test]

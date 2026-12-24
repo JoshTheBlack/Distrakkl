@@ -270,7 +270,12 @@ impl App {
             .await
             .map_err(|e| Fail::new(502, format!("{} isn't answering. Try again later.", service.label())).detail(e.without_url()))?;
         let status = r.status();
-        if status.is_client_error() && status != 429 {
+        if status.is_client_error() && status != 429 && status != 408 {
+            // Then it's the app that was refused, not the person, whose login still counts.
+            if r.json::<Value>().await.is_ok_and(|v| v["error"] == "invalid_client") {
+                let why = format!("{} doesn't accept the app's own key any more. An administrator has to look at it.", service.label());
+                return Err(Fail::new(502, why).detail(status));
+            }
             return Err(Fail::new(424, format!("{} no longer accepts this login. Link the account again.", service.label())).detail(status));
         }
         let v: Value = crate::sources::json(r, service.label()).await?;

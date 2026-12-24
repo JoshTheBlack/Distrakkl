@@ -487,11 +487,7 @@ impl App {
         // A saved secret must never follow to another address. Otherwise somebody who took over an
         // administrator's session could have it sent to a server of their own.
         for (address, secret) in SENT_TO {
-            let sent = |n: &str| values.iter().find(|v| v.0 == n).map(|v| v.1.trim());
-            let moved = self
-                .setting(address)
-                .is_some_and(|old| sent(address).is_some_and(|new| !new.is_empty() && new.trim_end_matches('/') != old));
-            if moved && self.setting(secret).is_some() && sent(secret).is_none() {
+            if self.setting(secret).is_some() && follows(&self.setting(address).unwrap_or_default(), address, secret, values) {
                 let label = |n| find(n).map_or("", |s| s.label);
                 return Err(Fail::bad(format!("{} changed, so enter \"{}\" again too.", label(address), label(secret))));
             }
@@ -517,6 +513,13 @@ impl App {
     pub async fn save_note(&self, name: &str, value: &str) -> Res<()> {
         Ok(self.db.upsert_many("setting", &["name"], &["name", "value"], vec![vals![name, value].to_vec()]).await?)
     }
+}
+
+/// Whether these changes would have a saved secret sent to an address it wasn't entered for. One that
+/// was taken out counts as another address, or taking it out first would be a way around this.
+fn follows(old: &str, address: &str, secret: &str, values: &[(String, String)]) -> bool {
+    let elsewhere = |v: &str| !v.is_empty() && v != old;
+    values.iter().any(|v| v.0 == address && elsewhere(v.1.trim().trim_end_matches('/'))) && !values.iter().any(|v| v.0 == secret)
 }
 
 /// Which address each secret is sent to.
@@ -559,6 +562,20 @@ mod tests {
         assert_eq!(f("account_url", "https://login.test/if/user/").as_deref(), Ok("https://login.test/if/user/"));
         assert!(f("account_url", "http://login.test/if/user/").is_err());
         assert!(f("tmdb_language", "en&x=1").is_err());
+    }
+
+    #[test]
+    fn a_saved_secret_never_goes_to_another_address() {
+        let f = |old: &str, sent: &[(&str, &str)]| {
+            let sent: Vec<_> = sent.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+            follows(old, "sonarr_url", "sonarr_api_key", &sent)
+        };
+        let (a, b) = ("http://a.test", "http://b.test");
+        assert!(f(a, &[("sonarr_url", b)]));
+        assert!(f("", &[("sonarr_url", b)]), "after the first address was taken out");
+        assert!(f(a, &[("sonarr_url", a), ("sonarr_url", b)]), "named twice");
+        assert!(!f(a, &[("sonarr_url", b), ("sonarr_api_key", "new")]));
+        assert!(!f(a, &[("sonarr_url", "http://a.test/ ")]) && !f(a, &[("sonarr_url", "")]) && !f(a, &[]));
     }
 
     #[test]
