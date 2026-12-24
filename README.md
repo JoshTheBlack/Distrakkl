@@ -47,7 +47,7 @@ In Authentik, the provider also needs the grant types *authorization code* and *
 
 Administrators can invite people from the app. With passkeys, that is a link that works once.
 
-With Authentik or Pocket ID, fill in **Admin**, **Invitations**, and press *Test*. It needs a key that may only create invitations; never use an administrator's. The `INVITE_` values in [.env.example](.env.example) do the same from outside the app. When email is set up, the app sends the invitation itself. **People** lists everyone who was invited and isn't here yet, to send it again or cancel it.
+With Authentik or Pocket ID, fill in **Admin**, **Invitations**, and press *Test*. It needs a key that may only create invitations; never use an administrator's. The `INVITE_` values in [.env.example](.env.example) do the same from outside the app. When email is set up, under **Admin**, **Email** or with the `SMTP_` values, the app sends the invitation itself. **People** lists everyone who was invited and isn't here yet, to send it again or cancel it.
 
 ## Trakt and Simkl
 

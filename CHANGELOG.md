@@ -31,6 +31,8 @@ Distrakkl has been rewritten from the ground up. Your shows, history, rankings, 
 
 ### Emails
 - **Ask for your week or your posts by email,** if your administrator has set up email.
+- **Every email looks like Distrakkl,** with a plain version for programs that prefer one.
+- **Administrators can see what was emailed.** The activity log says when an invitation or a link went out or why it couldn't, and a mail server that turns the app away shows up under Admin.
 
 ### For those who run it
 - **Smaller and faster:** a 20 MB image that needs about 15 MB of memory.

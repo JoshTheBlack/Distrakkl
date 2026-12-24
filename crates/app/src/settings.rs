@@ -341,6 +341,7 @@ impl App {
         match page {
             "signin" => self.cfg.oidc.is_some(),
             "invites" => self.cfg.invites.is_some(),
+            "email" => self.cfg.mail.is_some(),
             _ => false,
         }
     }
@@ -350,7 +351,7 @@ impl App {
         if !self.is_fixed(s.page) {
             return self.setting(s.name);
         }
-        let (o, i) = (self.cfg.oidc.as_ref(), self.cfg.invites.as_ref());
+        let (o, i, m) = (self.cfg.oidc.as_ref(), self.cfg.invites.as_ref(), self.cfg.mail.as_ref());
         match s.name {
             "oidc_issuer" => o.map(|o| o.issuer.clone()),
             "oidc_client_id" => o.map(|o| o.client_id.clone()),
@@ -363,6 +364,11 @@ impl App {
             "invite_flow" => i.map(|i| i.flow.clone()),
             "invite_flow_id" => i.map(|i| i.flow_id.clone()),
             "invite_groups" => i.map(|i| i.groups.join(", ")),
+            "smtp_host" => m.map(|m| m.host.clone()),
+            "smtp_port" => m.map(|m| m.port.to_string()),
+            "smtp_user" => m.and_then(|m| m.login.as_ref()).map(|l| l.0.clone()),
+            "smtp_password" => m.and_then(|m| m.login.as_ref()).map(|l| l.1.clone()),
+            "mail_from" => m.map(|m| m.from.clone()),
             _ => None,
         }
         .filter(|v| !v.is_empty())

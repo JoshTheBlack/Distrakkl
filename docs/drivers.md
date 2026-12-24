@@ -24,7 +24,7 @@ Implement `Files` from [storage.rs](../crates/app/src/storage.rs) (put, get, del
 
 ## Another way to send email
 
-Implement `Post` from [mail.rs](../crates/app/src/mail.rs), which sends one message, and add its settings to the list in [settings.rs](../crates/app/src/settings.rs). The queue and retries are handled outside it. Most services, Mailgun included, already work through SMTP.
+Implement `Post` from [mail.rs](../crates/app/src/mail.rs), which sends one message, and add its settings to the list in [settings.rs](../crates/app/src/settings.rs). The queue and retries are handled outside it, and [mail_page.rs](../crates/app/src/mail_page.rs) turns a message into HTML and plain text. Most services, Mailgun included, already work through SMTP.
 
 ## Invitations at another provider
 

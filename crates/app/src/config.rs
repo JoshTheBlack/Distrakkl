@@ -5,7 +5,7 @@
 //! Only what the app needs in order to start, or what must not be changeable by someone who takes
 //! over an administrator's session, is set here. Everything else is on the settings pages.
 
-use crate::invite;
+use crate::{invite, mail};
 use url::Url;
 
 pub struct Config {
@@ -21,6 +21,7 @@ pub struct Config {
     /// The provider people sign in with, when it is set here instead of in the app.
     pub oidc: Option<Oidc>,
     pub invites: Option<invite::Settings>,
+    pub mail: Option<mail::Settings>,
     /// Where uploaded files go. Without it they go in the data folder.
     pub s3: Option<S3>,
     /// This is a copy for trying things out: nothing leaves it, and administrators may look at the
@@ -128,6 +129,7 @@ impl Config {
             database_url: var("DATABASE_URL")?.unwrap_or_else(|| format!("sqlite:{data_dir}/distrakkl.db")),
             data_dir,
             invites: invites(https)?,
+            mail: mail()?,
             rehearsal: var("REHEARSAL")?.as_deref() == Some("true"),
             old_keys: old,
             past_keys,
@@ -162,6 +164,19 @@ impl Config {
     pub fn host(&self) -> &str {
         self.app_url.host_str().unwrap_or("localhost")
     }
+}
+
+fn mail() -> Result<Option<mail::Settings>, String> {
+    let Some(host) = var("SMTP_HOST")? else { return Ok(None) };
+    let from = required(&["MAIL_FROM"])?;
+    if from.parse::<lettre::message::Mailbox>().is_err() {
+        return Err("MAIL_FROM must be a complete email address, such as tv@example.com".into());
+    }
+    let login = match var("SMTP_USER")? {
+        Some(user) => Some((user, required(&["SMTP_PASSWORD"])?)),
+        None => None,
+    };
+    Ok(Some(mail::Settings { host, port: number("SMTP_PORT", 587)?, login, from }))
 }
 
 /// Set only here, so that someone who takes over an administrator's session can't point the key at

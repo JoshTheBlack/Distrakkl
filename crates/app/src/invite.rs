@@ -9,7 +9,8 @@ use crate::{
     crypto,
     error::{Fail, Res},
     ids::now,
-    mail::Mail,
+    mail::{About, Mail, UNEXPECTED},
+    mail_page::{Page, Part},
 };
 use distrakkl_store::{Stmt, vals};
 use reqwest::Method;
@@ -72,6 +73,30 @@ pub struct Pending {
     pub email: String,
     pub expires: i64,
     pub expired: bool,
+    /// When it was last emailed, if it was.
+    pub emailed: Option<Emailed>,
+}
+
+#[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Emailed {
+    pub at: i64,
+    pub by: Via,
+}
+
+/// Who sent an email.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Via {
+    /// This app, through its mail server.
+    App,
+    /// The sign-in provider.
+    Provider,
+}
+
+/// How long something still works, as people would say it.
+fn left(seconds: i64) -> String {
+    let (n, unit) = if seconds >= 129_600 { ((seconds + 43_200) / 86_400, "days") } else { ((seconds + 1_800) / 3_600, "hours") };
+    if n <= 1 { "an hour".into() } else { format!("{n} {unit}") }
 }
 
 /// What is kept about an invitation, sealed, because it holds the link.
@@ -80,6 +105,8 @@ struct Kept {
     email: String,
     expires: i64,
     made: Made,
+    #[serde(default)]
+    emailed: Option<Emailed>,
 }
 
 /// One that ran out stays on the list for a while, so that it can be sent again.
@@ -231,7 +258,7 @@ impl App {
         let (path, body) = i.create(&email, expires);
         let answer = self.invite_call(&i, Method::POST, path, Some(body)).await?;
         let made = i.read(&answer).ok_or_else(|| Fail::new(502, "The sign-in provider's answer couldn't be read."))?;
-        let kept = Kept { email, expires, made };
+        let kept = Kept { email, expires, made, emailed: None };
         if let Err(f) = self.keep(&id, &kept).await {
             // Nobody could find it here again, so it must not go on working there.
             self.delete_remote(&i, &kept.made.id).await.unwrap_or_else(|f| f.log());
@@ -244,8 +271,9 @@ impl App {
             f.log();
             warning = Some("This invitation works, but the earlier one couldn't be cancelled. It works until it runs out.".into());
         }
+        self.record(&by.name, &format!("Invited {}", kept.email)).await;
         if send {
-            match self.mail_invite(&i, &kept).await {
+            match self.mail_invite(by, &i, &kept).await {
                 Ok(()) => emailed = true,
                 Err(f) => {
                     f.log();
@@ -253,7 +281,6 @@ impl App {
                 }
             }
         }
-        self.record(&by.name, &format!("Invited {}", kept.email)).await;
         Ok(Invited { id, link: i.link(&kept.made.secret), expires, emailed, warning })
     }
 
@@ -280,7 +307,7 @@ impl App {
             self.db.rows("SELECT hash, data FROM ticket WHERE kind = 'invite' AND expires > ? ORDER BY expires", &vals![now()]).await?;
         let one = |r: &distrakkl_store::Row| {
             let k = self.unseal(r.text(1))?;
-            Some(Pending { id: r.text(0).into(), email: k.email, expires: k.expires, expired: k.expires <= now() })
+            Some(Pending { id: r.text(0).into(), email: k.email, expires: k.expires, expired: k.expires <= now(), emailed: k.emailed })
         };
         Ok(rows.iter().filter_map(one).collect())
     }
@@ -302,8 +329,7 @@ impl App {
     /// Emails an invitation once more. Returns who it goes to.
     pub async fn mail_invite_again(&self, by: &User, id: &str) -> Res<String> {
         let (i, k) = self.working(by, id).await?;
-        self.mail_invite(&i, &k).await?;
-        self.record(&by.name, &format!("Emailed the invitation of {} again", k.email)).await;
+        self.mail_invite(by, &i, &k).await?;
         Ok(k.email)
     }
 
@@ -312,21 +338,46 @@ impl App {
         self.sends_mail() || self.invites().is_some_and(|i| i.provider == Provider::Authentik)
     }
 
-    async fn mail_invite(&self, i: &Settings, k: &Kept) -> Res<()> {
+    /// Whether an invitation is still the one its address has.
+    pub async fn invite_stands(&self, id: &str, made: &str) -> Res<bool> {
+        Ok(self.kept(id).await.is_ok_and(|k| k.made.id == made && k.expires > now()))
+    }
+
+    /// Remembers that an invitation was emailed, unless another has taken its place.
+    pub async fn invite_mailed(&self, id: &str, made: &str, by: Via) -> Res<()> {
+        let Some(row) = self.db.row("SELECT data FROM ticket WHERE hash = ? AND kind = 'invite'", &vals![id]).await? else { return Ok(()) };
+        let Some(mut k) = self.unseal(row.text(0)).filter(|k| k.made.id == made) else { return Ok(()) };
+        k.emailed = Some(Emailed { at: now(), by });
+        let data = serde_json::to_string(&k).map_err(|e| Fail::bad("The invitation couldn't be saved.").detail(e))?;
+        let sql = "UPDATE ticket SET data = ? WHERE hash = ? AND data = ?";
+        Ok(self.db.run(Stmt::new(sql, vals![self.vault.seal("invite", &data), id, row.text(0)])).await.map(drop)?)
+    }
+
+    async fn mail_invite(&self, by: &User, i: &Settings, k: &Kept) -> Res<()> {
+        let id = place(&k.email);
+        let about = About { invite: Some((id.clone(), k.made.id.clone())), ..About::new(&by.name, "the invitation") };
         if self.sends_mail() {
-            let until = jiff::Timestamp::from_second(k.expires).map(|t| t.strftime("%-d %B").to_string()).unwrap_or_default();
-            let body = format!(
-                "Hello,\n\nYou've been invited to Distrakkl, for keeping track of what's on and what you've watched. Create your account here:\n\n{}\n\nThen sign in at {}\n\nThe invitation works once, until {until}. If you weren't expecting it, you can ignore it.\n",
-                i.link(&k.made.secret),
-                self.cfg.link("/"),
-            );
-            return self.queue_mail(&Mail { to: k.email.clone(), subject: "Your invitation to Distrakkl".into(), body, stop: None }).await;
+            let left = left(k.expires - now());
+            let page = Page {
+                preview: format!("You've been added to Distrakkl. Set up your passkey to see what's coming up. The link expires in {left}."),
+                headline: "Your calendar is ready.".into(),
+                parts: vec![Part::Text("You've been invited to Distrakkl. Use the button below, tell us your name, and set up a passkey. Your device will ask you to confirm with your face, fingerprint or PIN. There's no password to remember.".into())],
+                button: Some(("Accept the invitation".into(), i.link(&k.made.secret))),
+                small: format!("The link works once and expires in {left}."),
+                footer: UNEXPECTED.into(),
+            };
+            return self
+                .queue_mail(&Mail { to: k.email.clone(), subject: "You're invited to Distrakkl".into(), page, about, stop: None })
+                .await;
         }
         if i.provider != Provider::Authentik {
             return Err(Fail::bad("Set up email in the settings first."));
         }
         let path = format!("api/v3/stages/invitation/invitations/{}/send_email/", k.made.id);
-        self.invite_call(i, Method::POST, &path, Some(json!({"email_addresses": [k.email]}))).await.map(drop)
+        let done = self.invite_call(i, Method::POST, &path, Some(json!({"email_addresses": [k.email]}))).await;
+        self.mailed(&k.email, &about, done.as_ref().map(drop).map_err(|f| f.message.as_str()), false).await?;
+        done?;
+        self.invite_mailed(&id, &k.made.id, Via::Provider).await
     }
 
     /// Cancels an invitation that hasn't been used, or takes one that ran out off the list.
@@ -392,6 +443,11 @@ mod tests {
         assert_eq!(body, json!({"ttl": "72h", "usageLimit": 1, "userGroupIds": ["g1"]}));
         let made = i.read(&json!({"id": "x1", "token": "AbC"})).unwrap();
         assert_eq!((made.id.as_str(), i.link(&made.secret).as_str()), ("x1", "https://login.test/st/AbC"));
+    }
+
+    #[test]
+    fn time_left_is_said_in_round_numbers() {
+        assert_eq!([3 * 86_400 - 2, 129_600, 86_400 - 2, 7_200, 60].map(left), ["3 days", "2 days", "24 hours", "2 hours", "an hour"]);
     }
 
     #[test]

@@ -6,13 +6,14 @@ use crate::{
     calendar::{Ask, Card, Kind},
     error::{Fail, Res},
     ids::now,
-    mail::Mail,
+    mail::{About, Mail},
+    mail_page::{Page, Part, Row},
 };
 use distrakkl_rules::{day, filter::Filter};
 use distrakkl_store::{Stmt, vals};
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
-use std::{fmt::Write, sync::Arc};
+use std::sync::Arc;
 use utoipa::ToSchema;
 
 /// The hour of the morning, where they are, from which one is sent.
@@ -73,29 +74,23 @@ fn time(l: Letter, today: i64, hour: i8, last: i64) -> bool {
 }
 
 /// The episodes of a week, a day at a time.
-fn week(cards: &[Card], zone: &TimeZone) -> String {
-    let mut out = String::new();
-    let mut on = None;
-    for c in cards {
-        if on != Some(c.day) {
-            on = Some(c.day);
-            let _ = write!(out, "\n{}\n", day::date(c.day).strftime("%A %-d %B"));
-        }
-        let what = if c.movie { format!("({})", c.release.to_lowercase()) } else { c.code() };
-        let _ = write!(out, "  {} {what}", c.name);
-        if c.episodes == 1 && !c.episode_name.is_empty() {
-            let _ = write!(out, ", \"{}\"", c.episode_name);
-        }
-        if let Some(o) = c.occasion() {
-            let _ = write!(out, ", {}", o.to_lowercase());
-        }
-        if !c.network.is_empty() {
-            let _ = write!(out, ", {}", c.network);
-        }
-        if let Some(at) = c.at.and_then(|a| jiff::Timestamp::from_second(a).ok()) {
-            let _ = write!(out, ", {}", zone.to_datetime(at).strftime("%H:%M"));
-        }
-        out.push('\n');
+fn week(cards: &[Card], zone: &TimeZone, titles: &str) -> Vec<Part> {
+    let mut out = vec![];
+    for day in cards.chunk_by(|a, b| a.day == b.day) {
+        out.push(Part::Heading(day::date(day[0].day).strftime("%A %-d %B").to_string()));
+        let row = |c: &Card| {
+            let at = c.at.and_then(|a| jiff::Timestamp::from_second(a).ok());
+            let more = [
+                Some(if c.movie { c.release.to_lowercase() } else { c.code() }),
+                (c.episodes == 1).then(|| c.episode_name.clone()),
+                c.occasion().map(|o| o.to_lowercase()),
+                Some(c.network.clone()),
+                at.map(|at| zone.to_datetime(at).strftime("%H:%M").to_string()),
+            ];
+            let more = more.into_iter().flatten().filter(|m| !m.is_empty()).collect::<Vec<_>>().join(" · ");
+            Row { name: c.name.clone(), link: format!("{titles}{}", c.title), more }
+        };
+        out.push(Part::List(day.iter().map(row).collect()));
     }
     out
 }
@@ -143,51 +138,62 @@ impl App {
         let r = self.db.row("SELECT email FROM person WHERE id = ?", &vals![u.id]).await?;
         let to = r.and_then(|r| r.opt_text(0).map(String::from)).filter(|e| !e.is_empty());
         let to = to.ok_or_else(|| Fail::bad("Add your email address first."))?;
-        let Some((subject, body)) = (match l {
+        let Some((subject, page)) = (match l {
             Letter::Week => self.week_letter(u).await?,
             Letter::Posts => self.posts_letter(u).await?,
         }) else {
             return Ok(false);
         };
         let stop = self.cfg.link(&format!("/mail/stop/{}", self.vault.seal("unsubscribe", &format!("{}/{}", u.id, l.name()))));
-        let body = format!("Hello {},\n{body}\n--\nYou asked Distrakkl for this. To stop it: {stop}\n", u.name);
-        self.queue_mail(&Mail { to, subject, body, stop: Some(stop) }).await?;
+        let about = About { quiet: true, ..About::new("Distrakkl", "something they asked for") };
+        self.queue_mail(&Mail { to, subject, page, about, stop: Some(stop) }).await?;
         Ok(true)
     }
 
-    async fn week_letter(&self, u: &User) -> Res<Option<(String, String)>> {
+    async fn week_letter(&self, u: &User) -> Res<Option<(String, Page)>> {
         let today = u.today();
         // They marked these themselves, so no filter gets to leave any out.
         let found = self.calendar(u, &Ask::new(Kind::Watching, today, today + 6, Filter::default())).await?;
         if found.cards.is_empty() {
             return Ok(None);
         }
-        let body = format!("{}\nThe calendar: {}\n", week(&found.cards, &u.zone), self.cfg.link("/calendar/watching"));
-        Ok(Some((format!("Your week from {}", day::date(today).strftime("%-d %B")), body)))
+        let page = Page {
+            preview: format!("Starting with {}.", found.cards[0].name),
+            headline: "Your week.".into(),
+            parts: week(&found.cards, &u.zone, &self.cfg.link("/title/")),
+            button: Some(("Open the calendar".into(), self.cfg.link("/calendar/watching"))),
+            ..Page::default()
+        };
+        Ok(Some((format!("Distrakkl: your week from {}", day::date(today).strftime("%-d %B")), page)))
     }
 
-    async fn posts_letter(self: &Arc<Self>, u: &User) -> Res<Option<(String, String)>> {
+    async fn posts_letter(self: &Arc<Self>, u: &User) -> Res<Option<(String, Page)>> {
         self.read_history_soon(u).await?;
         let this = day::month_of(u.today());
         let layout = u.prefs.layout.clone().unwrap_or_default();
         let link = self.post_link(u).await?;
-        let mut body = String::new();
+        let mut parts = vec![];
         for m in [this, this - 1] {
             let month = self.month(u, m).await?;
             if month.groups.iter().all(|g| g.lines.is_empty()) {
                 continue;
             }
             for p in self.posts(u, &month, &layout, u.prefs.nitro, link.as_deref())? {
-                for message in p.messages {
-                    let _ = write!(body, "\n==== {}: {} ====\n\n{message}\n", month.name, p.name);
-                }
+                parts.push(Part::Heading(format!("{}: {}", month.name, p.name)));
+                parts.extend(p.messages.into_iter().map(Part::Copy));
             }
         }
-        if body.is_empty() {
+        if parts.is_empty() {
             return Ok(None);
         }
-        let intro = "\nHere are your posts, ready to copy.\n";
-        Ok(Some((format!("Your Distrakt posts for {}", day::month_label(this)), format!("{intro}{body}"))))
+        parts.insert(0, Part::Text(format!("Hello {}. These are ready to copy.", u.name)));
+        let page = Page {
+            headline: "Your posts.".into(),
+            parts,
+            button: Some(("Open Distrakt".into(), self.cfg.link("/distrakt"))),
+            ..Page::default()
+        };
+        Ok(Some((format!("Distrakkl: your posts for {}", day::month_label(this)), page)))
     }
 
     /// Chooses which emails someone gets.
@@ -232,11 +238,19 @@ impl App {
         }
         let c = Confirm { person: u.id, email: email.clone(), expires: now() + 86_400 };
         let link = self.cfg.link(&format!("/account/email/{}", self.vault.seal("email", &serde_json::to_string(&c).unwrap_or_default())));
-        let body = format!(
-            "Hello,\n\n{} wants Distrakkl to write to them at this address. If that's you, open this link within a day, in a browser where you're signed in:\n\n{link}\n\nIf it isn't, ignore this and nothing more will come.\n",
-            u.name
-        );
-        self.queue_mail(&Mail { to: email, subject: "Is this your address?".into(), body, stop: None }).await
+        let page = Page {
+            headline: "Is this your address?".into(),
+            parts: vec![Part::Text(format!(
+                "{} wants Distrakkl to write to them here. If that's you, use the button below in a browser where you're signed in.",
+                u.name
+            ))],
+            button: Some(("Yes, this is my address".into(), link)),
+            small: "The link expires in 24 hours.".into(),
+            footer: "Isn't this you? Ignore this email and nothing more will come.".into(),
+            ..Page::default()
+        };
+        let about = About::new(&u.name, "a request to confirm the address");
+        self.queue_mail(&Mail { to: email, subject: "Confirm your address for Distrakkl".into(), page, about, stop: None }).await
     }
 
     pub async fn confirm_email(&self, u: &User, sealed: &str) -> Res<()> {
@@ -288,9 +302,10 @@ mod tests {
             ..Card::default()
         };
         let film = Card { name: "Dune".into(), movie: true, release: "Digital", day: day + 1, ..Card::default() };
+        let page = Page { headline: "Your week.".into(), parts: week(&[show, film], &zone, "https://tv.test/title/"), ..Page::default() };
         assert_eq!(
-            week(&[show, film], &zone),
-            "\nMonday 21 December\n  Tide S01E02, \"Ebb\", HBO, 21:00\n\nTuesday 22 December\n  Dune (digital)\n"
+            page.text(None),
+            "Your week.\n\n== Monday 21 December ==\n\n- Tide: S01E02 · Ebb · HBO · 21:00\n\n== Tuesday 22 December ==\n\n- Dune: digital\n"
         );
     }
 }

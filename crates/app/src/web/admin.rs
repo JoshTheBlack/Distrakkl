@@ -192,6 +192,11 @@ impl App {
         {
             add("Administrators are chosen here. You can use a group at your sign-in provider instead.", "/admin/settings/signin");
         }
+        // Of no use any more once nothing here sends email.
+        if let Some(why) = self.note("mail_failed").await?.filter(|w| !w.is_empty() && self.mails_invites()) {
+            let to = if self.sends_mail() { "/admin/settings/email" } else { "/admin/settings/invites" };
+            add(&format!("The last email couldn't be sent. The reason: {why}"), to);
+        }
         for r in self.db.rows("SELECT name, note FROM job WHERE failed > 2", &[]).await? {
             add(&format!("The job \"{}\" keeps failing: {}", r.text(0), r.text(1)), "/admin");
         }
@@ -320,7 +325,8 @@ async fn people(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
                     @for i in &invited {
                         @let to = |what: &str, label: &str| act(&u, "/admin/invite/do", &[("do", what), ("id", &i.id)], "small", label);
                         li {
-                            span.grow { b { (i.email) } br; @if i.expired { span.bad { "Ran out " (when(&u, i.expires)) } } @else { span.faint { "Works until " (when(&u, i.expires)) } } }
+                            span.grow { b { (i.email) } br; @if i.expired { span.bad { "Ran out " (when(&u, i.expires)) } } @else { span.faint { "Works until " (when(&u, i.expires)) } }
+                                br; span.faint { @if let Some(e) = &i.emailed { "Emailed " (ago(e.at)) @if e.by == crate::invite::Via::App { " by this app" } @else { " by the sign-in provider" } } @else { "Not emailed" } } }
                             @if i.expired { (to("again", "Invite again")) (to("cancel", "Take off the list")) }
                             @else { (to("link", "Show the link")) @if app.mails_invites() { (to("email", "Email it again")) } (to("cancel", "Cancel")) }
                         }
