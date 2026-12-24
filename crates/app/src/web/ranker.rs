@@ -1009,18 +1009,27 @@ fn write_trail(t: &[Range]) -> String {
 }
 
 /// Two titles to choose between. With room they stand beside each other. On a phone the one that is
-/// being ranked stays on top, and the other is a card to swipe.
-fn duel(app: &App, q: &Question, other: &Item, note: &str) -> Html {
-    let answer =
-        |a: &str, key: &str, class: &str, label: Html| html! { button class=(class) name="do" value=(a) data-key=(key) { (label) } };
-    html! {
-        h1.centre { span.wide { "Which was better?" } span.phone { "Better or worse than this?" } }
-        div.duel {
-            div.stack.mine { (side(app, &q.item)) (answer("better", "ArrowLeft", "main", html! { span.wide { "This one" } span.phone { "‹ Worse" } })) }
-            div.stack { span.dim.wide { "or" } (answer("same", "ArrowDown", "small", html! { "Too close to call" })) }
-            div.stack.other { (side(app, other)) (answer("worse", "ArrowRight", "main", html! { span.wide { "This one" } span.phone { "Better ›" } })) }
+/// being ranked stays on top, and the other is a card to swipe. There the buttons are pictures of
+/// what they do, because "better" leaves open which of the two is meant. `show` has the card move
+/// once by itself, for someone who hasn't seen this before.
+fn duel(app: &App, q: &Question, other: &Item, show: bool, note: &str) -> Html {
+    let small = |i: &Item| poster(app.poster(&i.poster, 440).as_deref(), &i.name);
+    let pick = |won: &Item, lost: &Item, a: &str, key: &str| {
+        html! {
+            button.main name="do" value=(a) data-key=(key) aria-label={ (won.name) " was better" } {
+                span.wide { "This one" }
+                span.phone.outcome aria-hidden="true" { span.lost { (small(lost)) } span.won { (small(won)) } }
+            }
         }
-        p.dim.centre { (note) span.wide { " The arrow keys work too." } span.phone { " Swipe the big poster right if it's better, left if it's worse." } }
+    };
+    html! {
+        h1.centre { "Which was better?" }
+        div.duel data-show[show] {
+            div.stack.mine { (side(app, &q.item)) (pick(&q.item, other, "better", "ArrowLeft")) }
+            div.stack { span.dim.wide { "or" } button.small name="do" value="same" data-key="ArrowDown" { "Too close to call" } }
+            div.stack.other { (side(app, other)) (pick(other, &q.item, "worse", "ArrowRight")) }
+        }
+        p.dim.centre { (note) span.wide { " The arrow keys work too." } }
     }
 }
 
@@ -1090,7 +1099,7 @@ async fn help(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQuer
             input type="hidden" name="so" value=(write_trail(&ranges));
             @if let Some(t) = tier { input type="hidden" name="tier" value=(t); }
             @if let Some(other) = &q.against {
-                (duel(&app, &q, other, &note))
+                (duel(&app, &q, other, placed.is_none() && ranges.len() == 1, &note))
             } @else {
                 h1.centre { "Where does it go?" }
                 div.duel.one { (side(&app, &q.item)) }
@@ -1193,7 +1202,7 @@ async fn arrange(State(app): State<Arc<App>>, u: User, Path((id, tier)): Path<(i
                 (hidden)
                 input type="hidden" name="item" value={ (q.item.title) ":" (q.item.season) };
                 input type="hidden" name="so" value=(write_trail(&ranges));
-                (duel(&app, q, other, ""))
+                (duel(&app, q, other, placed.is_none() && ranges.len() == 1, ""))
                 div.row.centre {
                     @if ranges.len() > 1 { a.btn.small data-key="Backspace" href={ (to) "?" (view) "&so=" (write_trail(&ranges[..ranges.len() - 1])) } { "‹ Last question again" } }
                     @if now.done + 1 < now.of { button.small name="do" value="later" { "Skip it for now" } }

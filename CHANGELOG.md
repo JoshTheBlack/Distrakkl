@@ -26,7 +26,7 @@ Distrakkl has been rewritten from the ground up. Your shows, history, rankings, 
 - **History** beside the board shows what you took off in the last 30 days. What went together can be put back together.
 - **Pick several at once** with Ctrl and Shift, as in a list of files, and drag them together.
 - **Add titles** without leaving the board, and change which season is ranked from its poster.
-- **Help me rank** finds a title's place with a few questions. On a phone you swipe: right for better, left for worse.
+- **Help me rank** finds a title's place with a few questions. On a phone you swipe, and the one that wins wears the crown.
 - **Rank one tier.** Drop a pile of titles in a tier, press Rank on it, and answer which is better until they're in order. Nothing leaves the tier, and you can stop and carry on later.
 - **Start from your ratings** at Trakt, Simkl or TMDB.
 

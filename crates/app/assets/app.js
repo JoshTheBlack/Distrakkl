@@ -237,8 +237,10 @@
   });
   const lean = (card, by, far) => {
     card.style.setProperty('--x', `${by}px`);
-    card.classList.toggle('up', by > far);
-    card.classList.toggle('down', by < -far);
+    // The whole pair shows who would win.
+    const duel = card.closest('.duel');
+    duel.classList.toggle('up', by > far);
+    duel.classList.toggle('down', by < -far);
   };
   document.addEventListener('pointermove', e => {
     if (swipe?.id !== e.pointerId) return;
@@ -259,6 +261,20 @@
       $(`button[value=${by > 0 ? 'worse' : 'better'}]`, card.closest('.duel')).click();
     } else lean(card, 0, 0);
   };
+  // The first time, the card leans both ways by itself to show what each does.
+  const show = async root => {
+    const card = $('.duel[data-show] .other > a', root);
+    if (!card || localStorage.getItem('swiped') || !matchMedia('(max-width: 620px) and (prefers-reduced-motion: no-preference)').matches) return;
+    localStorage.setItem('swiped', '1');
+    let stop = false;
+    card.closest('.duel').addEventListener('pointerdown', () => { stop = true; }, { once: true });
+    for (const [by, wait] of [[0, 700], [75, 1100], [0, 350], [-75, 1100]]) {
+      if (stop || !card.isConnected) return;
+      lean(card, by, 30);
+      await new Promise(r => setTimeout(r, wait));
+    }
+    if (!stop) lean(card, 0, 30);
+  };
   document.addEventListener('pointerup', letGo);
   document.addEventListener('pointercancel', letGo);
   document.addEventListener('dragstart', e => { if (e.target.closest?.('.duel')) e.preventDefault(); });
@@ -274,6 +290,7 @@
   let turn = Promise.resolve();
   let along = [], places = [];
   const ready = root => {
+    show(root);
     tally();
     all('[data-zone]', root).forEach(i => { if (!i.value || i.value === 'UTC') i.value = Intl.DateTimeFormat().resolvedOptions().timeZone; });
     if (!window.Sortable) return;
