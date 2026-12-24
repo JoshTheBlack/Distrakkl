@@ -167,7 +167,7 @@ impl Look {
         };
         // Many boards are about a year, and say so in their name.
         let named = |s: &str| s.split(|c: char| !c.is_ascii_digit()).find_map(|p| p.parse().ok().filter(|y| (1900..2200).contains(y)));
-        let year: i64 = named(&l.name).or_else(|| named(&b.name)).unwrap_or_else(|| day::month_of(today) / 12);
+        let year: i64 = named(&l.name).or_else(|| named(&b.name)).unwrap_or(day::month_of(today) / 12);
         format!("Top {what} of {year}")
     }
 
