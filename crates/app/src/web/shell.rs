@@ -291,19 +291,22 @@ pub fn login(next: &str, provider: bool, old: bool) -> Html {
     )
 }
 
-pub fn welcome(name: &str) -> Html {
+pub fn welcome(name: &str, passwords: bool) -> Html {
     outside(
         "Welcome",
         html! {
             h1 { "Hello, " (name) }
-            p { "Did you have an account here before? Enter its name and password to bring everything with you. This happens once, and the old password is then deleted." }
-            form.stack method="post" action="/welcome" {
-                label { "Old user name" input name="handle" autocomplete="username" required; }
-                label { "Old password" input name="password" type="password" autocomplete="current-password" required; }
-                p { button.main { "Link my old account" } }
+            @if passwords {
+                p { "Did you have an account here before? Enter its name and password to bring everything with you. This happens once, and the old password is then deleted." }
+                form.stack method="post" action="/welcome" {
+                    label { "Old user name" input name="handle" autocomplete="username" required; }
+                    label { "Old password" input name="password" type="password" autocomplete="current-password" required; }
+                    p { button.main { "Link my old account" } }
+                }
             }
+            p { b { @if passwords { "Did you sign in another way, or forget the password?" } @else { "Did you have an account here before?" } } " Stop here and ask an administrator for a one-time link. It connects everything you had, such as your history and rankings." }
+            p { "Never had an account here?" }
             form method="post" action="/welcome" { input type="hidden" name="new" value="yes"; button { "I'm new here" } }
-            p.faint { "Forgot it, or never had one? An administrator can send you a one-time link instead. Don't choose \"I'm new here\", or you'd start with an empty account." }
         },
     )
 }

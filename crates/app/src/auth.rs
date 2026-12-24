@@ -994,7 +994,7 @@ pub async fn callback(State(app): State<Arc<App>>, Query(q): Query<Callback>, he
         return app.settle(who, ticket.person, ticket.admin, Some(&login.ticket)).await;
     }
     // Someone from before the move would otherwise end up with a second, empty account.
-    if app.old_passwords().await? > 0 {
+    if app.unconnected().await? {
         let sealed = app.vault.seal("newcomer", &serde_json::to_string(&who).unwrap_or_default());
         // Tokens can be larger than a cookie may be, so this one waits on the server.
         let key = token();
@@ -1012,6 +1012,12 @@ pub async fn callback(State(app): State<Arc<App>>, Query(q): Query<Callback>, he
 impl App {
     pub async fn old_passwords(&self) -> Res<i64> {
         Ok(self.db.count("SELECT COUNT(*) FROM person WHERE old_password IS NOT NULL", &[]).await?)
+    }
+
+    /// Whether anyone's account from before the provider is still waiting to be connected to it.
+    async fn unconnected(&self) -> Res<bool> {
+        let sql = "SELECT COUNT(*) FROM person p WHERE p.disabled = 0 AND NOT EXISTS (SELECT 1 FROM identity i WHERE i.person = p.id)";
+        Ok(self.db.count(sql, &[]).await? > 0)
     }
 
     /// Ties a provider's account to a person here, making the person if there isn't one yet.
@@ -1105,7 +1111,7 @@ impl App {
 /// Asks someone the provider vouched for whether they had an account before the move.
 pub async fn welcome(State(app): State<Arc<App>>, headers: HeaderMap) -> Res<Response> {
     let (_, who) = app.newcomer(&headers).await?;
-    Ok(shell::welcome(&who.name).into_response())
+    Ok(shell::welcome(&who.name, app.old_passwords().await? > 0).into_response())
 }
 
 /// These forms come from people who have no session yet, so there is no token to check. The cookie
