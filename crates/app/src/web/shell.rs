@@ -37,7 +37,7 @@ fn head(title: &str, csrf: &str) -> Html {
 }
 
 fn document(title: &str, csrf: &str, body: Html) -> Html {
-    html! { (DOCTYPE) html lang="en" { head { (head(title, csrf)) } body { (body) } } }
+    html! { (DOCTYPE) html lang="en" { head { (head(title, csrf)) link rel="manifest" href="/manifest.webmanifest"; link rel="apple-touch-icon" href=(assets::url("app-full.png")); } body { (body) } } }
 }
 
 /// What a page puts in the bar at the top of every page.

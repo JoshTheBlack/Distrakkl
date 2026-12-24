@@ -113,7 +113,7 @@ pub async fn headers(State(app): State<Arc<App>>, req: Request, next: Next) -> R
     // The provider is allowed because signing out ends on its page.
     let provider = app.provider_origin().unwrap_or_default();
     let csp = format!(
-        "default-src 'none'; script-src 'self'; style-src 'self'; {attributes}font-src 'self'; connect-src 'self'; img-src 'self' data: https://wsrv.nl https://image.tmdb.org https://simkl.in; frame-src https://www.youtube-nocookie.com; form-action 'self' {provider}; base-uri 'none'; frame-ancestors 'none'"
+        "default-src 'none'; script-src 'self'; style-src 'self'; {attributes}font-src 'self'; connect-src 'self'; manifest-src 'self'; img-src 'self' data: https://wsrv.nl https://image.tmdb.org https://simkl.in; frame-src https://www.youtube-nocookie.com; form-action 'self' {provider}; base-uri 'none'; frame-ancestors 'none'"
     );
     let h = r.headers_mut();
     if let Ok(v) = csp.parse() {

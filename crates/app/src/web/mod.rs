@@ -49,6 +49,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/auth/passkey/add", post(auth::passkey_add))
         .route("/auth/passkey/login", post(auth::passkey_login))
         .route("/assets/{version}/{file}", get(assets::serve))
+        .route("/manifest.webmanifest", get(assets::manifest))
         .route("/health", get(|| async { "ok" }))
         .merge(docs::routes())
         .merge(api::router())

@@ -35,6 +35,9 @@ Distrakkl has been rewritten from the ground up. Your shows, history, rankings, 
 - **Every email looks like Distrakkl,** with a plain version for programs that prefer one.
 - **Administrators can see what was emailed.** The activity log says when an invitation or a link went out or why it couldn't, and a mail server that turns the app away shows up under Admin.
 
+### On your phone
+- **Install it as an app.** In Chrome, choose Add to home screen and then Install. On an iPhone, use Share and then Add to Home Screen. It opens without the browser around it.
+
 ### For those who run it
 - **Smaller and faster:** a 20 MB image that needs about 15 MB of memory.
 - **PostgreSQL, MySQL and MariaDB** work as well as SQLite, and uploads can go to S3 storage.

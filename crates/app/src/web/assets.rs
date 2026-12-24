@@ -7,6 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use maud::{Html, html};
+use serde_json::json;
 use std::sync::LazyLock;
 
 const JS: &str = "text/javascript; charset=utf-8";
@@ -25,6 +26,9 @@ const FILES: &[(&str, &str, &[u8])] = &[
     ("inter-400.woff2", FONT, include_bytes!("../../assets/inter-400.woff2")),
     ("inter-700.woff2", FONT, include_bytes!("../../assets/inter-700.woff2")),
     ("icon.svg", SVG, include_bytes!("../../assets/icon.svg")),
+    ("app-192.png", "image/png", include_bytes!("../../assets/app-192.png")),
+    ("app-512.png", "image/png", include_bytes!("../../assets/app-512.png")),
+    ("app-full.png", "image/png", include_bytes!("../../assets/app-full.png")),
     ("wordmark.svg", SVG, include_bytes!("../../assets/wordmark.svg")),
     ("tmdb.svg", SVG, include_bytes!("../../assets/tmdb.svg")),
     ("discord.svg", SVG, include_bytes!("../../assets/discord.svg")),
@@ -48,6 +52,34 @@ pub fn url(name: &str) -> String {
 /// One of the drawings in icons.svg. It says nothing, so whatever holds it needs words.
 pub fn icon(name: &str) -> Html {
     html! { svg.icon aria-hidden="true" { use href={ (url("icons.svg")) "#" (name) } {} } }
+}
+
+/// What a phone or computer needs to know to install this as an app. It has an address of its own
+/// that stays the same, because an app that is installed asks there whether anything changed.
+pub async fn manifest() -> Response {
+    let picture =
+        |name: &str, size: &str, purpose: &str| json!({ "src": url(name), "sizes": size, "type": "image/png", "purpose": purpose });
+    let part = |name: &str, to: &str| json!({ "name": name, "url": to });
+    let body = json!({
+        "id": "/",
+        "name": "Distrakkl",
+        "short_name": "Distrakkl",
+        "description": "What's on, what you're watching, and how it ranks.",
+        "start_url": "/",
+        "scope": "/",
+        "display": "standalone",
+        "background_color": "#0a0c10",
+        "theme_color": "#0a0c10",
+        "icons": [
+            picture("app-192.png", "192x192", "any"),
+            picture("app-512.png", "512x512", "any"),
+            // Phones cut this one to their own shape.
+            picture("app-full.png", "512x512", "maskable"),
+        ],
+        "shortcuts": [part("Calendar", "/calendar"), part("Distrakt", "/distrakt"), part("Rankings", "/ranker")],
+    });
+    ([(header::CONTENT_TYPE, "application/manifest+json"), (header::CACHE_CONTROL, "public, max-age=3600")], body.to_string())
+        .into_response()
 }
 
 pub async fn serve(Path((_, name)): Path<(String, String)>) -> Response {
