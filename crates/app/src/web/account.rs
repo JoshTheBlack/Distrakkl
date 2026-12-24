@@ -16,7 +16,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use distrakkl_rules::day;
+use distrakkl_rules::{day, text::number};
 use maud::{Html, html};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -315,7 +315,7 @@ async fn profile(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
 async fn picture(State(app): State<Arc<App>>, u: User, headers: HeaderMap, form: Multipart) -> Res<Response> {
     let (_, body) = crate::auth::upload(&app, &headers, &u, form).await?;
     app.set_picture(&u, body).await?;
-    Ok(Redirect::to("/account?tab=preferences").into_response())
+    Ok(Redirect::to("/account").into_response())
 }
 
 async fn picture_from(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
@@ -430,7 +430,7 @@ async fn links(State(app): State<Arc<App>>, u: User, Query(f): Query<From>) -> R
                     p {
                         "Linked to " b { (l.name) } ". "
                         @if l.service == Service::Tmdb { "It is used for your watchlist only." }
-                        @else if l.read > 0 { (super::calendar::number(l.plays as usize)) " plays, last read " (when(&u, l.read)) "." }
+                        @else if l.read > 0 { (number(l.plays as usize)) " plays, last read " (when(&u, l.read)) "." }
                         @else { "Your history is read when you open Distrakt." }
                     }
                     @if let Some(says) = &l.reading { p role="status" { @if l.busy { span.spin aria-hidden="true" {} " " (says) "…" } @else { (says) } } }
@@ -440,7 +440,7 @@ async fn links(State(app): State<Arc<App>>, u: User, Query(f): Query<From>) -> R
                             "What you mark as watching is added to your " (l.service.label()) " watchlist, usually within five minutes."
                             @if l.service == Service::Simkl { " Only titles that aren't on any of your lists there yet, and nothing is ever removed." }
                             @else { " It comes off when it leaves Distrakt, unless you had put it there yourself." }
-                            @if l.waiting > 0 { " " (super::calendar::number(l.waiting as usize)) " waiting." }
+                            @if l.waiting > 0 { " " (number(l.waiting as usize)) " waiting." }
                         }
                     }
                     div.row {
@@ -455,7 +455,7 @@ async fn links(State(app): State<Arc<App>>, u: User, Query(f): Query<From>) -> R
                     @if l.service == Service::Tmdb { p { "Distrakkl can add what you're watching to your TMDB watchlist." } }
                     @if l.offered { p { a.btn.main href={ "/account/links/start?service=" (l.service.name()) } { "Link " (l.service.label()) } } }
                     @if l.plays > 0 {
-                        p { (super::calendar::number(l.plays as usize)) " plays read from there earlier are still here." }
+                        p { (number(l.plays as usize)) " plays read from there earlier are still here." }
                         (ask(&u, "/account/links/do", &[("do", "forget"), ("service", l.service.name())], "Delete them", "Distrakt will no longer know about these. Nothing changes there.", "Delete them"))
                     }
                 }

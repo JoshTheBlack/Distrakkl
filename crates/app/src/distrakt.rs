@@ -10,6 +10,7 @@ use crate::{
     auth::User,
     calendar::as_date,
     error::{Fail, Res},
+    history::NO_DATE_BEFORE,
     ids::now,
     images::Logo,
     links::Service,
@@ -32,6 +33,10 @@ use utoipa::ToSchema;
 /// Only what was watched this recently raises a question, so that linking a service with ten years
 /// of history doesn't raise hundreds.
 const RECENT: i64 = 30 * 86_400;
+
+/// How many months back a record can go, and how many ahead.
+pub const LONG_AGO: i64 = 1_200;
+pub const SOON: i64 = 24;
 
 /// The numbers seasons and episodes can have. Some shows count seasons by the year.
 pub const SEASONS: RangeInclusive<i64> = 0..=9_999;
@@ -107,6 +112,11 @@ pub enum When {
     Aired,
     /// Nobody remembers.
     Unknown,
+}
+
+/// How long a message can be. Discord allows people who pay for it twice as much.
+pub fn message_limit(nitro: bool) -> usize {
+    if nitro { 4_000 } else { 2_000 }
 }
 
 /// The number of an episode, when it was seen, and who says so.
@@ -421,7 +431,7 @@ impl App {
             if kept {
                 self.finish(u, &l, month).await?;
             } else {
-                l.unfiled = Some(if at < 946_684_800 {
+                l.unfiled = Some(if at < NO_DATE_BEFORE {
                     "Finished, but no service says when".into()
                 } else {
                     format!("Finished in {}, a month without a record", day::month_name(month))
@@ -502,7 +512,7 @@ impl App {
     pub async fn month(&self, u: &User, month: i64) -> Res<Month> {
         let (today, reading) = (u.today(), self.reading(u.id).await?);
         let this = day::month_of(today);
-        if !(this - 1200..=this + 24).contains(&month) {
+        if !(this - LONG_AGO..=this + SOON).contains(&month) {
             return Err(Fail::missing("month"));
         }
         let current = month == this;
@@ -735,7 +745,7 @@ impl App {
     /// Writes a season down as finished in a month that is over, whatever is known of its viewing.
     pub async fn file_in(&self, u: &User, title: i64, season: i64, month: i64) -> Res<()> {
         let this = day::month_of(u.today());
-        if month >= this || month < this - 1200 {
+        if !(this - LONG_AGO..this).contains(&month) {
             return Err(Fail::bad("Choose a month that is over. For this month, mark its episodes as seen."));
         }
         let l = self.describe(u, &[(title, season, 0)]).await?.pop().filter(|_| season > 0).ok_or_else(|| Fail::missing("season"))?;
@@ -753,7 +763,7 @@ impl App {
     /// how many lines that made.
     pub async fn fill(&self, u: &User, month: i64) -> Res<usize> {
         let this = day::month_of(u.today());
-        if month >= this || month < this - 1200 {
+        if !(this - LONG_AGO..this).contains(&month) {
             return Err(Fail::bad("Only a month that is over can be filled in. This one keeps itself up to date."));
         }
         let edge = |m: i64| day::begins(day::month_start(m), &u.zone);
@@ -805,7 +815,7 @@ impl App {
         let l = self.on_list(u, title, season).await?;
         let at = l.finished.ok_or_else(|| Fail::bad("That season isn't finished yet."))?;
         // Without a date, the month in which it was noticed is the honest one.
-        let month = if at < 946_684_800 { day::month_of(u.today()) } else { day::month_of(day::of_moment(at, &u.zone)) };
+        let month = if at < NO_DATE_BEFORE { day::month_of(u.today()) } else { day::month_of(day::of_moment(at, &u.zone)) };
         self.finish(u, &l, month).await
     }
 
@@ -916,14 +926,12 @@ impl App {
 
     pub fn posts(&self, u: &User, m: &Month, layout: &Layout, nitro: bool, link: Option<&str>) -> Res<Vec<Written>> {
         let items = |p: Part| m.lines(p).iter().map(Line::item).collect::<Vec<_>>();
-        // Discord allows 2,000 characters, and twice that for people who pay for it.
-        let limit = if nitro { 4_000 } else { 2_000 };
         let day = u.today().min(day::month_start(m.number + 1) - 1);
         layout
             .posts
             .iter()
             .map(|p| {
-                let messages = post::write(p, &items, &|n| u.prefs.emoji_for(n), link, day, limit).map_err(Fail::bad)?;
+                let messages = post::write(p, &items, &|n| u.prefs.emoji_for(n), link, day, message_limit(nitro)).map_err(Fail::bad)?;
                 Ok(Written { name: p.name.clone(), messages })
             })
             .collect()

@@ -21,8 +21,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use utoipa::ToSchema;
 
-/// The most titles on one board.
+/// The most titles on one board, lists on one, and tiers in a list.
 pub const MOST: usize = 2_000;
+const LISTS: usize = 30;
+const MOST_TIERS: usize = 50;
 
 pub const TIERS: [(&str, &str); 6] =
     [("S", "#ff7f7f"), ("A", "#ffbf7f"), ("B", "#ffdf7f"), ("C", "#bfff7f"), ("D", "#7fdfff"), ("F", "#bf9fff")];
@@ -186,6 +188,11 @@ impl List {
         TIERS.iter().filter(|t| !self.tiers.iter().any(|x| x.name.eq_ignore_ascii_case(t.0)))
     }
 
+    fn has_room(&self, new: usize) -> Res<()> {
+        let fits = self.tiers.len() + new <= MOST_TIERS;
+        if fits { Ok(()) } else { Err(Fail::bad(format!("A list can have up to {MOST_TIERS} tiers."))) }
+    }
+
     /// Everything ranked in this list, best first.
     pub fn ranked(&self) -> Vec<&Item> {
         self.tiers.iter().flat_map(|t| &t.items).collect()
@@ -218,7 +225,7 @@ impl Board {
     }
 
     pub fn item(&self, title: i64, season: i64) -> Option<&Item> {
-        self.items().find(|i| (i.title, i.season) == (title, season))
+        self.items().find(|i| i.key() == (title, season))
     }
 
     /// Whether adding this would rank something twice: it's here, or one season of the show is.
@@ -230,16 +237,13 @@ impl Board {
     pub fn standing(&self, title: i64, season: i64) -> Option<(usize, &Tier)> {
         self.lists.iter().find_map(|l| {
             let mut all = l.tiers.iter().flat_map(|t| t.items.iter().map(move |i| (i, t))).enumerate();
-            all.find(|(_, (i, _))| (i.title, i.season) == (title, season)).map(|(n, (_, t))| (n + 1, t))
+            all.find(|(_, (i, _))| i.key() == (title, season)).map(|(n, (_, t))| (n + 1, t))
         })
     }
 
     /// The tier a title is in, and its place there counted from 0.
     pub fn spot(&self, title: i64, season: i64) -> Option<(i64, usize)> {
-        self.lists
-            .iter()
-            .flat_map(|l| &l.tiers)
-            .find_map(|t| Some((t.id, t.items.iter().position(|i| (i.title, i.season) == (title, season))?)))
+        self.lists.iter().flat_map(|l| &l.tiers).find_map(|t| Some((t.id, t.items.iter().position(|i| i.key() == (title, season))?)))
     }
 
     /// The board as text for a post or a note.
@@ -603,8 +607,9 @@ impl App {
         if file.format != FORMAT || file.lists.is_empty() {
             return Err(Fail::bad("That isn't a board saved by Distrakkl."));
         }
-        if all.len() > MOST || file.lists.len() > 30 || file.lists.iter().any(|l| l.tiers.len() > 50) {
-            return Err(Fail::bad(format!("That board is too big. The most is {MOST} titles, 30 lists and 50 tiers in each.")));
+        if all.len() > MOST || file.lists.len() > LISTS || file.lists.iter().any(|l| l.tiers.len() > MOST_TIERS) {
+            let most = format!("{MOST} titles, {LISTS} lists and {MOST_TIERS} tiers in each");
+            return Err(Fail::bad(format!("That board is too big. The most is {most}.")));
         }
         let mut found = self.recognise(&all.iter().map(|i| (i.movie, &i.ids)).collect::<Vec<_>>()).await?.into_iter();
         let (mut used, mut lost) = (HashSet::new(), 0);
@@ -651,8 +656,8 @@ impl App {
     // ---- Lists and tiers ----
 
     pub async fn add_list(&self, u: &User, b: &Board, label: &str) -> Res<i64> {
-        if b.lists.len() >= 30 {
-            return Err(Fail::bad("A board can have up to 30 lists."));
+        if b.lists.len() >= LISTS {
+            return Err(Fail::bad(format!("A board can have up to {LISTS} lists.")));
         }
         let id = ids::next();
         let mut steps = vec![Self::list_rows(b.id, id, &name(label)?, &Rules::default(), b.lists.len() as i64)];
@@ -705,9 +710,7 @@ impl App {
 
     pub async fn add_tier(&self, u: &User, b: &Board, list: i64, label: &str) -> Res<i64> {
         let l = b.lists.iter().find(|l| l.id == list).ok_or_else(|| Fail::missing("list"))?;
-        if l.tiers.len() >= 50 {
-            return Err(Fail::bad("A list can have up to 50 tiers."));
-        }
+        l.has_room(1)?;
         let colour = TIERS[l.tiers.len() % TIERS.len()].1;
         self.change_board(u, b.id, b.version, vec![Self::tier_row(ids::next(), list, &name(label)?, colour, l.tiers.len() as i64)]).await
     }
@@ -725,7 +728,7 @@ impl App {
 
     /// Its titles go back to the pool.
     pub async fn remove_tier(&self, u: &User, b: &Board, tier: i64) -> Res<i64> {
-        let held: Vec<(i64, i64)> = b.tier(tier)?.1.items.iter().map(|i| (i.title, i.season)).collect();
+        let held: Vec<(i64, i64)> = b.tier(tier)?.1.items.iter().map(Item::key).collect();
         let held = serde_json::to_string(&held).unwrap_or_default();
         let steps = vec![
             Stmt::new("UPDATE board_item SET list = NULL, tier = NULL, position = 0 WHERE board = ? AND tier = ?", vals![b.id, tier]),
@@ -752,9 +755,7 @@ impl App {
         let sql = "SELECT t.list, t.held, t.position FROM tier t JOIN board_list l ON l.id = t.list WHERE t.id = ? AND l.board = ? AND t.removed IS NOT NULL";
         let r = self.db.row(sql, &vals![tier, b.id]).await?.ok_or_else(|| Fail::missing("tier"))?;
         let l = b.lists.iter().find(|l| l.id == r.int(0)).ok_or_else(|| Fail::missing("list"))?;
-        if l.tiers.len() >= 50 {
-            return Err(Fail::bad("A list can have up to 50 tiers."));
-        }
+        l.has_room(1)?;
         let held: Vec<(i64, i64)> = serde_json::from_str(r.text(1)).unwrap_or_default();
         let mut steps = vec![Stmt::new("UPDATE tier SET removed = NULL, held = '' WHERE id = ?", vals![tier])];
         let ids = l.tiers.iter().map(|t| t.id).chain([tier]).collect();
@@ -768,9 +769,7 @@ impl App {
     pub async fn add_usual_tiers(&self, u: &User, b: &Board, list: i64) -> Res<i64> {
         let l = b.lists.iter().find(|l| l.id == list).ok_or_else(|| Fail::missing("list"))?;
         let new: Vec<_> = l.lacks().collect();
-        if l.tiers.len() + new.len() > 50 {
-            return Err(Fail::bad("A list can have up to 50 tiers."));
-        }
+        l.has_room(new.len())?;
         let steps = new.iter().enumerate().map(|(i, t)| Self::tier_row(ids::next(), list, t.0, t.1, (l.tiers.len() + i) as i64)).collect();
         self.change_board(u, b.id, b.version, steps).await
     }
@@ -798,7 +797,7 @@ impl App {
             return Err(Fail::missing("title on this board"));
         }
         let to = tier.map(|t| b.tier(t)).transpose()?;
-        let others: Vec<&Item> = to.iter().flat_map(|(_, t)| &t.items).filter(|i| !which.contains(&(i.title, i.season))).collect();
+        let others: Vec<&Item> = to.iter().flat_map(|(_, t)| &t.items).filter(|i| !which.contains(&i.key())).collect();
         let mut steps = vec![];
         // The title that will follow says where they go, so gaps between positions don't matter.
         let first = match at.and_then(|n| others.get(n)) {
@@ -961,7 +960,7 @@ impl App {
     pub fn span(l: &List, tier: i64, me: (i64, i64)) -> Range {
         let mut low = 0;
         for t in &l.tiers {
-            let high = low + t.items.iter().filter(|i| (i.title, i.season) != me).count();
+            let high = low + t.items.iter().filter(|i| i.key() != me).count();
             if t.id == tier {
                 return Range { low, high };
             }
@@ -973,7 +972,7 @@ impl App {
     pub fn question(&self, b: &Board, list: i64, title: i64, season: i64, range: Option<Range>) -> Res<Question> {
         let l = b.list(list).ok_or_else(|| Fail::missing("list"))?;
         let i = b.item(title, season).ok_or_else(|| Fail::missing("title on this board"))?;
-        let ranked: Vec<&Item> = l.ranked().into_iter().filter(|x| (x.title, x.season) != (title, season)).collect();
+        let ranked: Vec<&Item> = l.ranked().into_iter().filter(|x| x.key() != (title, season)).collect();
         let range = range.unwrap_or(Range::all(ranked.len())).within(ranked.len());
         let against = match range.step() {
             Step::Ask(n) => Some(ranked[n].clone()),
@@ -993,7 +992,7 @@ impl App {
         let mut left = at;
         let mut to = None;
         for t in &l.tiers {
-            let n = t.items.iter().filter(|i| (i.title, i.season) != me).count();
+            let n = t.items.iter().filter(|i| i.key() != me).count();
             // Between two tiers it could end one or start the next. The tier that was picked
             // decides; otherwise the upper one.
             if tier.map_or(n > 0, |x| x == t.id) && left <= n {

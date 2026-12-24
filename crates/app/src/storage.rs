@@ -3,8 +3,11 @@
 //! Two places are built in: a folder, and anything that speaks Amazon's S3. Adding another means
 //! implementing `Files`.
 
-use crate::error::{Fail, Res};
-use aws_lc_rs::{digest, hmac};
+use crate::{
+    crypto::{hash, hash_bytes, hex},
+    error::{Fail, Res},
+};
+use aws_lc_rs::hmac;
 use std::{future::Future, path::PathBuf, pin::Pin};
 use url::Url;
 
@@ -98,14 +101,6 @@ pub struct S3 {
     pub http: reqwest::Client,
 }
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn sha(b: &[u8]) -> String {
-    hex(digest::digest(&digest::SHA256, b).as_ref())
-}
-
 impl S3 {
     /// The headers that prove a request is ours, following Amazon's fourth version of its rules.
     fn sign(&self, method: &str, path: &str, body: &[u8], at: jiff::Timestamp) -> [(&'static str, String); 3] {
@@ -115,11 +110,11 @@ impl S3 {
             Some(p) => format!("{}:{p}", self.bucket.host_str().unwrap_or_default()),
             None => self.bucket.host_str().unwrap_or_default().into(),
         };
-        let sum = sha(body);
+        let sum = hash_bytes(body);
         let signed = "host;x-amz-content-sha256;x-amz-date";
         let request = format!("{method}\n{path}\n\nhost:{host}\nx-amz-content-sha256:{sum}\nx-amz-date:{stamp}\n\n{signed}\n{sum}");
         let scope = format!("{day}/{}/s3/aws4_request", self.region);
-        let text = format!("AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{}", sha(request.as_bytes()));
+        let text = format!("AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{}", hash(&request));
         let step = |key: &[u8], data: &str| hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data.as_bytes()).as_ref().to_vec();
         let key =
             [day, &self.region, "s3", "aws4_request"].iter().fold(format!("AWS4{}", self.secret).into_bytes(), |k, part| step(&k, part));

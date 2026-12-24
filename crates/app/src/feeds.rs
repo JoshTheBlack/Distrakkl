@@ -7,6 +7,7 @@ use crate::{
     crypto::{hash, token},
     error::{Fail, Res},
     ids::{self, now},
+    people,
 };
 use distrakkl_rules::ics;
 use distrakkl_store::{Stmt, vals};
@@ -47,8 +48,7 @@ impl App {
         if self.db.count("SELECT COUNT(*) FROM feed WHERE person = ?", &vals![u.id]).await? >= 30 {
             return Err(Fail::bad("You have 30 calendars already. Remove one first."));
         }
-        let name: String =
-            Some(name.trim()).filter(|n| !n.is_empty()).unwrap_or("Distrakkl").chars().filter(|c| !c.is_control()).take(60).collect();
+        let name = Some(people::tidy(name, 60)).filter(|n| !n.is_empty()).unwrap_or("Distrakkl".into());
         let secret = token();
         let sql = "INSERT INTO feed (id, hash, person, name, query, all_day, created, used) VALUES (?, ?, ?, ?, ?, ?, ?, 0)";
         let args = vals![ids::next(), hash(&secret), u.id, name, write_query(kind, &filter), all_day, now()];

@@ -1,3 +1,4 @@
+mod admin;
 mod api;
 mod auth;
 mod backup;
@@ -23,6 +24,7 @@ mod listing;
 mod lookup;
 mod mail;
 mod mail_page;
+mod names;
 mod net;
 mod passkey;
 mod people;

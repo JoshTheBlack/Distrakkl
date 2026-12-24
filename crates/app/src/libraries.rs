@@ -8,7 +8,7 @@ use crate::{
     auth::User,
     error::{Fail, Res},
     ids::now,
-    net::Trust,
+    net::{self, Trust},
     sources::{list, s},
 };
 use distrakkl_store::{Stmt, vals};
@@ -144,18 +144,11 @@ impl App {
         }
         let private =
             if r.trust == Trust::Person { " If it's on a private network, an administrator has to approve its name first." } else { "" };
-        let mut answer =
-            ask.send().await.map_err(|e| Fail::new(502, format!("{label} can't be reached.{private}")).detail(e.without_url()))?;
+        let answer = ask.send().await.map_err(|e| Fail::new(502, format!("{label} can't be reached.{private}")).detail(e.without_url()))?;
         let status = answer.status().as_u16();
-        let mut text = vec![];
-        while let Some(part) =
-            answer.chunk().await.map_err(|e| Fail::new(502, format!("{label} stopped answering.")).detail(e.without_url()))?
-        {
-            text.extend_from_slice(&part);
-            if text.len() > 8 << 20 {
-                return Err(Fail::new(502, format!("{label}'s answer was far too long.")));
-            }
-        }
+        let text = net::read(answer, 8 << 20)
+            .await
+            .map_err(|e| Fail::new(502, format!("{label} stopped answering, or its answer was far too long.")).detail(e))?;
         let v: Value = serde_json::from_slice(&text).unwrap_or_default();
         match status {
             200..300 if !v.is_null() => Ok(v),

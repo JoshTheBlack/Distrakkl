@@ -320,6 +320,15 @@ impl App {
         Ok(out)
     }
 
+    /// The seasons each of these titles has, in order and without the specials.
+    pub async fn season_numbers(&self, titles: &[i64]) -> Res<HashMap<i64, Vec<i64>>> {
+        let mut out: HashMap<i64, Vec<i64>> = HashMap::new();
+        for r in self.about("SELECT title, number FROM season WHERE title IN ({}) AND number > 0 ORDER BY title, number", titles).await? {
+            out.entry(r.int(0)).or_default().push(r.int(1));
+        }
+        Ok(out)
+    }
+
     /// Takes in what a service said, and returns the title each one is, in the same order. None for
     /// one that the administrator doesn't want kept.
     pub async fn store(&self, all: &[Found], wanted: bool) -> Res<Vec<Option<i64>>> {

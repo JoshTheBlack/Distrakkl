@@ -102,6 +102,18 @@ fn private(ip: IpAddr) -> bool {
     }
 }
 
+/// Reads an answer to its end, or gives up once it is longer than `most` bytes.
+pub async fn read(mut r: reqwest::Response, most: usize) -> Result<Vec<u8>, String> {
+    let mut body = vec![];
+    while let Some(part) = r.chunk().await.map_err(|e| e.without_url().to_string())? {
+        body.extend_from_slice(&part);
+        if body.len() > most {
+            return Err(format!("the answer is longer than {most} bytes"));
+        }
+    }
+    Ok(body)
+}
+
 /// Whether `name` is `domain` or inside it.
 fn under(name: &str, domain: &str) -> bool {
     let name = name.trim_end_matches('.').to_lowercase();

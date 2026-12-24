@@ -9,7 +9,7 @@ use crate::{
     App,
     error::{Fail, Res},
     ids::now,
-    pictures,
+    net, pictures,
 };
 use distrakkl_store::{Stmt, vals};
 use image::{ImageFormat, Rgba, RgbaImage, imageops};
@@ -124,15 +124,8 @@ impl App {
 
     /// A picture from one of the few places pictures come from.
     pub async fn picture(&self, address: &str) -> Option<Vec<u8>> {
-        let mut r = self.net.trusted().get(address).timeout(Duration::from_secs(10)).send().await.ok()?.error_for_status().ok()?;
-        let mut body = vec![];
-        while let Some(part) = r.chunk().await.ok()? {
-            body.extend_from_slice(&part);
-            if body.len() > 2 << 20 {
-                return None;
-            }
-        }
-        Some(body)
+        let r = self.net.trusted().get(address).timeout(Duration::from_secs(10)).send().await.ok()?.error_for_status().ok()?;
+        net::read(r, 2 << 20).await.ok()
     }
 
     /// A network's logo on a square, in the size Discord wants for an emoji, as a PNG.

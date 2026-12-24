@@ -2,16 +2,17 @@
 
 use super::{
     assets,
-    calendar::{back_link, buttons, number, poster, score},
-    names,
+    calendar::{back_link, buttons, poster, score},
     shell::{At, csrf, page},
 };
 use crate::{
     App,
     auth::{Posted, User, encode},
+    calendar::release_label,
     distrakt::{Details, SeasonDetails},
     error::{Fail, Res},
     libraries::Kind,
+    names,
     titles::elsewhere,
 };
 use axum::{
@@ -21,7 +22,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use distrakkl_rules::day;
+use distrakkl_rules::{day, text::number};
 use maud::{Html, html};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -52,8 +53,6 @@ async fn show(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, headers
 fn date(d: i64) -> String {
     day::date(d).strftime("%-d %b %Y").to_string()
 }
-
-const KINDS: [&str; 7] = ["Release", "Premiere", "Limited release", "In cinemas", "Digital", "On disc", "On TV"];
 
 /// Everything about a title. `over` is set when it opens over another page. A visitor to a shared
 /// page isn't a `member`, and gets no buttons and nothing that asks a service. `focus` is a season
@@ -117,7 +116,7 @@ pub fn panel(u: &User, d: &Details, over: bool, member: bool, focus: Option<i64>
                 }
             }
             @if !home.is_empty() {
-                ul.lines { @for r in &home { li { span.grow { (KINDS.get(r.kind as usize).copied().unwrap_or("Release")) @if !r.region.is_empty() { span.faint { " " (r.region.to_uppercase()) } } } (date(r.day)) } } }
+                ul.lines { @for r in &home { li { span.grow { (release_label(r.kind)) @if !r.region.is_empty() { span.faint { " " (r.region.to_uppercase()) } } } (date(r.day)) } } }
             }
             @if member { div hx-get={ "/title/" (t.id) "/servers" } hx-trigger="load" hx-swap="outerHTML" {} }
             @if member { div hx-get={ "/title/" (t.id) "/more" } hx-trigger="load" hx-swap="outerHTML" {} }

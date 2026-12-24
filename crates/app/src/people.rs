@@ -254,7 +254,8 @@ impl App {
         }
     }
 
-    pub async fn people(&self) -> Res<Vec<Person>> {
+    pub async fn people(&self, by: &User) -> Res<Vec<Person>> {
+        by.needs_admin()?;
         let rows = self.db.rows(&format!("{LIST} ORDER BY p.name"), &[]).await?;
         let mut all: Vec<Person> = rows
             .iter()

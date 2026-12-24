@@ -5,6 +5,7 @@
 
 use crate::{
     App,
+    auth::User,
     error::{Fail, Res},
     net::Names,
 };
@@ -458,7 +459,8 @@ impl App {
     }
 
     /// Saves several at once: all of them, or none if one isn't acceptable.
-    pub async fn save_settings(&self, who: &str, values: &[(String, String)]) -> Res<()> {
+    pub async fn save_settings(&self, by: &User, values: &[(String, String)]) -> Res<()> {
+        by.needs_admin()?;
         let (mut rows, mut names, mut changed) = (vec![], vec![], vec![]);
         for (name, value) in values {
             let s = find(name).ok_or_else(|| Fail::missing("setting"))?;
@@ -501,7 +503,7 @@ impl App {
                 }
             }
         }
-        self.record(who, &format!("Changed settings: {}", names.join(", "))).await;
+        self.record(&by.name, &format!("Changed settings: {}", names.join(", "))).await;
         Ok(())
     }
 

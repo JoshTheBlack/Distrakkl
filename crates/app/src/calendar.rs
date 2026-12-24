@@ -259,10 +259,15 @@ pub struct Tally {
 /// Films TMDB gives less attention than this, times 100, count as hardly heard of.
 const KNOWN: i64 = 200;
 
-const RELEASES: [&str; 7] = ["Release", "Premiere", "Limited release", "In cinemas", "Digital", "On disc", "On TV"];
-
 /// What a filter calls each kind of film release. The numbers are TMDB's.
 pub const RELEASE_NAMES: [&str; 7] = ["", "", "limited", "cinema", "digital", "disc", "tv"];
+
+/// The same in words.
+const RELEASES: [&str; 7] = ["Release", "Premiere", "Limited release", "In cinemas", "Digital", "On disc", "On TV"];
+
+pub fn release_label(kind: i64) -> &'static str {
+    RELEASES.get(kind as usize).copied().unwrap_or(RELEASES[0])
+}
 
 /// What cards need to know about a title, in the order `card` reads it.
 const ABOUT: &str = "t.name, t.year, t.network, t.country, t.language, t.genres, t.poster, t.runtime, t.popularity, t.status, t.age, t.form, t.rating, t.imdb, t.services, t.described";
@@ -574,7 +579,7 @@ impl App {
                 title,
                 movie: true,
                 day: on,
-                release: RELEASES.get(kind as usize).copied().unwrap_or("Release"),
+                release: release_label(kind),
                 market: if region == home { String::new() } else { region },
                 new: q.since.is_some_and(|s| r.int(4) > s),
                 ..card(&mut r, 5)
@@ -650,7 +655,7 @@ impl App {
     }
 
     pub async fn save_view(&self, u: &User, name: &str, query: &str) -> Res<i64> {
-        let name: String = name.trim().chars().take(60).collect();
+        let name = crate::people::tidy(name, 60);
         if name.is_empty() {
             return Err(Fail::bad("Give the view a name."));
         }

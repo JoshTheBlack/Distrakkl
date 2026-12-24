@@ -3,13 +3,13 @@
 use super::{Address, Answer, Body, DONE, Done, Said};
 use crate::{
     App,
+    admin::{Account, Attention, Entry, Job, Tried, Upgrade},
     auth::KeyAdmin,
     error::Fail,
     invite::{Invited, Pending},
     people::{Identity, Open, Person},
     settings::Current,
     shares::Retired,
-    web::admin::{Attention, Tried, Upgrade},
 };
 use axum::{
     Json,
@@ -33,6 +33,7 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(identities, link_identity))
         .routes(routes!(unlink_identity))
         .routes(routes!(empty_person))
+        .routes(routes!(accounts))
         .routes(routes!(open_links))
         .routes(routes!(cancel_link))
         .routes(routes!(retired))
@@ -53,41 +54,20 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
 
 /// What needs an administrator's attention.
 #[utoipa::path(get, path = "/api/v1/admin/attention", tag = "Administration", responses((status = 200, body = Vec<Attention>)))]
-async fn attention(State(app): State<Arc<App>>, KeyAdmin(_u): KeyAdmin) -> Answer<Vec<Attention>> {
-    Ok(Json(app.attention().await?))
-}
-
-#[derive(Serialize, ToSchema)]
-struct Entry {
-    at: i64,
-    who: String,
-    what: String,
+async fn attention(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin) -> Answer<Vec<Attention>> {
+    Ok(Json(app.attention(&u).await?))
 }
 
 /// What people and administrators did lately.
 #[utoipa::path(get, path = "/api/v1/admin/activity", tag = "Administration", responses((status = 200, body = Vec<Entry>)))]
-async fn activity(State(app): State<Arc<App>>, KeyAdmin(_u): KeyAdmin) -> Answer<Vec<Entry>> {
-    let rows = app.db.rows("SELECT at, who, what FROM audit ORDER BY at DESC LIMIT 300", &[]).await?;
-    Ok(Json(rows.into_iter().map(|mut r| Entry { at: r.int(0), who: r.take(1), what: r.take(2) }).collect()))
-}
-
-#[derive(Serialize, ToSchema)]
-struct Job {
-    name: String,
-    due: i64,
-    ran: i64,
-    /// How often it failed in a row.
-    failed: i64,
-    result: String,
+async fn activity(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin) -> Answer<Vec<Entry>> {
+    Ok(Json(app.activity(&u).await?))
 }
 
 /// The background work.
 #[utoipa::path(get, path = "/api/v1/admin/jobs", tag = "Administration", responses((status = 200, body = Vec<Job>)))]
-async fn jobs(State(app): State<Arc<App>>, KeyAdmin(_u): KeyAdmin) -> Answer<Vec<Job>> {
-    let rows = app.db.rows("SELECT name, due, ran, failed, note FROM job ORDER BY name", &[]).await?;
-    Ok(Json(
-        rows.into_iter().map(|mut r| Job { name: r.take(0), due: r.int(1), ran: r.int(2), failed: r.int(3), result: r.take(4) }).collect(),
-    ))
+async fn jobs(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin) -> Answer<Vec<Job>> {
+    Ok(Json(app.jobs(&u).await?))
 }
 
 /// Run a job now.
@@ -99,8 +79,8 @@ async fn run_job(State(app): State<Arc<App>>, KeyAdmin(_u): KeyAdmin, Path(name)
 
 /// Everyone with an account.
 #[utoipa::path(get, path = "/api/v1/admin/people", tag = "Administration", responses((status = 200, body = Vec<Person>)))]
-async fn people(State(app): State<Arc<App>>, KeyAdmin(_u): KeyAdmin) -> Answer<Vec<Person>> {
-    Ok(Json(app.people().await?))
+async fn people(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin) -> Answer<Vec<Person>> {
+    Ok(Json(app.people(&u).await?))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -185,6 +165,12 @@ async fn forget_sign_in(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Path
 async fn empty_person(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Path(id): Path<i64>) -> Done {
     app.empty_person(&u, id).await?;
     DONE
+}
+
+/// The Trakt and Simkl accounts someone has linked.
+#[utoipa::path(get, path = "/api/v1/admin/people/{id}/accounts", tag = "Administration", responses((status = 200, body = Vec<Account>)))]
+async fn accounts(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Path(id): Path<i64>) -> Answer<Vec<Account>> {
+    Ok(Json(app.accounts_of(&u, id).await?))
 }
 
 /// One-time links nobody has used yet.
@@ -309,7 +295,7 @@ async fn settings(State(app): State<Arc<App>>, KeyAdmin(_u): KeyAdmin) -> Json<V
 /// Change settings, by name. All of them are saved, or none if one isn't right.
 #[utoipa::path(patch, path = "/api/v1/admin/settings", tag = "Administration", request_body = BTreeMap<String, String>, responses((status = 204)))]
 async fn save_settings(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Body(new): Body<BTreeMap<String, String>>) -> Done {
-    app.save_settings(&u.name, &new.into_iter().collect::<Vec<_>>()).await?;
+    app.save_settings(&u, &new.into_iter().collect::<Vec<_>>()).await?;
     DONE
 }
 

@@ -16,6 +16,7 @@ use crate::{
     sources::{json, list, moment, n, s},
     titles::{Facts, Found},
 };
+use distrakkl_rules::text::{number, span};
 use distrakkl_store::{Stmt, Val, vals};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -30,7 +31,7 @@ const PAGE: usize = 250;
 /// How many pages are asked for without a pause.
 const AT_ONCE: usize = 150;
 /// Some services write a date long ago for "watched, but nobody knows when".
-const NO_DATE_BEFORE: i64 = 946_684_800;
+pub const NO_DATE_BEFORE: i64 = 946_684_800;
 
 /// One viewing, as a service told it.
 struct Play {
@@ -145,11 +146,11 @@ impl App {
         let said = match read {
             Ok(changed) => {
                 tracing::info!(person, service = service.name(), seconds, "history read; {changed} plays changed");
-                let took = if seconds > 2 { format!(" It took {}.", crate::web::admin::span(seconds)) } else { String::new() };
+                let took = if seconds > 2 { format!(" It took {}.", span(seconds)) } else { String::new() };
                 match changed {
                     0 => format!("Read. Nothing had changed.{took}"),
                     1 => format!("Read. 1 play changed.{took}"),
-                    n => format!("Read. {} plays changed.{took}", crate::web::calendar::number(n)),
+                    n => format!("Read. {} plays changed.{took}", number(n)),
                 }
             }
             Err(f) => {
@@ -311,8 +312,7 @@ impl App {
             seen.extend(plays.iter().map(|p| p.id.clone()));
             // The first answer says how many pages there are, and later ones only what is left.
             all = all.max(pages * PAGE);
-            let far = crate::web::calendar::number;
-            self.reading_says(person, Service::Trakt, format!("{} of about {} plays read", far(seen.len()), far(all)), true);
+            self.reading_says(person, Service::Trakt, format!("{} of about {} plays read", number(seen.len()), number(all)), true);
             changed += self.keep_plays(person, Service::Trakt, plays, |_, _| false).await?;
             let Some(oldest) = oldest.filter(|_| page < pages) else { break };
             // A whole page can share one moment, when many were marked at once.

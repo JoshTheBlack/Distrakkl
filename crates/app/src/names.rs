@@ -499,6 +499,7 @@ pub fn genre(slug: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
+
 pub const STATUSES: &[(&str, &str)] = &[
     ("returning", "Returning"),
     ("ended", "Ended"),

@@ -9,7 +9,6 @@ use crate::{
     auth::{Admin, Posted, User},
     error::{Fail, Res},
     ids::now,
-    libraries::Kind as Library,
     links::Service,
     settings::{Kind, PAGES, SETTINGS, choices},
 };
@@ -20,11 +19,9 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use distrakkl_store::vals;
+use distrakkl_rules::text::{number, span};
 use maud::{Html, html};
-use serde::Serialize;
 use std::sync::Arc;
-use utoipa::ToSchema;
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -73,147 +70,8 @@ fn frame(app: &App, u: &User, here: &str, title: &str, body: Html) -> Html {
     )
 }
 
-/// What came of trying one thing out.
-#[derive(Serialize, ToSchema)]
-pub struct Tried {
-    pub what: &'static str,
-    pub works: bool,
-    pub said: String,
-}
-
-/// What came along from the previous version.
-#[derive(Serialize, ToSchema)]
-pub struct Upgrade {
-    pub at: i64,
-    pub moved: std::collections::BTreeMap<String, usize>,
-    /// What was left behind, each with the reason.
-    pub left: Vec<String>,
-}
-
-/// What each table holds, in the words people know. The rest are details of these.
-const MOVED: [(&str, &str); 15] = [
-    ("person", "People"),
-    ("passkey", "Passkeys"),
-    ("identity", "Accounts at the sign-in provider"),
-    ("link", "Linked Trakt and Simkl accounts"),
-    ("title", "Titles"),
-    ("airing", "Dates"),
-    ("hidden", "Hidden titles"),
-    ("view", "Saved calendars"),
-    ("share", "Shared pages"),
-    ("play", "Episodes and films watched"),
-    ("tracked", "Seasons on Distrakt"),
-    ("to_watch", "Films to watch"),
-    ("month_line", "Lines of monthly posts"),
-    ("board", "Ranking boards"),
-    ("board_item", "Ranked titles"),
-];
-
-/// Something an administrator should look at, and where.
-#[derive(Serialize, ToSchema)]
-pub struct Attention {
-    pub text: String,
-    pub to: &'static str,
-}
-
-impl App {
-    /// Tries out what is saved on a settings page. None when there is nothing to try there.
-    pub async fn try_settings(&self, u: &User, page: &str) -> Res<Option<Vec<Tried>>> {
-        let mut out = vec![];
-        let mut add = |what, r: Res<String>| {
-            out.push(match r {
-                Ok(said) => Tried { what, works: true, said },
-                Err(f) => {
-                    f.log();
-                    Tried { what, works: false, said: f.message }
-                }
-            });
-        };
-        match page {
-            "email" => add("Email", self.test_mail(u).await),
-            "invites" => {
-                if let Some(r) = self.test_invites().await {
-                    add("Invitations", r);
-                }
-            }
-            "titles" => self.test_sources().await.into_iter().for_each(|(what, r)| add(what, r)),
-            "libraries" => {
-                let have =
-                    |what: &str, all: &[String]| if all.is_empty() { String::new() } else { format!(" {what}: {}.", all.join(", ")) };
-                for kind in Library::ALL {
-                    if let Some(r) = self.test_shared(kind).await {
-                        add(
-                            kind.label(),
-                            r.map(|c| {
-                                format!(
-                                    "Version {} answers.{}{}",
-                                    c.version,
-                                    have("Quality profiles", &c.profiles),
-                                    have("Folders", &c.folders)
-                                )
-                            }),
-                        );
-                    }
-                }
-            }
-            _ => return Ok(None),
-        }
-        Ok(Some(out))
-    }
-
-    pub async fn upgrade(&self, by: &User) -> Res<Upgrade> {
-        by.needs_admin()?;
-        let note = self.note("imported").await?.and_then(|n| serde_json::from_str::<serde_json::Value>(&n).ok());
-        let v = note.ok_or_else(|| Fail::new(404, "This wasn't upgraded from the previous version."))?;
-        let count = |t: &str| v["moved"][t].as_u64().map(|n| n as usize);
-        Ok(Upgrade {
-            at: self.note("moved").await?.and_then(|m| m.parse().ok()).unwrap_or(0),
-            moved: MOVED.iter().filter_map(|(t, label)| Some((label.to_string(), count(t)?))).collect(),
-            left: v["left"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(String::from)).collect(),
-        })
-    }
-
-    pub async fn attention(&self) -> Res<Vec<Attention>> {
-        let mut out = vec![];
-        let mut add = |text: &str, to| out.push(Attention { text: text.into(), to });
-        let set = |n: &str| self.setting(n).is_some();
-        if !set("tmdb_api_key") {
-            add("There is no TMDB key yet, so titles have few details and some are missing.", "/admin/settings/titles");
-        }
-        if !self.cfg.past_keys.is_empty() {
-            add("Every saved secret now uses the new APP_KEY, so APP_KEY_PREVIOUS can be removed.", "/admin");
-        }
-        let old = self.old_passwords().await?;
-        if old > 0 {
-            add(&format!("{old} people haven't switched from their old password yet."), "/admin/people");
-        }
-        if let Some(o) = self.oidc()
-            && o.admin_group.is_none()
-        {
-            add("Administrators are chosen here. You can use a group at your sign-in provider instead.", "/admin/settings/signin");
-        }
-        // Of no use any more once nothing here sends email.
-        if let Some(why) = self.note("mail_failed").await?.filter(|w| !w.is_empty() && self.mails_invites()) {
-            let to = if self.sends_mail() { "/admin/settings/email" } else { "/admin/settings/invites" };
-            add(&format!("The last email couldn't be sent. The reason: {why}"), to);
-        }
-        for r in self.db.rows("SELECT name, note FROM job WHERE failed > 2", &[]).await? {
-            add(&format!("The job \"{}\" keeps failing: {}", r.text(0), r.text(1)), "/admin");
-        }
-        Ok(out)
-    }
-}
-
 async fn overview(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
-    let count = async |sql: &str| app.db.count(sql, &[]).await;
-    let numbers = [
-        ("People", count("SELECT COUNT(*) FROM person").await?),
-        ("Titles", count("SELECT COUNT(*) FROM title").await?),
-        ("Dates", count("SELECT COUNT(*) FROM airing").await?),
-        ("Episodes watched", count("SELECT COUNT(*) FROM play").await?),
-    ];
-    let jobs = app.db.rows("SELECT name, due, ran, failed, note FROM job ORDER BY name", &[]).await?;
-    let attention = app.attention().await?;
+    let (numbers, jobs, attention) = (app.totals(&u).await?, app.jobs(&u).await?, app.attention(&u).await?);
     let body = html! {
         @if attention.is_empty() { p.good { "Everything is as it should be." } }
         @else {
@@ -228,11 +86,11 @@ async fn overview(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
                     tbody {
                         @for j in &jobs {
                             tr {
-                                td { (j.text(0)) }
-                                td { (ago(j.int(2))) }
-                                td { @if j.int(1) <= now() { "now" } @else { "in " (span(j.int(1) - now())) } }
-                                td { @if j.int(3) > 0 { span.bad { (j.text(4)) } } @else { (j.text(4)) } }
-                                td { (act(&u, "/admin/jobs/run", &[("name", j.text(0))], "small", "Run now")) }
+                                td { (j.name) }
+                                td { (ago(j.ran)) }
+                                td { @if j.due <= now() { "now" } @else { "in " (span(j.due - now())) } }
+                                td { @if j.failed > 0 { span.bad { (j.result) } } @else { (j.result) } }
+                                td { (act(&u, "/admin/jobs/run", &[("name", &j.name)], "small", "Run now")) }
                             }
                         }
                     }
@@ -245,31 +103,21 @@ async fn overview(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
     Ok(frame(&app, &u, "/admin", "Overview", body))
 }
 
-pub fn span(seconds: i64) -> String {
-    let (n, unit) = match seconds {
-        ..90 => (seconds.max(1), "second"),
-        90..5_400 => (seconds / 60, "minute"),
-        5_400..129_600 => (seconds / 3_600, "hour"),
-        _ => (seconds / 86_400, "day"),
-    };
-    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
-}
-
 pub fn ago(at: i64) -> String {
     if at == 0 { "never".into() } else { format!("{} ago", span(now() - at)) }
 }
 
 async fn activity(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
-    let rows = app.db.rows("SELECT at, who, what FROM audit ORDER BY at DESC LIMIT 300", &[]).await?;
+    let all = app.activity(&u).await?;
     let body = html! {
         p.dim { "What people and administrators did, for the last 180 days." }
-        div.panel.scroll { table.table { tbody { @for r in &rows { tr { td.dim { (ago(r.int(0))) } td { b { (r.text(1)) } } td { (r.text(2)) } } } } } }
+        div.panel.scroll { table.table { tbody { @for e in &all { tr { td.dim { (ago(e.at)) } td { b { (e.who) } } td { (e.what) } } } } } }
     };
     Ok(frame(&app, &u, "/admin/activity", "Activity", body))
 }
 
 async fn people(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
-    let all = app.people().await?;
+    let all = app.people(&u).await?;
     let open = app.open_links(&u).await?;
     let body = html! {
         div.panel.scroll {
@@ -357,12 +205,9 @@ async fn people(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
 }
 
 async fn person(State(app): State<Arc<App>>, Admin(u): Admin, Path(id): Path<i64>) -> Res<Html> {
-    let p = app.people().await?.into_iter().find(|p| p.id == id).ok_or_else(|| Fail::missing("person"))?;
+    let p = app.people(&u).await?.into_iter().find(|p| p.id == id).ok_or_else(|| Fail::missing("person"))?;
     let to = format!("/admin/people/{id}");
-    let links = app
-        .db
-        .rows("SELECT service, name, synced FROM link WHERE person = ? AND service IN ('trakt', 'simkl') ORDER BY service", &vals![id])
-        .await?;
+    let links = app.accounts_of(&u, id).await?;
     let identities = app.identities(&u, id).await?;
     let mine = app.identities(&u, u.id).await?.into_iter().find(|i| i.current);
     let provider = app.oidc();
@@ -379,7 +224,7 @@ async fn person(State(app): State<Arc<App>>, Admin(u): Admin, Path(id): Path<i64
                     p { button name="do" value="email" { "Save" } }
                 }
                 @if links.is_empty() { p.dim { "No linked services." } }
-                @for l in &links { p { b { (l.text(0)) } " as " (l.text(1)) span.faint { ", read " (ago(l.int(2))) } } }
+                @for l in &links { p { b { (l.service.label()) } " as " (l.name) span.faint { ", read " (ago(l.read)) } } }
             }
             section.panel.stack {
                 h2 { "Signing in" }
@@ -489,7 +334,7 @@ async fn upgrade(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
         }
         section.panel.stack {
             h2 { "Brought along" }
-            table.table { tbody { @for (what, n) in &r.moved { tr { td { (what) } td.num { (super::calendar::number(*n)) } } } } }
+            table.table { tbody { @for (what, n) in &r.moved { tr { td { (what) } td.num { (number(*n)) } } } } }
         }
     };
     Ok(frame(&app, &u, "/admin", "From the previous version", body))
@@ -615,8 +460,7 @@ async fn settings(State(app): State<Arc<App>>, Admin(u): Admin, Path(which): Pat
 async fn provider(app: &App, u: &User) -> Res<Html> {
     let (on, fixed) = (app.oidc().is_some(), app.cfg.oidc.is_some());
     // They'd be taken for someone new the next time.
-    let sql = "SELECT COUNT(*) FROM person p WHERE p.disabled = 0 AND p.id <> ? AND p.old_password IS NULL AND NOT EXISTS (SELECT 1 FROM identity i WHERE i.person = p.id)";
-    let unknown = app.db.count(sql, &vals![u.id]).await?;
+    let unknown = app.without_identity(u).await?;
     Ok(html! {
         section.panel.stack {
             h2 { @if on { "The provider is in use" } @else { "Passkeys are in use" } }
@@ -664,7 +508,7 @@ async fn save_settings(State(app): State<Arc<App>>, Path(which): Path<String>, p
         }
         values.push((s.name.to_string(), v.to_string()));
     }
-    app.save_settings(&p.user.name, &values).await?;
+    app.save_settings(&p.user, &values).await?;
     Ok(p.done())
 }
 

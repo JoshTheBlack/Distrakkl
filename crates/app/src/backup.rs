@@ -5,7 +5,7 @@
 use crate::{
     App,
     auth::User,
-    distrakt::{EPISODES, SEASONS},
+    distrakt::{EPISODES, LONG_AGO, SEASONS, SOON},
     error::{Fail, Res},
     ids::now,
     links::Service,
@@ -221,7 +221,7 @@ impl App {
                 hidden.insert(id, vals![u.id, id, past(at)].to_vec());
             }
             for e in t.record.iter().filter(|e| SEASONS.contains(&e.season)) {
-                let month = day::parse_month(&e.month).filter(|m| (this - 1200..=this + 24).contains(m));
+                let month = day::parse_month(&e.month).filter(|m| (this - LONG_AGO..=this + SOON).contains(m));
                 let (Some(month), Some(kind)) = (month, KINDS.into_iter().find(|k| *k == e.kind)) else { continue };
                 let note = people::tidy(&e.note, 100);
                 let row = vals![u.id, month, id, e.season, kind, count(e.watched), count(e.total), note, past(e.created)].to_vec();

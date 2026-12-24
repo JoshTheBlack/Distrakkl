@@ -1,13 +1,13 @@
 //! Distrakt: the monthly tracker and the posts made from it.
 
 use super::{
-    calendar::{number, poster},
+    calendar::poster,
     shell::{self, At, Bar, act, csrf, page, page_with},
 };
 use crate::{
     App,
     auth::{Posted, User},
-    distrakt::{Line, Moment, Month, Standing, When, Written},
+    distrakt::{Line, Moment, Month, Standing, When, Written, message_limit},
     error::{Fail, Res},
 };
 use axum::{
@@ -21,6 +21,7 @@ use distrakkl_rules::{
     day,
     post::{FIELDS, Layout, Post, Section, Sort, length},
     season::Part,
+    text::number,
 };
 use maud::{Html, html};
 use serde::Deserialize;
@@ -489,7 +490,7 @@ async fn started(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
 
 /// Each message with its own copy button and length.
 fn messages(all: &[Written], nitro: bool) -> Html {
-    let limit = if nitro { 4_000 } else { 2_000 };
+    let limit = message_limit(nitro);
     html! {
         @for (i, w) in all.iter().enumerate() {
             section.stack {

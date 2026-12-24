@@ -126,7 +126,7 @@ impl App {
 
     /// Titles already here whose name has these words, with where each is next in the calendar.
     pub async fn quick(&self, u: &User, words: &str) -> Res<Vec<Quick>> {
-        let words: String = words.chars().filter(|c| !c.is_control()).take(100).collect();
+        let words = crate::people::tidy(words, 100);
         let like = sort_key(&words).replace(['%', '_', '\\'], " ");
         let like = like.trim();
         if words.trim().chars().count() < 2 || like.is_empty() {
@@ -174,7 +174,7 @@ impl App {
     /// Titles by name: TMDB's answer where it can be had, with what is already here. The second
     /// part says why, when TMDB couldn't be asked.
     pub async fn search(&self, words: &str) -> Res<(Vec<Title>, Option<String>)> {
-        let words: String = words.chars().filter(|c| !c.is_control()).take(100).collect();
+        let words = crate::people::tidy(words, 100);
         let (mut ids, mut note) = (vec![], None);
         match self.tmdb_search(&words).await {
             Ok(found) => ids.extend(self.store(&found, true).await?.into_iter().flatten()),

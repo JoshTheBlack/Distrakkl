@@ -53,6 +53,30 @@ pub fn genre_list<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     if all.is_empty() { String::new() } else { format!("|{}|", all.join("|")) }
 }
 
+/// A number as people read it, such as 12,345.
+pub fn number(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A length of time in its largest unit, such as "3 hours".
+pub fn span(seconds: i64) -> String {
+    let (n, unit) = match seconds {
+        ..90 => (seconds.max(1), "second"),
+        90..5_400 => (seconds / 60, "minute"),
+        5_400..129_600 => (seconds / 3_600, "hour"),
+        _ => (seconds / 86_400, "day"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,6 +88,12 @@ mod tests {
         assert_eq!(sort_key("Élite"), "elite");
         assert_eq!(sort_key("Theodora"), "theodora");
         assert_eq!(sort_key("The"), "the");
+    }
+
+    #[test]
+    fn numbers_and_times_read_well() {
+        assert_eq!([0, 999, 1_000, 1_234_567].map(number), ["0", "999", "1,000", "1,234,567"]);
+        assert_eq!([0, 1, 89, 90, 7_200, 200_000].map(span), ["1 second", "1 second", "89 seconds", "1 minute", "2 hours", "2 days"]);
     }
 
     #[test]

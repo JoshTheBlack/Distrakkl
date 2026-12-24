@@ -10,9 +10,8 @@ use crate::{
     calendar::Kind,
     crypto::Vault,
     facts::{home_zone, only_a_day, source, status},
-    ids, passkey,
+    ids, names, passkey,
     shares::Page,
-    web::names,
 };
 use aws_lc_rs::{
     cipher::{AES_128, DecryptionContext, PaddedBlockDecryptingKey, UnboundCipherKey},

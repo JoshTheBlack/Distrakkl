@@ -6,7 +6,7 @@
 use super::{
     assets::{self, icon},
     filters::{self, stay},
-    names, share,
+    share,
     shell::{self, At, Bar, csrf, page, page_with},
 };
 use crate::{
@@ -14,6 +14,7 @@ use crate::{
     auth::{Posted, User, encode, safe_next},
     calendar::{Ask, Card, Found, Kind, Mark, Tally, parse_query, write_query},
     error::{Fail, Res},
+    names,
 };
 use axum::{
     Router,
@@ -22,7 +23,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use distrakkl_rules::{day, filter::Filter};
+use distrakkl_rules::{day, filter::Filter, text::number};
 use maud::{Html, html};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -619,18 +620,6 @@ pub fn words(list: &[(&str, &str)]) -> Vec<(String, String)> {
 
 pub fn genre_words() -> Vec<(String, String)> {
     names::GENRES.iter().map(|g| (g.to_string(), names::genre(g))).collect()
-}
-
-pub fn number(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 fn days(u: &User, q: &Q, found: &Found) -> Html {

@@ -2,9 +2,8 @@
 
 use super::{
     account::when,
-    calendar::{genre_words, number, poster, words},
+    calendar::{genre_words, poster, words},
     filters::{Sends, asked, fact, stay},
-    names,
     shell::{self, At, Bar, ask, csrf, page, page_with},
     title,
 };
@@ -14,6 +13,7 @@ use crate::{
     drawing::{Look, dark},
     error::{Fail, Res},
     links::Service,
+    names,
     ranker::{Backup, Board, Item, List, Question, Removed, Rules, Turn, colour_of},
 };
 use axum::{
@@ -26,10 +26,11 @@ use axum::{
 use distrakkl_rules::{
     day,
     place::{Answer, Range},
+    text::number,
 };
 use maud::{Html, html};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 
@@ -459,9 +460,7 @@ async fn change(State(app): State<Arc<App>>, Path(id): Path<i64>, RawQuery(raw):
     let (tier, list) = (|| f.number("tier"), || f.number("list"));
     let item = || item_id(f.get("item"));
     let picked = || -> Res<Vec<(i64, i64)>> {
-        let mut seen = HashSet::new();
-        let mut all = f.all("item").map(item_id).collect::<Res<Vec<_>>>()?;
-        all.retain(|k| seen.insert(*k));
+        let all = f.all("item").map(item_id).collect::<Res<Vec<_>>>()?;
         if all.is_empty() { Err(Fail::bad("Choose a title first.")) } else { Ok(all) }
     };
     // Moves one place within what's ranked, on to the next tier at the edge of one.
@@ -915,10 +914,7 @@ async fn add(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQuery
         let (titles, problem) = app.search(q).await?;
         note = problem;
         let ids: Vec<i64> = titles.iter().map(|t| t.id).collect();
-        let mut seasons: HashMap<i64, Vec<i64>> = HashMap::new();
-        for r in app.about("SELECT title, number FROM season WHERE title IN ({}) AND number > 0 ORDER BY title, number", &ids).await? {
-            seasons.entry(r.int(0)).or_default().push(r.int(1));
-        }
+        let seasons = app.season_numbers(&ids).await?;
         for t in &titles {
             let name = t.year.map_or(t.name.clone(), |y| format!("{} ({y})", t.name));
             found.push(((t.id, 0), t.poster.clone(), name, if t.movie { "Film" } else { "Whole show" }.into()));
@@ -930,7 +926,7 @@ async fn add(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQuery
     let known = found.len();
     // Someone who searches wants to know where it is. The long list of what they've seen leaves it out.
     let there = |(t, s): (i64, i64)| {
-        let i = b.items().find(|i| i.title == t && i.season == s).or_else(|| b.items().find(|i| i.title == t && s == 0))?;
+        let i = b.item(t, s).or_else(|| b.items().find(|i| i.title == t && s == 0))?;
         let season = if i.season > s { format!("Season {} is ", i.season) } else { "Is ".into() };
         Some(b.standing(t, i.season).map_or(format!("{season}in the pool"), |(n, tier)| format!("{season}number {n}, in {}", tier.name)))
     };

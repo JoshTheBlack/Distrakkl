@@ -4,16 +4,19 @@
 //! a saved view, it changes only that page's address.
 
 use super::{
-    calendar::{Q, Side, number},
-    names,
+    calendar::{Q, Side},
     shell::{self, csrf},
 };
 use crate::{
     auth::User,
     calendar::{Found, Kind},
     error::{Fail, Res},
+    names,
 };
-use distrakkl_rules::filter::{Filter, Rule, UNKNOWN};
+use distrakkl_rules::{
+    filter::{Filter, Rule, UNKNOWN},
+    text::number,
+};
 use maud::{Html, html};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

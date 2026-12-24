@@ -9,6 +9,7 @@ use crate::{
     crypto::{pkce_challenge, same, token},
     error::{Fail, Res},
     ids::now,
+    net, pictures,
     sources::s,
 };
 use distrakkl_store::{Stmt, vals};
@@ -288,15 +289,17 @@ impl App {
         Ok((Tokens { access, refresh }, expires))
     }
 
+    /// What Trakt or Simkl says about the account a login is for.
+    async fn about_account(&self, service: Service, access: &str) -> Res<Value> {
+        match service {
+            Service::Trakt => crate::sources::json(self.trakt("users/settings", &[], Some(access)).await?, "Trakt").await,
+            _ => self.simkl("users/settings", &[], access).await,
+        }
+    }
+
     /// Someone's account number and name at a service. The number never changes hands; names can.
     async fn account(&self, service: Service, access: &str) -> Res<(String, String)> {
-        let v: Value = match service {
-            Service::Trakt => {
-                let r = self.trakt("users/settings", &[], Some(access)).await?;
-                crate::sources::json(r, "Trakt").await?
-            }
-            _ => self.simkl("users/settings", &[], access).await?,
-        };
+        let v = self.about_account(service, access).await?;
         let u = &v["user"];
         let (id, name) = match service {
             Service::Trakt => (s(&u["ids"]["uuid"]), s(&u["username"])),
@@ -313,23 +316,15 @@ impl App {
         if self.cfg.rehearsal {
             return Err(Fail::bad("Linked accounts aren't used on a rehearsal copy."));
         }
-        let login = self.login_for(u.id, service).await?;
-        let v: Value = match service {
-            Service::Trakt => crate::sources::json(self.trakt("users/settings", &[], Some(&login)).await?, "Trakt").await?,
-            Service::Simkl => self.simkl("users/settings", &[], &login).await?,
-            Service::Tmdb => return Err(Fail::bad("TMDB doesn't share pictures.")),
-        };
+        if service == Service::Tmdb {
+            return Err(Fail::bad("TMDB doesn't share pictures."));
+        }
+        let v = self.about_account(service, &self.login_for(u.id, service).await?).await?;
         let at = if service == Service::Trakt { &v["user"]["images"]["avatar"]["full"] } else { &v["user"]["avatar"] };
         let none = || Fail::bad(format!("{} has no picture of yours that can be used here. You can upload one instead.", service.label()));
         let url = own_picture(service, &s(at)).ok_or_else(none)?;
-        let mut r = self.net.trusted().get(url).send().await.map_err(|e| none().detail(e.without_url()))?;
-        let mut body = vec![];
-        while let Some(part) = r.chunk().await.map_err(|e| none().detail(e.without_url()))? {
-            body.extend_from_slice(&part);
-            if body.len() > 5 << 20 {
-                return Err(none());
-            }
-        }
+        let r = self.net.trusted().get(url).send().await.map_err(|e| none().detail(e.without_url()))?;
+        let body = net::read(r, pictures::MOST).await.map_err(|e| none().detail(e))?;
         self.set_picture(u, body).await
     }
 

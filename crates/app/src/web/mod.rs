@@ -7,7 +7,6 @@ pub mod calendar;
 pub mod distrakt;
 mod docs;
 mod filters;
-pub mod names;
 pub mod news;
 pub mod ranker;
 pub mod share;

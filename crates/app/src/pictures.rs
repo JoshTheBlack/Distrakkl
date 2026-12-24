@@ -6,7 +6,7 @@ use image::{DynamicImage, ImageFormat, ImageReader, Limits, imageops::FilterType
 use std::io::Cursor;
 
 /// The largest file, in bytes.
-const MOST: usize = 5 << 20;
+pub const MOST: usize = 5 << 20;
 
 pub fn read(body: &[u8]) -> Res<DynamicImage> {
     let no = |e: String| Fail::bad("That picture couldn't be read. Use a PNG, JPEG or WebP file of up to 5 MB.").detail(e);
