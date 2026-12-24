@@ -638,7 +638,7 @@ mod tests {
             part: "Season 1".into(),
             ..Item::default()
         };
-        let tier = |id: i64, items: Vec<Item>| Tier { id, name: "S".into(), colour: "#ff7f7f".into(), items };
+        let tier = |id: i64, items: Vec<Item>| Tier { id, name: "S".into(), colour: "#ff7f7f".into(), items, sorted: vec![] };
         let tiers = vec![tier(1, (0..titles).map(item).collect()), tier(2, vec![Item::default()])];
         let l = List { id: 1, name: "All".into(), rules: Rules::default(), tiers };
         Board { id: 1, name: "Best of 2024".into(), version: 1, lists: vec![l], pool: vec![] }

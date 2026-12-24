@@ -59,9 +59,20 @@ impl Range {
     }
 }
 
+/// The most questions it takes to put all of `of` titles in order, when `sorted` of them are.
+pub fn questions_to_sort(sorted: usize, of: usize) -> u32 {
+    (sorted..of).map(|n| Range::all(n).questions_left()).sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn putting_all_in_order_counts_every_title() {
+        assert_eq!([(1, 1), (1, 2), (1, 4), (3, 4), (1, 50)].map(|(n, of)| questions_to_sort(n, of)), [0, 1, 5, 2, 237]);
+        assert_eq!(questions_to_sort(5, 3), 0);
+    }
 
     #[test]
     fn every_title_finds_its_own_place() {

@@ -257,6 +257,7 @@ mod tests {
         ("/ranker/{id}/sort", &["put /boards/{id}/tiers/{tier}/position", "put /boards/{id}/lists/{list}/position"]),
         ("/ranker/{id}/add", &["post /boards/{id}/titles"]),
         ("/ranker/{id}/help", &["post /boards/{id}/lists/{list}/compare"]),
+        ("/ranker/{id}/tier/{tier}/arrange", &["post /boards/{id}/tiers/{tier}/arrange"]),
         ("/shares", &["post /shares"]),
         ("/shares/do", &["delete /shares/{id}", "put /shares/{id}", "put /shares/{id}/address", "put /shares/{id}/in-posts"]),
         ("/shares/{id}/picture", &["get /shares/{id}/picture/{month}", "put /shares/{id}/picture/{month}"]),

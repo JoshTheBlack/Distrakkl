@@ -227,6 +227,47 @@
   document.addEventListener('reset', e => { if (e.target.id === 'place') { e.preventDefault(); drop(); } });
   document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('dialog[open]')) drop(); });
 
+  // --- swiping ---
+  // Where "which was better?" shows a card, swiping it presses the button on that side.
+  let swipe = null, swiped = false;
+  document.addEventListener('pointerdown', e => {
+    swiped = false;
+    const card = e.isPrimary && e.button === 0 && e.target.closest('.duel .other > a');
+    swipe = card && matchMedia('(max-width: 620px)').matches ? { card, id: e.pointerId, x: e.clientX, at: e.timeStamp, by: 0 } : null;
+  });
+  const lean = (card, by, far) => {
+    card.style.setProperty('--x', `${by}px`);
+    card.classList.toggle('up', by > far);
+    card.classList.toggle('down', by < -far);
+  };
+  document.addEventListener('pointermove', e => {
+    if (swipe?.id !== e.pointerId) return;
+    swipe.by = e.clientX - swipe.x;
+    if (!swiped && Math.abs(swipe.by) < 8) return;
+    if (!swiped) { swiped = true; swipe.card.classList.add('held'); swipe.card.setPointerCapture(e.pointerId); }
+    lean(swipe.card, swipe.by, 30);
+  });
+  const letGo = e => {
+    if (swipe?.id !== e.pointerId) return;
+    const { card, by, at } = swipe;
+    swipe = null;
+    card.classList.remove('held');
+    // Either far enough, or a quick flick.
+    if (e.type === 'pointerup' && (Math.abs(by) > 90 || (Math.abs(by) > 35 && e.timeStamp - at < 250))) {
+      lean(card, Math.sign(by) * innerWidth, 0);
+      undo = () => lean(card, 0, 0);
+      $(`button[value=${by > 0 ? 'worse' : 'better'}]`, card.closest('.duel')).click();
+    } else lean(card, 0, 0);
+  };
+  document.addEventListener('pointerup', letGo);
+  document.addEventListener('pointercancel', letGo);
+  document.addEventListener('dragstart', e => { if (e.target.closest?.('.duel')) e.preventDefault(); });
+  // Letting go of the card isn't a press on it.
+  document.addEventListener('click', e => {
+    if (swiped && e.target.closest('.duel .other > a')) { e.preventDefault(); e.stopPropagation(); }
+    if (e.isTrusted) swiped = false;
+  }, true);
+
   // --- dragging ---
   // The page already shows the new order, so the server only confirms it. Moves are sent one after
   // another, each with the version the last one led to. One that fails is taken back.

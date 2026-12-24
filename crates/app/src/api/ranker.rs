@@ -10,7 +10,7 @@ use crate::{
     drawing::Look,
     error::{ApiFail, Fail, Res},
     links::Service,
-    ranker::{Backup, Board, BoardName, Question, Removed, RemovedTier, Rules, Seen},
+    ranker::{Arranging, Backup, Board, BoardName, Question, Removed, RemovedTier, Rules, Seen, Turn},
     ratings::Seeded,
 };
 use axum::{
@@ -54,6 +54,7 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(restore_item))
         .routes(routes!(restore_items))
         .routes(routes!(question))
+        .routes(routes!(arrange))
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -571,4 +572,37 @@ async fn question(
         Some(r) => app.question(&b, list, c.title, c.season, Some(r))?,
         None => Question { against: None, left: 0, ..q },
     }))
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct Arrange {
+    /// Leave everything out to get the next question.
+    answer: Option<Turn>,
+    /// The title the answer is about.
+    title: Option<i64>,
+    #[serde(default)]
+    season: i64,
+    /// `low` and `high` from the question.
+    low: Option<usize>,
+    high: Option<usize>,
+}
+
+/// Put one tier in order by comparing its titles with each other. Begin with an empty object, then
+/// send each answer with the `title`, `season`, `low` and `high` of the question. Nothing leaves the
+/// tier, and what is in order stays so when you stop and come back.
+#[utoipa::path(post, path = "/api/v1/boards/{id}/tiers/{tier}/arrange", tag = "Ranker", params(("id" = i64, Path), ("tier" = i64, Path), At), request_body = Arrange, responses((status = 200, body = Arranging)))]
+async fn arrange(
+    State(app): State<Arc<App>>,
+    KeyUser(u): KeyUser,
+    Path((id, tier)): Path<(i64, i64)>,
+    Asked(v): Asked<At>,
+    Body(a): Body<Arrange>,
+) -> Answer<Arranging> {
+    let b = at(&app, &u, id, v).await?;
+    let range = a.low.zip(a.high).map(|(low, high)| Range { low, high });
+    let Some(turn) = a.answer else { return Ok(Json(app.arranging(&b, tier, range)?)) };
+    let more = app.arrange(&u, &b, tier, a.title.map(|t| (t, a.season)), range, turn).await?;
+    let b = if more.is_some() { b } else { app.board(&u, id).await? };
+    Ok(Json(app.arranging(&b, tier, more)?))
 }

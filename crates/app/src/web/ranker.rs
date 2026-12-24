@@ -14,7 +14,7 @@ use crate::{
     drawing::{Look, dark},
     error::{Fail, Res},
     links::Service,
-    ranker::{Backup, Board, Item, List, Removed, Rules, colour_of},
+    ranker::{Backup, Board, Item, List, Question, Removed, Rules, Turn, colour_of},
 };
 use axum::{
     Extension, Router,
@@ -43,6 +43,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/ranker/{id}/do", post(change))
         .route("/ranker/{id}/sort", post(sort))
         .route("/ranker/{id}/tier/{tier}", get(one_tier))
+        .route("/ranker/{id}/tier/{tier}/arrange", get(arrange).post(arranged))
         .route("/ranker/{id}/seasons", get(seasons))
         .route("/ranker/{id}/add", get(add).post(added))
         .route("/ranker/{id}/help", get(help).post(answer))
@@ -362,7 +363,9 @@ fn board(app: &App, u: &User, b: &Board, v: &View, chosen: &[(i64, i64)]) -> Htm
                             @let (r, g, bl) = colour_of(&t.colour);
                             section.tier data-id=(t.id) {
                                 header.light[dark(r, g, bl)] style={ "background:" (hex(&t.colour)) } {
-                                    div { span { (t.name) } a href={ "/ranker/" (b.id) "/tier/" (t.id) "?" (view) } hx-get={ "/ranker/" (b.id) "/tier/" (t.id) "?" (view) } hx-target="#panel" aria-label={ "Change the tier " (t.name) } { "Edit" } }
+                                    div { span { (t.name) } a href={ "/ranker/" (b.id) "/tier/" (t.id) "?" (view) } hx-get={ "/ranker/" (b.id) "/tier/" (t.id) "?" (view) } hx-target="#panel" aria-label={ "Change the tier " (t.name) } { "Edit" }
+                                        @if t.items.len() > 1 { a href={ "/ranker/" (b.id) "/tier/" (t.id) "/arrange?" (view) } title="Put this tier in order by answering which is better" aria-label={ "Rank the titles in " (t.name) } { "Rank" } }
+                                    }
                                 }
                                 div.tiles data-sort=(t.id) data-group="tiles" data-url=(sort) { @for i in &t.items { (tile(app, b.id, &view, i, on(i))) } }
                             }
@@ -1005,6 +1008,35 @@ fn write_trail(t: &[Range]) -> String {
     t.iter().map(|r| format!("{}-{}", r.low, r.high)).collect::<Vec<_>>().join(".")
 }
 
+/// Two titles to choose between. With room they stand beside each other. On a phone the one that is
+/// being ranked stays on top, and the other is a card to swipe.
+fn duel(app: &App, q: &Question, other: &Item, note: &str) -> Html {
+    let answer =
+        |a: &str, key: &str, class: &str, label: Html| html! { button class=(class) name="do" value=(a) data-key=(key) { (label) } };
+    html! {
+        h1.centre { span.wide { "Which was better?" } span.phone { "Better or worse than this?" } }
+        div.duel {
+            div.stack.mine { (side(app, &q.item)) (answer("better", "ArrowLeft", "main", html! { span.wide { "This one" } span.phone { "‹ Worse" } })) }
+            div.stack { span.dim.wide { "or" } (answer("same", "ArrowDown", "small", html! { "Too close to call" })) }
+            div.stack.other { (side(app, other)) (answer("worse", "ArrowRight", "main", html! { span.wide { "This one" } span.phone { "Better ›" } })) }
+        }
+        p.dim.centre { (note) span.wide { " The arrow keys work too." } span.phone { " Swipe the big poster right if it's better, left if it's worse." } }
+    }
+}
+
+fn side(app: &App, i: &Item) -> Html {
+    html! {
+        a.stack.tight href={ "/title/" (i.title) } hx-get={ "/title/" (i.title) } hx-target="#panel" title="See its details" draggable="false" { (poster(app.poster(&i.poster, 440).as_deref(), &i.name)) h2 { (i.name) } span.faint { @if let Some(y) = i.year { (y) } } }
+    }
+}
+
+/// A form with a question, which the next question takes the place of.
+fn asking(to: &str, class: &str, body: Html) -> Html {
+    html! {
+        form class=(class) method="post" action=(to) hx-post=(to) hx-target="#duel" hx-select="#duel" hx-swap="outerHTML show:none" hx-replace-url="true" hx-sync="this:drop" hx-disinherit="*" { (body) }
+    }
+}
+
 async fn help(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQuery(raw): RawQuery) -> Res<Response> {
     app.watch_proxy();
     let b = app.board(&u, id).await?;
@@ -1022,18 +1054,18 @@ async fn help(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQuer
     };
     let done = html! {
         @if let Some((i, (n, t))) = placed {
-            form.panel.row method="post" action=(to) {
+            (asking(&to, "panel row", html! {
                 (hidden)
                 input type="hidden" name="item" value={ (i.title) ":" (i.season) };
                 input type="hidden" name="was" value=(v.raw.get("was"));
                 span.grow { b { (i.name) } " is number " (n) ", in " (t.name) "." }
                 button.small name="do" value="undo" { "Undo" }
-            }
+            }))
         }
     };
     let back = html! { p { a href={ "/ranker/" (id) "?" (view) } { "‹ " (b.name) } } };
     let Some((title, season)) = me else {
-        let body = html! { (back) (done) div.panel.empty { h2 { "That's all of them" } a.btn.main href={ "/ranker/" (id) "?" (view) } { "See the ranking" } } };
+        let body = html! { div.stack id="duel" { (back) (done) div.panel.empty { h2 { "That's all of them" } a.btn.main href={ "/ranker/" (id) "?" (view) } { "See the ranking" } } } };
         return Ok(page(&app, &u, "Help me rank", At::Ranker, "mid stack", body).into_response());
     };
     let tier: Option<i64> = v.raw.get("tier").parse().ok().filter(|t| l.tiers.iter().any(|x| x.id == *t));
@@ -1048,32 +1080,20 @@ async fn help(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQuer
     let next = pool.get(after).or(pool.first()).filter(|i| (i.title, i.season) != (title, season));
     let here = |more: &str| format!("{to}?{view}&item={}{more}", encode(&key));
     let start = |t: i64| here(&format!("&tier={t}"));
-    let side = |i: &Item| {
-        html! {
-            a.stack.tight href={ "/title/" (i.title) } hx-get={ "/title/" (i.title) } hx-target="#panel" title="See its details" { (poster(app.poster(&i.poster, 440).as_deref(), &i.name)) h2 { (i.name) } span.faint { @if let Some(y) = i.year { (y) } } }
-        }
-    };
-    let answer =
-        |a: &str, key: &str, class: &str, label: Html| html! { button class=(class) name="do" value=(a) data-key=(key) { (label) } };
-    let body = html! {
+    let note = if q.left == 1 { "Last question for this one.".into() } else { format!("At most {} questions for this one.", q.left) };
+    let body = html! { div.stack id="duel" {
         (back)
         (done)
-        form.panel.stack method="post" action=(to) {
+        (asking(&to, "panel stack", html! {
             (hidden)
             input type="hidden" name="item" value=(key);
             input type="hidden" name="so" value=(write_trail(&ranges));
             @if let Some(t) = tier { input type="hidden" name="tier" value=(t); }
             @if let Some(other) = &q.against {
-                h1.centre { "Which was better?" }
-                div.duel {
-                    div.stack { (side(&q.item)) div { (answer("better", "ArrowLeft", "main", html! { "This one" })) } }
-                    div.stack { span.dim { "or" } (answer("same", "ArrowDown", "small", html! { "Too close to call" })) }
-                    div.stack { (side(other)) div { (answer("worse", "ArrowRight", "main", html! { "This one" })) } }
-                }
-                p.dim.centre { @if q.left == 1 { "Last question for this one." } @else { "At most " (q.left) " questions for this one." } " The arrow keys work too." }
+                (duel(&app, &q, other, &note))
             } @else {
                 h1.centre { "Where does it go?" }
-                div.duel.one { (side(&q.item)) }
+                div.duel.one { (side(&app, &q.item)) }
                 @if l.tiers.is_empty() { p { "This list has no tiers yet. Add one on the board first." } }
                 @else if tier.is_none() { p.centre { "There's nothing to compare it with yet, so pick a tier:" } }
                 @else { p.centre { button.main name="do" value="place" { "Put it here" } } }
@@ -1092,9 +1112,9 @@ async fn help(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQuer
                 @if let Some(n) = next { a.btn.small href={ (to) "?" (view) "&item=" (n.title) ":" (n.season) } { "Skip it for now" } }
                 button.small.risky name="do" value="remove" { "Take it off the board" }
             }
-        }
+        }))
         p.faint.centre { (count(pool.len(), "title")) " left in the pool." }
-    };
+    } };
     Ok(page(&app, &u, "Help me rank", At::Ranker, "mid stack", body).into_response())
 }
 
@@ -1137,6 +1157,87 @@ async fn answer(State(app): State<Arc<App>>, Path(id): Path<i64>, p: Posted) -> 
             here(format!("&item={key}&so={}{}", write_trail(&ranges), tier.map_or(String::new(), |t| format!("&tier={t}"))))
         }
     }
+}
+
+// ---- Putting one tier in order ----
+
+async fn arrange(State(app): State<Arc<App>>, u: User, Path((id, tier)): Path<(i64, i64)>, RawQuery(raw): RawQuery) -> Res<Html> {
+    app.watch_proxy();
+    let b = app.board(&u, id).await?;
+    let v = View::parse(raw);
+    let t = b.lists.iter().flat_map(|l| &l.tiers).find(|t| t.id == tier).ok_or_else(|| Fail::missing("tier"))?;
+    let (view, to) = (v.write(), format!("/ranker/{id}/tier/{tier}/arrange"));
+    let mut ranges = trail(v.raw.get("so"));
+    let now = app.arranging(&b, tier, ranges.last().copied())?;
+    if let (true, Some(q)) = (ranges.is_empty(), &now.question) {
+        ranges.push(Range { low: q.low, high: q.high });
+    }
+    let hidden = html! {
+        (csrf(&u))
+        input type="hidden" name="version" value=(b.version);
+        input type="hidden" name="view" value=(view);
+    };
+    let placed = item_id(v.raw.get("placed")).ok().and_then(|k| Some((k, t.items.iter().find(|i| i.key() == k)?, b.spot(k.0, k.1)?.1 + 1)));
+    let body = html! { div.stack id="duel" {
+        p { a href={ "/ranker/" (id) "?" (view) } { "‹ " (b.name) } }
+        @if let Some((k, i, n)) = placed {
+            (asking(&to, "panel row", html! {
+                (hidden)
+                input type="hidden" name="item" value={ (k.0) ":" (k.1) };
+                span.grow { b { (i.name) } " is number " (n) " in " (t.name) "." }
+                button.small name="do" value="undo" { "Undo" }
+            }))
+        }
+        @if let Some((q, other)) = now.question.as_ref().and_then(|q| Some((q, q.against.as_ref()?))) {
+            (asking(&to, "panel stack", html! {
+                (hidden)
+                input type="hidden" name="item" value={ (q.item.title) ":" (q.item.season) };
+                input type="hidden" name="so" value=(write_trail(&ranges));
+                (duel(&app, q, other, ""))
+                div.row.centre {
+                    @if ranges.len() > 1 { a.btn.small data-key="Backspace" href={ (to) "?" (view) "&so=" (write_trail(&ranges[..ranges.len() - 1])) } { "‹ Last question again" } }
+                    @if now.done + 1 < now.of { button.small name="do" value="later" { "Skip it for now" } }
+                }
+            }))
+            div.stack.tight.centre {
+                p { progress max=(now.of) value=(now.done) {} " " (now.done) " of " (now.of) " in order in " (t.name) }
+                p.faint { "At most " (count(now.left as usize, "question")) " to go. Stop whenever you like: what is in order stays that way." }
+            }
+        } @else {
+            div.panel.empty {
+                h2 { (t.name) " is in order" }
+                a.btn.main href={ "/ranker/" (id) "?" (view) } { "See the ranking" }
+                @if now.of > 1 { (asking(&to, "", html! { (hidden) button.small name="do" value="again" { "Start over" } })) }
+            }
+        }
+    } };
+    Ok(page(&app, &u, &format!("Rank {}", t.name), At::Ranker, "mid stack", body))
+}
+
+async fn arranged(State(app): State<Arc<App>>, Path((id, tier)): Path<(i64, i64)>, p: Posted) -> Res<Response> {
+    let (u, f) = (&p.user, &p.form);
+    let b = same(&app, u, id, f).await?;
+    let turn = match f.get("do") {
+        "better" => Turn::Better,
+        "worse" => Turn::Worse,
+        "same" => Turn::Same,
+        "later" => Turn::Later,
+        "undo" => Turn::Undo,
+        "again" => Turn::Again,
+        _ => return Err(Fail::bad("Choose one of the two.")),
+    };
+    let mut ranges = trail(f.get("so"));
+    let more = app.arrange(u, &b, tier, item_id(f.get("item")).ok(), ranges.last().copied(), turn).await?;
+    let then = match (more, turn) {
+        (Some(r), _) => {
+            ranges.push(r);
+            format!("&so={}", write_trail(&ranges))
+        }
+        (None, Turn::Better | Turn::Worse | Turn::Same) => format!("&placed={}", encode(f.get("item"))),
+        _ => String::new(),
+    };
+    let view = View::parse(Some(f.get("view").into())).write();
+    Ok(Redirect::to(&format!("/ranker/{id}/tier/{tier}/arrange?{view}{then}")).into_response())
 }
 
 // ---- Taking it elsewhere ----

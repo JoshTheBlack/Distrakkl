@@ -11,7 +11,7 @@ use crate::{
 };
 use distrakkl_rules::{
     filter::{Facts, Filter},
-    place::{Answer, Range, Step},
+    place::{Answer, Range, Step, questions_to_sort},
     text::sort_key,
 };
 use distrakkl_store::{Stmt, Val, vals};
@@ -113,6 +113,10 @@ pub struct Item {
 }
 
 impl Item {
+    pub fn key(&self) -> (i64, i64) {
+        (self.title, self.season)
+    }
+
     pub fn dated(&self) -> String {
         self.year.map_or(self.name.clone(), |y| format!("{} ({y})", self.name))
     }
@@ -125,6 +129,29 @@ pub struct Tier {
     pub colour: String,
     /// Best first.
     pub items: Vec<Item>,
+    /// Those that got their place by comparing them with each other.
+    #[serde(skip)]
+    pub sorted: Vec<(i64, i64)>,
+}
+
+impl Tier {
+    /// The titles that are in order, and those still to compare with them. Dragging one that is in
+    /// order moves it for good: only its place counts, not how it got there.
+    fn split(&self) -> (Vec<&Item>, Vec<&Item>) {
+        let known: HashSet<_> = self.sorted.iter().collect();
+        let (mut sorted, mut rest): (Vec<_>, Vec<_>) = self.items.iter().partition(|i| known.contains(&i.key()));
+        // One title is always in order.
+        if sorted.is_empty() && !rest.is_empty() {
+            sorted.push(rest.remove(0));
+        }
+        (sorted, rest)
+    }
+
+    /// Remembers which titles are in order. A tier that is there has no other use for `held`.
+    fn mark(&self, sorted: &[(i64, i64)]) -> Stmt {
+        let held = if sorted.is_empty() { String::new() } else { serde_json::to_string(sorted).unwrap_or_default() };
+        Stmt::new("UPDATE tier SET held = ? WHERE id = ?", vals![held, self.id])
+    }
 }
 
 #[derive(Clone, Debug, Serialize, ToSchema)]
@@ -269,6 +296,36 @@ pub struct Question {
     pub left: u32,
 }
 
+/// How far putting one tier in order has got.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct Arranging {
+    /// The board's version, which changes when a title gets its place.
+    pub version: i64,
+    /// How many of the tier's titles are in order.
+    pub done: usize,
+    pub of: usize,
+    /// The most questions still to come for the whole tier.
+    pub left: u32,
+    /// The next question. None when the tier is in order.
+    pub question: Option<Question>,
+}
+
+/// What can be said while putting a tier in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Turn {
+    Better,
+    Worse,
+    /// Too close to call: directly after the other.
+    Same,
+    /// Ask about this title after all the others.
+    Later,
+    /// Take back the place a title got and ask about it again.
+    Undo,
+    /// Forget what is in order and ask about everything.
+    Again,
+}
+
 const ITEM: &str = "i.title, i.season, t.name, t.movie, t.year, COALESCE(NULLIF(s.poster, ''), t.poster), t.genres, t.language, t.country, t.network, i.tier, i.position, COALESCE(s.name, '')";
 const FROM: &str =
     "FROM board_item i JOIN title t ON t.id = i.title LEFT JOIN season s ON s.title = i.title AND s.number = i.season AND i.season > 0";
@@ -382,12 +439,13 @@ impl App {
             .into_iter()
             .map(|mut r| List { id: r.int(0), name: r.take(1), rules: serde_json::from_str(r.text(2)).unwrap_or_default(), tiers: vec![] })
             .collect();
-        let sql = "SELECT t.id, t.list, t.name, t.colour FROM tier t JOIN board_list l ON l.id = t.list WHERE l.board = ? AND t.removed IS NULL ORDER BY t.position, t.id";
+        let sql = "SELECT t.id, t.list, t.name, t.colour, t.held FROM tier t JOIN board_list l ON l.id = t.list WHERE l.board = ? AND t.removed IS NULL ORDER BY t.position, t.id";
         let mut place = HashMap::new();
         for mut r in self.db.rows(sql, &vals![id]).await? {
             if let Some(i) = lists.iter().position(|l| l.id == r.int(1)) {
                 place.insert(r.int(0), (i, lists[i].tiers.len()));
-                lists[i].tiers.push(Tier { id: r.int(0), name: r.take(2), colour: r.take(3), items: vec![] });
+                let sorted = serde_json::from_str(r.text(4)).unwrap_or_default();
+                lists[i].tiers.push(Tier { id: r.int(0), name: r.take(2), colour: r.take(3), items: vec![], sorted });
             }
         }
         let mut pool = vec![];
@@ -537,7 +595,13 @@ impl App {
         for l in &file.lists {
             let mut tiers = vec![];
             for t in &l.tiers {
-                tiers.push(Tier { id: 0, name: name(&t.name)?, colour: colour(&t.colour).unwrap_or_default(), items: find(&t.items) });
+                tiers.push(Tier {
+                    id: 0,
+                    name: name(&t.name)?,
+                    colour: colour(&t.colour).unwrap_or_default(),
+                    items: find(&t.items),
+                    sorted: vec![],
+                });
             }
             lists.push(List { id: 0, name: name(&l.name)?, rules: l.rules.clone(), tiers });
         }
@@ -698,6 +762,10 @@ impl App {
     /// Puts several titles in a tier in the order given, or back in the pool. They go before what
     /// is at `at` there when they aren't counted, or at the end.
     pub async fn place_all(&self, u: &User, b: &Board, which: &[(i64, i64)], tier: Option<i64>, at: Option<usize>) -> Res<i64> {
+        self.change_board(u, b.id, b.version, Self::placing(b, which, tier, at)?).await
+    }
+
+    fn placing(b: &Board, which: &[(i64, i64)], tier: Option<i64>, at: Option<usize>) -> Res<Vec<Stmt>> {
         if which.iter().any(|(t, s)| b.item(*t, *s).is_none()) {
             return Err(Fail::missing("title on this board"));
         }
@@ -718,7 +786,11 @@ impl App {
             let at = if tier.is_some() { first + n as i64 } else { 0 };
             Stmt::new(sql, vals![to.map(|t| t.0.id), tier, at, b.id, k.0, k.1])
         }));
-        self.change_board(u, b.id, b.version, steps).await
+        // In another tier it was never compared, and neither will it be when it comes back.
+        for t in b.lists.iter().flat_map(|l| &l.tiers).filter(|t| Some(t.id) != tier && t.sorted.iter().any(|k| which.contains(k))) {
+            steps.push(t.mark(&t.sorted.iter().filter(|k| !which.contains(k)).copied().collect::<Vec<_>>()));
+        }
+        Ok(steps)
     }
 
     /// Takes several titles off. They can be put back for 30 days.
@@ -907,6 +979,79 @@ impl App {
         self.place(u, b, me.0, me.1, Some(tier), Some(place)).await?;
         Ok(None)
     }
+
+    // ---- Putting one tier in order ----
+
+    /// The next question about a tier. Titles are compared one by one with those that are in order
+    /// already, so stopping halfway loses nothing and a title added later is all there is to ask about.
+    pub fn arranging(&self, b: &Board, tier: i64, range: Option<Range>) -> Res<Arranging> {
+        let (sorted, rest) = b.tier(tier)?.1.split();
+        let (done, of) = (sorted.len(), sorted.len() + rest.len());
+        let Some(next) = rest.first() else { return Ok(Arranging { version: b.version, done, of, left: 0, question: None }) };
+        let range = range.unwrap_or(Range::all(done)).within(done);
+        // A range with nothing left in it was made up, because an answer that leaves none is acted on.
+        let (range, at) = match range.step() {
+            Step::Ask(n) => (range, n),
+            Step::Done(_) => (Range::all(done), done / 2),
+        };
+        let left = range.questions_left();
+        let q = Question { item: (*next).clone(), against: Some(sorted[at].clone()), low: range.low, high: range.high, left };
+        Ok(Arranging { version: b.version, done, of, left: left + questions_to_sort(done + 1, of), question: Some(q) })
+    }
+
+    /// Takes one answer about the title `me`. Returns the range after it when there's more to ask
+    /// about the same title.
+    pub async fn arrange(
+        &self,
+        u: &User,
+        b: &Board,
+        tier: i64,
+        me: Option<(i64, i64)>,
+        range: Option<Range>,
+        turn: Turn,
+    ) -> Res<Option<Range>> {
+        let t = b.tier(tier)?.1;
+        let (sorted, rest) = t.split();
+        let mut sorted: Vec<_> = sorted.iter().map(|i| i.key()).collect();
+        if turn == Turn::Again {
+            self.change_board(u, b.id, b.version, vec![t.mark(&[])]).await?;
+            return Ok(None);
+        }
+        let me = me.ok_or_else(|| Fail::bad("Say which title this is about."))?;
+        let others: Vec<_> = t.items.iter().map(Item::key).filter(|k| *k != me).collect();
+        let place = |k: &(i64, i64)| others.iter().position(|o| o == k);
+        let at = match turn {
+            Turn::Undo => {
+                if !t.sorted.contains(&me) {
+                    return Err(Fail::missing("title in this tier"));
+                }
+                sorted.retain(|k| *k != me);
+                // Before all that is still to come, so that it's asked about next.
+                rest.first().and_then(|i| place(&i.key()))
+            }
+            _ if rest.first().is_none_or(|i| i.key() != me) => return Err(Fail::stale()),
+            Turn::Later => None,
+            _ => {
+                let a = match turn {
+                    Turn::Better => Answer::Better,
+                    Turn::Worse => Answer::Worse,
+                    _ => Answer::Same,
+                };
+                let range = range.unwrap_or(Range::all(sorted.len())).within(sorted.len()).after(a);
+                let Step::Done(n) = range.step() else { return Ok(Some(range)) };
+                let at = match sorted.get(n) {
+                    Some(next) => place(next),
+                    None => sorted.last().and_then(place).map(|p| p + 1),
+                };
+                sorted.insert(n, me);
+                at
+            }
+        };
+        let mut steps = Self::placing(b, &[me], Some(tier), at)?;
+        steps.push(t.mark(&sorted));
+        self.change_board(u, b.id, b.version, steps).await?;
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
@@ -944,6 +1089,22 @@ mod tests {
         assert_eq!(got(Rules { genre: "crime".into(), to_year: Some(2000), ..Default::default() }), [2]);
         assert_eq!(got(Rules { genre: "-crime".into(), ..Default::default() }), [3]);
         assert_eq!(got(Rules { network: "hbo".into(), words: "wire".into(), ..Default::default() }), [1]);
+    }
+
+    #[test]
+    fn a_tier_knows_what_is_in_order() {
+        let items: Vec<Item> = (1..=4).map(|n| it(n, "x", false, 2000, "")).collect();
+        let mut t = Tier { id: 1, name: "A".into(), colour: "#ffffff".into(), items, sorted: vec![] };
+        let split = |t: &Tier| {
+            let (a, b) = t.split();
+            [a, b].map(|l| l.iter().map(|i| i.title).collect::<Vec<_>>())
+        };
+        assert_eq!(split(&t), [vec![1], vec![2, 3, 4]]);
+        // The order is the tier's own, and what left it doesn't count.
+        t.sorted = vec![(4, 0), (9, 0), (2, 0)];
+        assert_eq!(split(&t), [vec![2, 4], vec![1, 3]]);
+        t.items.clear();
+        assert_eq!(split(&t), [Vec::<i64>::new(), vec![]]);
     }
 
     #[test]
