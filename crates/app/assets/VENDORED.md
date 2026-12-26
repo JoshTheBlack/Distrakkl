@@ -11,6 +11,8 @@ The fonts are Bebas Neue and [Inter](https://github.com/rsms/inter), both under 
 
 The marks of the services are their own, used to link to them as they ask: `tmdb.svg`, `tmdb-name.svg`, `trakt-name.svg`, `simkl-name.webp` and `discord.svg`. They came with version 1 too, as did `no-poster.webp`, which stands in for a missing poster. `icons.svg` was drawn for this app, `email-logo.png` is `icon.svg` and `wordmark.svg` side by side, and `app-192.png`, `app-512.png` and `app-full.png` are `icon.svg` for phones and computers that install the app.
 
+`distrakt.mp3` is a tune from Contra (Kazuki Muraoka, Hidenori Maezawa and Kiyohiro Sada, for Konami). It came with version 1 and isn't covered by this app's licence.
+
 ## What the last check found (22 December 2026)
 
 Both archives matched the SHA-512 checksums published by npm.

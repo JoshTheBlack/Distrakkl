@@ -1,4 +1,4 @@
-//! Files that never change while the app runs: styles, scripts, fonts and pictures.
+//! Files that never change while the app runs: styles, scripts, fonts, pictures and a tune.
 
 use crate::crypto;
 use axum::{
@@ -37,6 +37,7 @@ const FILES: &[(&str, &str, &[u8])] = &[
     ("trakt-name.svg", SVG, include_bytes!("../../assets/trakt-name.svg")),
     ("simkl-name.webp", "image/webp", include_bytes!("../../assets/simkl-name.webp")),
     ("no-poster.webp", "image/webp", NO_POSTER),
+    ("distrakt.mp3", "audio/mpeg", include_bytes!("../../assets/distrakt.mp3")),
 ];
 
 /// Changes whenever a file does, so browsers can keep each version for good.

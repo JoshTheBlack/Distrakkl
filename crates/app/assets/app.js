@@ -2,6 +2,7 @@
 (() => {
   const $ = (s, el = document) => el.querySelector(s);
   const all = (s, el = document) => [...el.querySelectorAll(s)];
+  const here = document.currentScript.src;
   const csrf = () => $('meta[name=csrf]')?.content ?? '';
 
   const say = (text, bad) => {
@@ -114,6 +115,27 @@
     const b = $(`[data-key="${CSS.escape(e.key)}"]`);
     if (b) { e.preventDefault(); b.click(); }
   });
+  // An old code from the games. Once it's clearly being entered, its keys do nothing else here, so
+  // that the arrows don't answer questions on the way.
+  const code = ['arrowup', 'arrowup', 'arrowdown', 'arrowdown', 'arrowleft', 'arrowright', 'arrowleft', 'arrowright', 'b', 'a'];
+  let entered = 0;
+  addEventListener('keydown', async e => {
+    const key = e.key?.toLowerCase();
+    if (key !== code[entered]) { entered = key !== code[0] ? 0 : entered === 2 ? 2 : 1; return; }
+    entered += 1;
+    if (entered > 2) e.stopPropagation();
+    if (entered < code.length) return;
+    entered = 0;
+    const out = new AudioContext();
+    try {
+      const file = await fetch(new URL('distrakt.mp3', here));
+      const tune = out.createBufferSource();
+      tune.buffer = await out.decodeAudioData(await file.arrayBuffer());
+      tune.connect(out.destination);
+      tune.onended = () => out.close();
+      tune.start();
+    } catch { out.close(); }
+  }, true);
   let undo;
   document.addEventListener('htmx:responseError', e => {
     undo?.();
