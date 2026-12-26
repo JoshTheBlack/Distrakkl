@@ -13,6 +13,7 @@ Distrakkl has been rewritten from the ground up. Your shows, history, rankings, 
 - **Watching and Hide** on every title. Watching puts it on your Distrakt, and films on Intend to watch.
 - **See what changed** since you last looked, month by month.
 - **Share** beside the calendar: shared pages, their preview pictures and calendars for other apps, all in one panel that can be made wider.
+- **Send titles to Sonarr, Radarr or Seerr** from their cards, which say what each server has already.
 - **Subscribe** to any calendar from Google Calendar, Apple Calendar or Outlook.
 
 ### Distrakt
@@ -32,6 +33,7 @@ Distrakkl has been rewritten from the ground up. Your shows, history, rankings, 
 
 ### Emails
 - **Ask for your week or your posts by email,** if your administrator has set up email.
+- **Your week in pictures:** the days at a glance, what stands out, and what each episode is about.
 - **Every email looks like Distrakkl,** with a plain version for programs that prefer one.
 - **Administrators can see what was emailed.** The activity log says when an invitation or a link went out or why it couldn't, and a mail server that turns the app away shows up under Admin.
 
@@ -42,3 +44,4 @@ Distrakkl has been rewritten from the ground up. Your shows, history, rankings, 
 - **Smaller and faster:** a 20 MB image that needs about 15 MB of memory.
 - **PostgreSQL, MySQL and MariaDB** work as well as SQLite, and uploads can go to S3 storage.
 - **An API** that can do everything the pages can.
+- **See which build is running** at the bottom of Admin, Overview, at `/version`, and in the labels of the image.

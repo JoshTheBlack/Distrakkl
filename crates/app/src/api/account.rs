@@ -44,6 +44,7 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(watchlist))
         .routes(routes!(servers))
         .routes(routes!(save_server, remove_server))
+        .routes(routes!(choices))
 }
 
 #[derive(Serialize, ToSchema)]
@@ -365,6 +366,12 @@ async fn servers(State(app): State<Arc<App>>, KeyUser(u): KeyUser) -> Answer<Vec
 #[utoipa::path(put, path = "/api/v1/servers/{kind}", tag = "Account", params(("kind" = Kind, Path)), request_body = Server, responses((status = 200, body = Choices)))]
 async fn save_server(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(kind): Path<Kind>, Body(s): Body<Server>) -> Answer<Choices> {
     Ok(Json(app.save_server(&u, kind, s).await?))
+}
+
+/// Ask a server of your own what there is to choose from, before saving it. Leave the key empty to use the one that is saved.
+#[utoipa::path(post, path = "/api/v1/servers/{kind}/choices", tag = "Account", params(("kind" = Kind, Path)), request_body = Server, responses((status = 200, body = Choices)))]
+async fn choices(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(kind): Path<Kind>, Body(s): Body<Server>) -> Answer<Choices> {
+    Ok(Json(app.choices_at(&u, kind, false, s).await?))
 }
 
 /// Disconnect a server of your own.

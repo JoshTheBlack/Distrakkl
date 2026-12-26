@@ -20,7 +20,7 @@ use tokio::task::JoinSet;
 use url::Url;
 use utoipa::ToSchema;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Sonarr,
@@ -83,18 +83,21 @@ pub const AVAILABLE: &[(&str, &str)] = &[
     ("announced", "As soon as it's announced"),
 ];
 
-struct Reach {
-    kind: Kind,
-    server: Server,
-    trust: Trust,
+pub(crate) struct Reach {
+    pub kind: Kind,
+    pub server: Server,
+    pub trust: Trust,
 }
 
 /// What a server can be told, for choosing from.
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Default, Serialize, ToSchema)]
 pub struct Choices {
     pub version: String,
     pub profiles: Vec<String>,
     pub folders: Vec<String>,
+    /// The ones chosen now, as the server calls them. Empty for the first it has.
+    pub profile: String,
+    pub folder: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -115,11 +118,44 @@ pub struct Sent {
 }
 
 /// Whether a server has a title.
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Clone, Debug, Serialize, ToSchema)]
 pub struct Standing {
     pub kind: Kind,
     /// None when it couldn't be asked.
     pub there: Option<bool>,
+}
+
+impl Server {
+    /// Takes the saved key when none was entered. Only for the same address: a key must never follow
+    /// to another one.
+    fn fill(&mut self, saved: Option<Reach>) -> Res<()> {
+        self.url = self.url.trim().trim_end_matches('/').to_string();
+        self.key = self.key.trim().to_string();
+        if self.url.is_empty() {
+            return Err(Fail::bad("Enter the address first."));
+        }
+        if self.key.is_empty() {
+            let saved = saved.filter(|r| r.server.url == self.url);
+            self.key = saved.map(|r| r.server.key).ok_or_else(|| Fail::bad("Enter the key too."))?;
+        }
+        Ok(())
+    }
+}
+
+impl Reach {
+    pub fn stranger(&self) -> Fail {
+        Fail::new(502, format!("What answered at that address isn't {}.", self.kind.label()))
+    }
+}
+
+/// The profile that was chosen, or the first when none was. The previous version kept its number
+/// rather than its name.
+fn profile_of<'a>(all: &'a Value, wanted: &str) -> Option<&'a Value> {
+    list(all).find(|p| wanted.is_empty() || s(&p["name"]) == wanted || wanted.parse::<i64>().is_ok_and(|w| p["id"] == w))
+}
+
+fn folder_of<'a>(all: &'a Value, wanted: &str) -> Option<&'a Value> {
+    list(all).find(|f| wanted.is_empty() || s(&f["path"]).trim_end_matches('/') == wanted.trim_end_matches('/'))
 }
 
 fn purpose(person: i64, kind: Kind) -> String {
@@ -128,6 +164,21 @@ fn purpose(person: i64, kind: Kind) -> String {
 
 impl App {
     async fn library(&self, r: &Reach, method: Method, path: &str, query: &[(&str, &str)], body: Option<&Value>) -> Res<Value> {
+        let text = self.library_says(r, method, path, query, body, (Duration::from_secs(12), 8 << 20)).await?;
+        let v = serde_json::from_slice(&text).unwrap_or(Value::Null);
+        if v.is_null() { Err(r.stranger()) } else { Ok(v) }
+    }
+
+    /// What a server answers, within so much time and so many bytes, once it isn't a refusal.
+    pub(crate) async fn library_says(
+        &self,
+        r: &Reach,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+        (time, most): (Duration, usize),
+    ) -> Res<Vec<u8>> {
         let label = r.kind.label();
         let url = Url::parse(&format!("{}/{path}", r.server.url.trim_end_matches('/')))
             .map_err(|_| Fail::bad("Enter an address starting with http:// or https://."))?;
@@ -138,7 +189,7 @@ impl App {
             .request(method, url)
             .query(query)
             .header("X-Api-Key", &r.server.key)
-            .timeout(Duration::from_secs(12));
+            .timeout(time);
         if let Some(b) = body {
             ask = ask.json(b);
         }
@@ -146,16 +197,15 @@ impl App {
             if r.trust == Trust::Person { " If it's on a private network, an administrator has to approve its name first." } else { "" };
         let answer = ask.send().await.map_err(|e| Fail::new(502, format!("{label} can't be reached.{private}")).detail(e.without_url()))?;
         let status = answer.status().as_u16();
-        let text = net::read(answer, 8 << 20)
+        let text = net::read(answer, most)
             .await
             .map_err(|e| Fail::new(502, format!("{label} stopped answering, or its answer was far too long.")).detail(e))?;
-        let v: Value = serde_json::from_slice(&text).unwrap_or_default();
         match status {
-            200..300 if !v.is_null() => Ok(v),
-            200..300 => Err(Fail::new(502, format!("What answered at that address isn't {label}."))),
+            200..300 => Ok(text),
             401 | 403 => Err(Fail::new(502, format!("{label} doesn't accept the key."))),
             404 => Err(Fail::new(404, format!("{label} doesn't know that."))),
             _ => {
+                let v: Value = serde_json::from_slice(&text).unwrap_or_default();
                 // Both write why in the answer; Sonarr and Radarr as a list with one entry per fault.
                 let first = v.get(0).unwrap_or(&v);
                 let why = [&first["errorMessage"], &first["message"]]
@@ -194,7 +244,7 @@ impl App {
     }
 
     /// Someone's own server, or for an administrator the shared one.
-    async fn server(&self, u: &User, kind: Kind) -> Res<Option<Reach>> {
+    pub(crate) async fn server(&self, u: &User, kind: Kind) -> Res<Option<Reach>> {
         Ok(match self.own_server(u.id, kind).await? {
             None if u.admin => self.shared_server(kind),
             own => own,
@@ -251,18 +301,38 @@ impl App {
             // Its status page answers without a key, so something that needs one is asked too.
             let v = self.library(r, Method::GET, "api/v1/status", &[], None).await?;
             self.library(r, Method::GET, "api/v1/auth/me", &[], None).await?;
-            return Ok(Choices { version: s(&v["version"]), profiles: vec![], folders: vec![] });
+            return Ok(Choices { version: s(&v["version"]), ..Default::default() });
         }
         let v = self.library(r, Method::GET, "api/v3/system/status", &[], None).await?;
         if v["appName"].as_str().is_some_and(|n| n != r.kind.label()) {
             return Err(Fail::bad(format!("That address leads to {}, not {}.", s(&v["appName"]), r.kind.label())));
         }
-        let names = |v: Value, field: &str| list(&v).map(|x| s(&x[field])).collect();
+        let names = |v: &Value, field: &str| list(v).map(|x| s(&x[field])).collect::<Vec<_>>();
+        let profiles = self.library(r, Method::GET, "api/v3/qualityprofile", &[], None).await?;
+        let folders = self.library(r, Method::GET, "api/v3/rootfolder", &[], None).await?;
+        let (Server { profile, folder, .. }, chosen) =
+            (&r.server, |v: Option<&Value>, field: &str, or: &String| v.map_or(or.clone(), |v| s(&v[field])));
         Ok(Choices {
             version: s(&v["version"]),
-            profiles: names(self.library(r, Method::GET, "api/v3/qualityprofile", &[], None).await?, "name"),
-            folders: names(self.library(r, Method::GET, "api/v3/rootfolder", &[], None).await?, "path"),
+            // One that is no longer there is given as it was saved, so that someone can see what went.
+            profile: chosen(profile_of(&profiles, profile).filter(|_| !profile.is_empty()), "name", profile),
+            folder: chosen(folder_of(&folders, folder).filter(|_| !folder.is_empty()), "path", folder),
+            profiles: names(&profiles, "name"),
+            folders: names(&folders, "path"),
         })
+    }
+
+    /// Asks a server what there is to choose from before anything is saved. An empty key stands for
+    /// the saved one, which only goes to the address it was saved for.
+    pub async fn choices_at(&self, u: &User, kind: Kind, shared: bool, mut server: Server) -> Res<Choices> {
+        let (old, trust) = if shared {
+            u.needs_admin()?;
+            (self.shared_server(kind), Trust::Admin)
+        } else {
+            (self.own_server(u.id, kind).await?, Trust::Person)
+        };
+        server.fill(old)?;
+        self.choices(&Reach { kind, server, trust }).await
     }
 
     /// Asks a shared server what it is. None when it isn't set up.
@@ -275,7 +345,7 @@ impl App {
         if self.cfg.rehearsal {
             return Err(Fail::bad("Servers can't be connected on a rehearsal copy."));
         }
-        server.url = server.url.trim().trim_end_matches('/').to_string();
+        server.fill(self.own_server(u.id, kind).await?)?;
         for v in [&server.url, &server.key, &server.profile, &server.folder] {
             if v.len() > 500 || v.contains(char::is_control) {
                 return Err(Fail::bad("One of those is too long, or has a line break in it."));
@@ -283,11 +353,6 @@ impl App {
         }
         if !server.available.is_empty() && !AVAILABLE.iter().any(|a| a.0 == server.available) {
             return Err(Fail::bad("Films can be fetched once they are announced, inCinemas or released."));
-        }
-        if server.key.is_empty() {
-            // Only for the same address: a key must never follow to another one.
-            let old = self.own_server(u.id, kind).await?.filter(|r| r.server.url == server.url);
-            server.key = old.map(|r| r.server.key).ok_or_else(|| Fail::bad("Enter the key too."))?;
         }
         let r = Reach { kind, server, trust: Trust::Person };
         let choices = self.choices(&r).await?;
@@ -302,11 +367,13 @@ impl App {
         let columns = ["person", "service", "remote", "name", "secret", "expires", "progress", "synced", "lists"];
         let sql = self.db.dialect().upsert("link", &columns[..2], &columns, 1);
         self.db.run(Stmt::new(sql, vals![u.id, kind.name(), "", &r.server.url, secret, 0, "", now(), 0])).await?;
+        self.shelves.forget(u.id, kind);
         Ok(choices)
     }
 
     pub async fn remove_server(&self, u: &User, kind: Kind) -> Res<()> {
         self.db.run(Stmt::new("DELETE FROM link WHERE person = ? AND service = ?", vals![u.id, kind.name()])).await?;
+        self.shelves.forget(u.id, kind);
         Ok(())
     }
 
@@ -357,6 +424,7 @@ impl App {
             .filter(|_| kind.takes(movie))
             .ok_or_else(|| Fail::bad(format!("{label} can't take {name}: it isn't known by a number it understands.")))?;
         if self.has(&r, movie, &number).await? {
+            self.shelves.add(u, &r, movie, number);
             return Ok(format!("{name} is on {label} already."));
         }
         if kind == Kind::Seerr {
@@ -365,6 +433,7 @@ impl App {
                 ask["seasons"] = json!("all");
             }
             self.library(&r, Method::POST, "api/v1/request", &[], Some(&ask)).await?;
+            self.shelves.add(u, &r, movie, number);
             return Ok(format!("Asked Seerr for {name}."));
         }
         let (what, term) = if movie { ("movie", format!("tmdb:{number}")) } else { ("series", format!("tvdb:{number}")) };
@@ -372,14 +441,8 @@ impl App {
         let mut add =
             list(&found).next().cloned().filter(Value::is_object).ok_or_else(|| Fail::bad(format!("{label} doesn't know {name}.")))?;
         let profiles = self.library(&r, Method::GET, "api/v3/qualityprofile", &[], None).await?;
-        let wanted = r.server.profile.as_str();
-        // The previous version kept the profile's number rather than its name.
-        let profile =
-            list(&profiles).find(|p| wanted.is_empty() || s(&p["name"]) == wanted || wanted.parse::<i64>().is_ok_and(|w| p["id"] == w));
         let folders = self.library(&r, Method::GET, "api/v3/rootfolder", &[], None).await?;
-        let folder = list(&folders)
-            .find(|f| r.server.folder.is_empty() || s(&f["path"]).trim_end_matches('/') == r.server.folder.trim_end_matches('/'));
-        let (Some(profile), Some(folder)) = (profile, folder) else {
+        let (Some(profile), Some(folder)) = (profile_of(&profiles, &r.server.profile), folder_of(&folders, &r.server.folder)) else {
             return Err(Fail::bad(format!("{label} no longer has the quality profile or folder that was chosen for it.")));
         };
         add["qualityProfileId"] = profile["id"].clone();
@@ -394,6 +457,36 @@ impl App {
             add["addOptions"] = json!({"searchForMissingEpisodes": true});
         }
         self.library(&r, Method::POST, &format!("api/v3/{what}"), &[], Some(&add)).await?;
+        self.shelves.add(u, &r, movie, number);
         Ok(format!("Added {name} to {label}."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_key_only_goes_to_its_own_address() {
+        let reach = |url: &str| Reach {
+            kind: Kind::Sonarr,
+            server: Server { url: url.into(), key: "k".into(), ..Default::default() },
+            trust: Trust::Admin,
+        };
+        let typed = |url: &str| Server { url: url.into(), ..Default::default() };
+        let mut same = typed(" http://a.test/ ");
+        assert!(same.fill(Some(reach("http://a.test"))).is_ok() && same.key == "k");
+        assert!(typed("http://b.test").fill(Some(reach("http://a.test"))).is_err());
+        assert!(typed("").fill(Some(reach(""))).is_err() && typed("http://a.test").fill(None).is_err());
+    }
+
+    #[test]
+    fn what_was_chosen_is_found_by_name_and_by_the_old_number() {
+        let all = json!([{"id": 1, "name": "Any"}, {"id": 4, "name": "HD"}]);
+        for (wanted, name) in [("", "Any"), ("HD", "HD"), ("4", "HD")] {
+            assert_eq!(profile_of(&all, wanted).unwrap()["name"], name);
+        }
+        assert!(profile_of(&all, "SD").is_none());
+        assert!(folder_of(&json!([{"path": "/tv/"}]), "/tv").is_some());
     }
 }

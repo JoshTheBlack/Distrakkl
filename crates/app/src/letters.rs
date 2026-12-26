@@ -6,6 +6,7 @@ use crate::{
     calendar::{Ask, Card, Kind},
     error::{Fail, Res},
     ids::now,
+    lookup::Scene,
     mail::{About, Mail},
     mail_page::{Page, Part, Row},
 };
@@ -13,7 +14,7 @@ use distrakkl_rules::{day, filter::Filter};
 use distrakkl_store::{Stmt, vals};
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 use utoipa::ToSchema;
 
 /// The hour of the morning, where they are, from which one is sent.
@@ -73,26 +74,113 @@ fn time(l: Letter, today: i64, hour: i8, last: i64) -> bool {
     due > last && today - due < LATE && (today > due || hour >= HOUR)
 }
 
-/// The episodes of a week, a day at a time.
-fn week(cards: &[Card], zone: &TimeZone, titles: &str) -> Vec<Part> {
-    let mut out = vec![];
-    for day in cards.chunk_by(|a, b| a.day == b.day) {
-        out.push(Part::Heading(day::date(day[0].day).strftime("%A %-d %B").to_string()));
-        let row = |c: &Card| {
-            let at = c.at.and_then(|a| jiff::Timestamp::from_second(a).ok());
-            let more = [
-                Some(if c.movie { c.release.to_lowercase() } else { c.code() }),
-                (c.episodes == 1).then(|| c.episode_name.clone()),
-                c.occasion().map(|o| o.to_lowercase()),
-                Some(c.network.clone()),
-                at.map(|at| zone.to_datetime(at).strftime("%H:%M").to_string()),
-            ];
-            let more = more.into_iter().flatten().filter(|m| !m.is_empty()).collect::<Vec<_>>().join(" · ");
-            Row { name: c.name.clone(), link: format!("{titles}{}", c.title), more }
-        };
-        out.push(Part::List(day.iter().map(row).collect()));
+/// Sizes of pictures, twice as large as they're shown, for sharp screens.
+const WIDE: (u32, u32) = (1_084, 610);
+const POSTER: (u32, u32) = (152, 228);
+
+/// The most of a description that is worth reading in an email.
+const ABOUT: usize = 260;
+
+/// Turns the address of a picture into one of the right size.
+type Pictures<'a> = dyn Fn(&str, (u32, u32)) -> Option<String> + 'a;
+
+/// What a week's email is made of, besides the cards.
+struct Week<'a> {
+    zone: &'a TimeZone,
+    /// Where titles are, without their number.
+    titles: String,
+    from: i64,
+    scenes: HashMap<(i64, i64, i64), Scene>,
+    picture: &'a Pictures<'a>,
+}
+
+/// How much something stands out: endings first, then beginnings, then films.
+fn weight(c: &Card) -> i64 {
+    match (c.finale, c.first == 1, c.season == 1) {
+        (3, ..) => 6,
+        (_, true, true) => 5,
+        (2, ..) => 4,
+        (_, true, _) => 3,
+        _ if c.movie => 2,
+        (1, ..) => 1,
+        _ => 0,
     }
-    out
+}
+
+fn shorten(text: &str) -> String {
+    if text.chars().count() <= ABOUT {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(ABOUT).collect();
+    format!("{}…", cut.rsplit_once(' ').map_or(cut.as_str(), |c| c.0).trim_end_matches([',', '.', ';', ':', ' ']))
+}
+
+fn count(n: usize, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+}
+
+impl Week<'_> {
+    fn scene(&self, c: &Card) -> Option<&Scene> {
+        self.scenes.get(&(c.title, c.season, c.first))
+    }
+
+    fn row(&self, c: &Card) -> Row {
+        let at = c.at.and_then(|a| jiff::Timestamp::from_second(a).ok()).map(|at| self.zone.to_datetime(at).strftime("%H:%M").to_string());
+        let what = [Some(if c.movie { c.release.to_string() } else { c.code() }), (c.episodes == 1).then(|| c.episode_name.clone())];
+        let more = [
+            at,
+            Some(c.network.clone()),
+            c.runtime.filter(|m| *m > 0 && c.episodes < 2).map(|m| format!("{m} min")),
+            c.imdb.filter(|r| *r > 0).map(|r| format!("IMDb {}.{}", r / 10, r % 10)),
+        ];
+        let join = |parts: Vec<Option<String>>| parts.into_iter().flatten().filter(|m| !m.is_empty()).collect::<Vec<_>>().join(" · ");
+        // A new show is told by what it's about, and anything else by what happens in it.
+        let about = self.scene(c).map(|s| s.about.as_str()).filter(|a| !a.is_empty());
+        let whole = if c.movie || c.first == 1 { c.overview.as_str() } else { "" };
+        Row {
+            name: c.name.clone(),
+            link: format!("{}{}", self.titles, c.title),
+            what: join(what.to_vec()),
+            tag: c.occasion().unwrap_or_default().to_string(),
+            more: join(more.to_vec()),
+            about: shorten(if c.season == 1 && c.first == 1 && !whole.is_empty() { whole } else { about.unwrap_or(whole) }),
+            picture: (self.picture)(&c.poster, POSTER).unwrap_or_default(),
+            far: c.in_season.as_ref().filter(|s| c.last > 1 && c.last <= s.episodes).map(|s| {
+                // Services don't always agree on how many there are, but a finale is the last one.
+                (c.last, if c.finale > 1 { c.last } else { s.episodes })
+            }),
+        }
+    }
+
+    /// The days at a glance, the one that stands out, and then everything a day at a time.
+    fn parts(&self, cards: &[Card]) -> Vec<Part> {
+        let films = cards.iter().filter(|c| c.movie).count();
+        let episodes: usize = cards.iter().filter(|c| !c.movie).map(|c| c.episodes.max(1) as usize).sum();
+        let what = [(episodes, "episode"), (films, "film")].into_iter().filter(|w| w.0 > 0).map(|(n, w)| count(n, w)).collect::<Vec<_>>();
+        let date = |d: i64, form: &str| day::date(d).strftime(form).to_string();
+        let mut out =
+            vec![Part::Text(format!("{}, from {} to {}.", what.join(" and "), date(self.from, "%-d %B"), date(self.from + 6, "%-d %B")))];
+        let on = |d: i64| cards.iter().filter(|c| c.day == d).map(|c| c.episodes.max(1) as usize).sum();
+        out.push(Part::Days((self.from..self.from + 7).map(|d| (date(d, "%a"), date(d, "%-d"), on(d))).collect()));
+        // Of those that stand out most, the best rated, and only when it has a picture to show for it.
+        let wide = |c: &Card| self.scene(c).and_then(|s| s.wide.as_deref()).and_then(|w| (self.picture)(w, WIDE));
+        let best = cards.iter().filter(|c| weight(c) > 0 && wide(c).is_some()).max_by_key(|c| (weight(c), c.imdb, -c.day));
+        if let Some(c) = best {
+            let r = self.row(c);
+            let more = [date(c.day, "%A"), r.more].into_iter().filter(|m| !m.is_empty()).collect::<Vec<_>>().join(" · ");
+            out.push(Part::Feature(Row { picture: wide(c).unwrap_or_default(), more, ..r }));
+        }
+        for day in cards.chunk_by(|a, b| a.day == b.day) {
+            out.push(Part::Heading(date(day[0].day, "%A %-d %B")));
+            let row = |c: &Card| {
+                let r = self.row(c);
+                // What it's about was said at the top.
+                if best.is_some_and(|b| std::ptr::eq(b, c)) { Row { about: String::new(), ..r } } else { r }
+            };
+            out.push(Part::List(day.iter().map(row).collect()));
+        }
+        out
+    }
 }
 
 impl App {
@@ -159,14 +247,22 @@ impl App {
     async fn week_letter(&self, u: &User) -> Res<Option<(String, Page)>> {
         let today = u.today();
         // They marked these themselves, so no filter gets to leave any out.
-        let found = self.calendar(u, &Ask::new(Kind::Watching, today, today + 6, Filter::default())).await?;
+        let mut found = self.calendar(u, &Ask::new(Kind::Watching, today, today + 6, Filter::default())).await?;
         if found.cards.is_empty() {
             return Ok(None);
         }
+        self.dress(u, &mut found.cards).await?;
+        let week = Week {
+            zone: &u.zone,
+            titles: self.cfg.link("/title/"),
+            from: today,
+            scenes: self.scenes(&found.cards).await,
+            picture: &|p, size| self.mail_picture(p, size),
+        };
         let page = Page {
             preview: format!("Starting with {}.", found.cards[0].name),
             headline: "Your week.".into(),
-            parts: week(&found.cards, &u.zone, &self.cfg.link("/title/")),
+            parts: week.parts(&found.cards),
             button: Some(("Open the calendar".into(), self.cfg.link("/calendar/watching"))),
             ..Page::default()
         };
@@ -309,11 +405,38 @@ mod tests {
             at: Some(day * 86_400 + 72_000),
             ..Card::default()
         };
-        let film = Card { name: "Dune".into(), movie: true, release: "Digital", day: day + 1, ..Card::default() };
-        let page = Page { headline: "Your week.".into(), parts: week(&[show, film], &zone, "https://tv.test/title/"), ..Page::default() };
+        let film = Card {
+            name: "Dune".into(),
+            title: 2,
+            movie: true,
+            release: "Digital",
+            day: day + 1,
+            episodes: 1,
+            overview: "Sand.".into(),
+            ..Card::default()
+        };
+        let still = Scene { about: "The water goes.".into(), wide: Some("https://image.tmdb.org/a.jpg".into()) };
+        let week = Week {
+            zone: &zone,
+            titles: "https://tv.test/title/".into(),
+            from: day,
+            scenes: HashMap::from([((0, 1, 2), still)]),
+            picture: &|p, _| (!p.is_empty()).then(|| p.to_string()),
+        };
+        let page = Page { headline: "Your week.".into(), parts: week.parts(&[show, film]), ..Page::default() };
+        // Nothing stands out that has a picture, so nothing is shown twice.
         assert_eq!(
             page.text(None),
-            "Your week.\n\n== Monday 21 December ==\n\n- Tide: S01E02 · Ebb · HBO · 21:00\n\n== Tuesday 22 December ==\n\n- Dune: digital\n"
+            "Your week.\n\n1 episode and 1 film, from 21 December to 27 December.\n\n== Monday 21 December ==\n\n- Tide: S01E02 · Ebb · 21:00 · HBO\n  The water goes.\n\n== Tuesday 22 December ==\n\n- Dune: Digital\n  Sand.\n"
         );
+        assert!(page.html("Week", None).contains("Mon<br>"));
+    }
+
+    #[test]
+    fn long_descriptions_end_at_a_word() {
+        let long = "word ".repeat(100);
+        let s = shorten(&long);
+        assert!(s.ends_with("word…") && s.chars().count() <= ABOUT + 1);
+        assert_eq!(shorten("Short."), "Short.");
     }
 }

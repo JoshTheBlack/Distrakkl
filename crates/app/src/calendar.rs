@@ -7,6 +7,7 @@ use crate::{
     error::{Fail, Res},
     ids::{self, now},
     images::{self, Logo},
+    libraries::Standing,
     titles::{elsewhere, marks, unbar},
 };
 use distrakkl_rules::{
@@ -171,6 +172,9 @@ pub struct Card {
     pub in_season: Option<InSeason>,
     /// Its page at each service that lists it.
     pub links: Vec<Link>,
+    /// Whose servers could take it is the reader's business, so only their own pages ask for this.
+    #[serde(skip)]
+    pub servers: Vec<Standing>,
     /// Why the filter leaves it out, when it was asked to be shown anyway.
     #[schema(value_type = Option<String>)]
     pub left_out: Option<Why>,

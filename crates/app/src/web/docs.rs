@@ -175,6 +175,8 @@ mod tests {
         ("/account/delete", &["delete /me"]),
         ("/account/data/restore", &["put /tracker/backup"]),
         ("/account/links/do", &["delete /links/{service}", "post /links/{service}/read", "put /links/{service}/watchlist"]),
+        ("/account/servers/{kind}/choices", &["post /servers/{kind}/choices"]),
+        ("/admin/servers/{kind}/choices", &["post /admin/servers/{kind}/choices"]),
         ("/account/servers", &["put /servers/{kind}", "delete /servers/{kind}"]),
         (
             "/admin/people/{id}",
@@ -294,6 +296,7 @@ mod tests {
             include_str!("distrakt.rs"),
             include_str!("ranker.rs"),
             include_str!("news.rs"),
+            include_str!("servers.rs"),
             include_str!("share.rs"),
             include_str!("title.rs"),
         ];

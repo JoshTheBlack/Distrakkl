@@ -7,6 +7,7 @@ use crate::{
     auth::KeyAdmin,
     error::Fail,
     invite::{Invited, Pending},
+    libraries::{Choices, Kind as Library, Server},
     people::{Identity, Open, Person},
     settings::Current,
     shares::Retired,
@@ -49,6 +50,7 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(mail_invite))
         .routes(routes!(settings, save_settings))
         .routes(routes!(test))
+        .routes(routes!(choices))
         .routes(routes!(leave_provider))
 }
 
@@ -309,6 +311,12 @@ struct Way {
 #[utoipa::path(delete, path = "/api/v1/admin/provider", tag = "Administration", responses((status = 200, body = Way)))]
 async fn leave_provider(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin) -> Answer<Way> {
     Ok(Json(Way { link: app.leave_provider(&u).await? }))
+}
+
+/// Ask a server that is shared what there is to choose from, before saving it. Leave the key empty to use the one that is saved.
+#[utoipa::path(post, path = "/api/v1/admin/servers/{kind}/choices", tag = "Administration", params(("kind" = Library, Path)), request_body = Server, responses((status = 200, body = Choices)))]
+async fn choices(State(app): State<Arc<App>>, KeyAdmin(u): KeyAdmin, Path(kind): Path<Library>, Body(s): Body<Server>) -> Answer<Choices> {
+    Ok(Json(app.choices_at(&u, kind, true, s).await?))
 }
 
 /// Try out the settings of one page: titles, libraries, email or invites.

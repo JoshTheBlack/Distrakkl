@@ -9,7 +9,7 @@ Each is stored exactly as published and served by the app itself. A test compare
 
 The fonts are Bebas Neue and [Inter](https://github.com/rsms/inter), both under the SIL Open Font License 1.1, whose text for Inter is in [inter-license.txt](inter-license.txt). They came with version 1 of this app: `bebas-neue.woff2` (v16, Latin), `inter-400.woff2` and `inter-700.woff2` (v20, Latin) for the pages, and `inter-bold.ttf` for drawing ranking pictures.
 
-The marks of the services are their own, used to link to them as they ask: `tmdb.svg`, `tmdb-name.svg`, `trakt-name.svg`, `simkl-name.webp` and `discord.svg`. They came with version 1 too, as did `no-poster.webp`, which stands in for a missing poster. `icons.svg` was drawn for this app, `email-logo.png` is `icon.svg` and `wordmark.svg` side by side, and `app-192.png`, `app-512.png` and `app-full.png` are `icon.svg` for phones and computers that install the app.
+The marks of the services are their own, used to link to them as they ask: `tmdb.svg`, `tmdb-name.svg`, `trakt-name.svg`, `simkl-name.webp`, `discord.svg`, `sonarr.png`, `radarr.png` and `seerr.png`. They came with version 1 too (the last three made smaller), as did `no-poster.webp`, which stands in for a missing poster. `icons.svg` was drawn for this app, `email-logo.png` is `icon.svg` and `wordmark.svg` side by side, and `app-192.png`, `app-512.png` and `app-full.png` are `icon.svg` for phones and computers that install the app.
 
 `distrakt.mp3` is a tune from Contra (Kazuki Muraoka, Hidenori Maezawa and Kiyohiro Sada, for Konami). It came with version 1 and isn't covered by this app's licence.
 

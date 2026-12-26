@@ -3,15 +3,16 @@
 use crate::{
     App,
     auth::User,
-    calendar::Kind,
+    calendar::{Card, Kind},
     error::{Fail, Res},
     ids::now,
-    sources::{list, s},
+    sources::{list, n, s},
     titles::{TITLE, Title, marks, title},
 };
 use distrakkl_rules::{day, text::sort_key};
 use distrakkl_store::{Val, vals};
 use serde::Serialize;
+use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     time::Duration,
@@ -38,6 +39,14 @@ pub struct Video {
 pub struct Extras {
     pub cast: Vec<Actor>,
     pub videos: Vec<Video>,
+}
+
+/// What there is to show of one episode or film.
+#[derive(Default)]
+pub struct Scene {
+    pub about: String,
+    /// A wide picture of it, or else of the whole show.
+    pub wide: Option<String>,
 }
 
 /// A title found among those already here.
@@ -122,6 +131,39 @@ impl App {
         });
         videos.truncate(12);
         Ok(Some(Extras { cast, videos }))
+    }
+
+    /// What TMDB tells of the episodes and films on some cards. It isn't kept: nobody else needs it.
+    /// Whatever can't be had in time is left out.
+    pub async fn scenes(&self, cards: &[Card]) -> HashMap<(i64, i64, i64), Scene> {
+        let mut out = HashMap::new();
+        let work = async {
+            let mut asked = HashSet::new();
+            for c in cards.iter().filter(|c| asked.insert((c.title, c.season))) {
+                let Some((movie, number)) = self.tmdb_number(c.title).await? else { continue };
+                let season = format!("season/{}", c.season);
+                let query = [("append_to_response", season.as_str())];
+                let path = format!("{}/{number}", if movie { "movie" } else { "tv" });
+                let Some(d) = self.tmdb(&path, if movie { &[] } else { &query }).await? else { continue };
+                let picture = |v: &Value| Some(s(v)).filter(|p| p.starts_with('/')).map(|p| format!("https://image.tmdb.org/t/p/w780{p}"));
+                let wide = picture(&d["backdrop_path"]);
+                if movie {
+                    out.insert((c.title, 0, 0), Scene { about: s(&d["overview"]), wide });
+                    continue;
+                }
+                for e in list(&d[&season]["episodes"]) {
+                    let still = picture(&e["still_path"]);
+                    let key = (c.title, c.season, n(&e["episode_number"]).unwrap_or(0));
+                    out.insert(key, Scene { about: s(&e["overview"]), wide: still.or(wide.clone()) });
+                }
+            }
+            Ok::<_, Fail>(())
+        };
+        match tokio::time::timeout(Duration::from_secs(60), work).await {
+            Ok(Err(f)) if f.status != 424 => f.log(),
+            _ => {}
+        }
+        out
     }
 
     /// Titles already here whose name has these words, with where each is next in the calendar.

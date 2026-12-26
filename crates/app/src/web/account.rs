@@ -1,6 +1,9 @@
 //! Your own account: name, picture, ways to sign in, and keys.
 
-use super::shell::{self, At, act, ask, csrf, page};
+use super::{
+    servers::own_pick,
+    shell::{self, At, act, ask, csrf, page},
+};
 use crate::{
     App,
     auth::{Posted, User, cookie},
@@ -538,10 +541,7 @@ async fn servers(State(app): State<Arc<App>>, u: User) -> Res<Html> {
                     label { "Address" input type="url" name="url" value=[now.map(|o| &o.url)] placeholder={ "https://" (kind.name()) ".example.com" } required; }
                     label { "Key" input type="password" name="key" autocomplete="off" required[now.is_none()] placeholder=(if now.is_some() { "Saved. Leave empty to keep it" } else { "Under Settings, General" }); }
                     @if kind != Kind::Seerr {
-                        div.row {
-                            label.grow { "Quality profile" input name="profile" value=[now.map(|o| &o.profile)] placeholder="The first one"; }
-                            label.grow { "Folder" input name="folder" value=[now.map(|o| &o.folder)] placeholder="The first one"; }
-                        }
+                        (own_pick(kind, now.map_or(("", ""), |o| (&o.profile, &o.folder)), now.is_some()).draw(None))
                         @if kind == Kind::Radarr {
                             label { "When it may look for a film" select name="available" {
                                 @for (v, label) in AVAILABLE { option value=(v) selected[now.is_some_and(|o| o.available == *v)] { (label) } }

@@ -5,6 +5,10 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock CHANGELOG.md ./
 COPY crates crates
 ENV LIBSQLITE3_FLAGS="-DSQLITE_DEFAULT_MEMSTATUS=0"
+# Which build this is, shown under Admin and at /version.
+ARG DISTRAKKL_BUILD=dev
+ARG DISTRAKKL_COMMIT=unknown
+ARG DISTRAKKL_BUILT=unknown
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target \
     cargo build --release --locked -p distrakkl && cp target/release/distrakkl /distrakkl && mkdir /empty
 

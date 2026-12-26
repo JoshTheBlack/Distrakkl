@@ -3,6 +3,7 @@
 use super::{
     assets,
     calendar::{back_link, buttons, poster, score},
+    servers::on_card,
     shell::{At, csrf, page},
 };
 use crate::{
@@ -11,7 +12,7 @@ use crate::{
     calendar::release_label,
     distrakt::{Details, SeasonDetails},
     error::{Fail, Res},
-    libraries::Kind,
+    libraries::{Kind, Standing},
     names,
     titles::elsewhere,
 };
@@ -331,8 +332,11 @@ async fn servers(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>) -> R
 }
 
 async fn send_to(State(app): State<Arc<App>>, Path(id): Path<i64>, p: Posted) -> Res<Response> {
-    let said = app.send_to(&p.user, Kind::parse(p.form.get("kind"))?, id).await?;
-    Ok(if p.part { html! { span.good { (said) } }.into_response() } else { p.done() })
+    let kind = Kind::parse(p.form.get("kind"))?;
+    let said = app.send_to(&p.user, kind, id).await?;
+    // Any cards of it on the page behind say so too.
+    let cards = on_card(&p.user, id, &Standing { kind, there: Some(true) }, true);
+    Ok(if p.part { html! { span.good { (said) } (cards) }.into_response() } else { p.done() })
 }
 
 /// Cast and videos: nice to have, not kept, and fetched after the panel is already open.

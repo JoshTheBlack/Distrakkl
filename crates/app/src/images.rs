@@ -98,7 +98,20 @@ fn address(poster: &str, width: u32, proxy: bool) -> Option<String> {
     rest.starts_with("simkl.in/").then(|| poster.to_string())
 }
 
+/// Any picture of TMDB's or a poster, cut to a size and in a form that every mail program can show.
+fn mailed(picture: &str, (w, h): (u32, u32), proxy: bool) -> Option<String> {
+    let rest = picture.strip_prefix("https://")?;
+    if proxy {
+        return Some(format!("https://wsrv.nl/?url={}&w={w}&h={h}&fit=cover&output=jpg&q=78", crate::auth::encode(rest)));
+    }
+    (rest.starts_with("image.tmdb.org/") || rest.starts_with("simkl.in/")).then(|| picture.to_string())
+}
+
 impl App {
+    pub fn mail_picture(&self, picture: &str, size: (u32, u32)) -> Option<String> {
+        mailed(picture, size, !self.proxy.down.load(Ordering::Relaxed))
+    }
+
     pub fn poster(&self, poster: &str, width: u32) -> Option<String> {
         address(poster, width, !self.proxy.down.load(Ordering::Relaxed))
     }

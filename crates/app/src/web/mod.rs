@@ -9,6 +9,7 @@ mod docs;
 mod filters;
 pub mod news;
 pub mod ranker;
+mod servers;
 pub mod share;
 pub mod shell;
 pub mod title;
@@ -16,9 +17,10 @@ pub mod title;
 use crate::{
     App, api, auth,
     error::{ApiFail, Fail},
+    version::VERSION,
 };
 use axum::{
-    Router,
+    Json, Router,
     extract::{DefaultBodyLimit, Request, State},
     http::{Method, header},
     middleware::{self, Next},
@@ -38,6 +40,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(distrakt::routes())
         .merge(ranker::routes())
         .merge(share::routes())
+        .merge(servers::routes())
         .merge(news::routes())
         .route("/login", get(auth::login_page))
         .route("/logout", post(auth::logout))
@@ -53,6 +56,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/assets/{version}/{file}", get(assets::serve))
         .route("/manifest.webmanifest", get(assets::manifest))
         .route("/health", get(|| async { "ok" }))
+        .route("/version", get(|| async { Json(VERSION) }))
         .merge(docs::routes())
         .merge(api::router())
         .fallback(|| async { Fail::new(404, "There's nothing at this address.") })

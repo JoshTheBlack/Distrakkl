@@ -37,6 +37,9 @@ const FILES: &[(&str, &str, &[u8])] = &[
     ("trakt-name.svg", SVG, include_bytes!("../../assets/trakt-name.svg")),
     ("simkl-name.webp", "image/webp", include_bytes!("../../assets/simkl-name.webp")),
     ("no-poster.webp", "image/webp", NO_POSTER),
+    ("sonarr.png", "image/png", include_bytes!("../../assets/sonarr.png")),
+    ("radarr.png", "image/png", include_bytes!("../../assets/radarr.png")),
+    ("seerr.png", "image/png", include_bytes!("../../assets/seerr.png")),
     ("distrakt.mp3", "audio/mpeg", include_bytes!("../../assets/distrakt.mp3")),
 ];
 

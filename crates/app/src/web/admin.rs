@@ -2,6 +2,7 @@
 
 use super::{
     account::{once, when},
+    servers::shared_pick,
     shell::{At, act, ask, csrf, page},
 };
 use crate::{
@@ -9,8 +10,10 @@ use crate::{
     auth::{Admin, Posted, User},
     error::{Fail, Res},
     ids::now,
+    libraries::Kind as Library,
     links::Service,
     settings::{Kind, PAGES, SETTINGS, choices},
+    version::VERSION,
 };
 use axum::{
     Router,
@@ -98,7 +101,7 @@ async fn overview(State(app): State<Arc<App>>, Admin(u): Admin) -> Res<Html> {
             }
         }
         @if app.note("imported").await?.is_some() { p { a.btn href="/admin/upgrade" { "What came along from the previous version" } } }
-        p.faint { "Distrakkl " (env!("CARGO_PKG_VERSION")) " on " (format!("{:?}", app.db.dialect())) "." }
+        p.faint { "Distrakkl " (env!("CARGO_PKG_VERSION")) " on " (format!("{:?}", app.db.dialect())) ". " (VERSION.words()) }
     };
     Ok(frame(&app, &u, "/admin", "Overview", body))
 }
@@ -409,6 +412,17 @@ async fn settings(State(app): State<Arc<App>>, Admin(u): Admin, Path(which): Pat
     let field = |s: &crate::settings::Setting| {
         let is = now.iter().find(|c| c.setting.name == s.name);
         let (value, set) = (is.and_then(|c| c.value.as_deref()).unwrap_or_default(), is.is_some_and(|c| c.set));
+        // These two are chosen from what the server has.
+        if let Some(kind) = s.name.strip_suffix("_folder").or(s.name.strip_suffix("_profile")).and_then(|k| Library::parse(k).ok()) {
+            let folder = format!("{}_folder", kind.name());
+            let chosen = now.iter().find(|c| c.setting.name == folder).and_then(|c| c.value.as_deref()).unwrap_or_default();
+            let connected = app.setting(&format!("{}_api_key", kind.name())).is_some();
+            return if s.name == folder {
+                html! {}
+            } else {
+                shared_pick(kind, (s.name, &folder), (value, chosen), connected).draw(None)
+            };
+        }
         html! {
             @match s.kind {
                 Kind::Switch => (super::shell::check(s.name, "yes", !value.is_empty(), html! { b { (s.label) } br; span.faint { (s.help) (more(s.name)) } })),

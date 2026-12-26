@@ -6,6 +6,7 @@
 use super::{
     assets::{self, icon},
     filters::{self, stay},
+    servers::on_card,
     share,
     shell::{self, At, Bar, csrf, page, page_with},
 };
@@ -38,6 +39,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/calendar/look", post(look))
         .route("/calendar/changed", get(changed))
         .route("/calendar/send", get(send).post(sent))
+        .route("/calendar/servers", get(servers))
         .route("/calendar/views", post(save_view))
         .route("/calendar/views/remove", post(remove_view))
         .route("/calendar/start", get(start).post(started))
@@ -250,6 +252,7 @@ async fn show(State(app): State<Arc<App>>, u: User, headers: HeaderMap, RawQuery
     if !overview {
         app.dress(&u, &mut found.cards).await?;
     }
+    let shelved = overview || app.shelve(&u, &mut found.cards, false).await?;
     // Only a whole month with the usual filter can be compared with the last time.
     let counted = q.view == View::Month && !q.own && !q.hidden && !q.left_out && q.find.is_none();
     let tallies = if counted { app.tallies(&u, q.kind, q.month()).await? } else { vec![] };
@@ -281,6 +284,8 @@ async fn show(State(app): State<Arc<App>>, u: User, headers: HeaderMap, RawQuery
         @if q.view != View::Week && !overview { (strip_of(&q, &found)) }
         // Asks now and then whether anything was added or moved since the page was made.
         div hx-get={ (q.at("changed")) "&was=" (found.version) "&written=" (written) } hx-trigger="every 60s" hx-swap="outerHTML" {}
+        // Servers at home can be slow, so the page doesn't wait for them.
+        @if !shelved { div hx-get=(q.at("servers")) hx-trigger="load" hx-swap="none" {} }
         @if q.find.is_some_and(|f| !found.cards.iter().any(|c| c.title == f)) { p.panel { "That title isn't on this calendar." } }
         @if q.left_out { p.panel.row { span.grow { "Showing what your filter leaves out as well." } a.btn.small href=(Q { left_out: false, filter: q.filter.clone(), ..q }.here()) { "Leave it out again" } } }
         @if overview { (month_grid(&q, &found, u.today())) } @else { (days(&u, &q, &found)) (stats(&u, &q, &found, &tallies)) }
@@ -539,6 +544,16 @@ async fn fact(State(app): State<Arc<App>>, u: User, headers: HeaderMap, RawQuery
     Ok(page(&app, &u, &label, At::Calendar, "narrow stack", body))
 }
 
+/// What the servers have of the cards on a page, once they've been asked.
+async fn servers(State(app): State<Arc<App>>, u: User, RawQuery(raw): RawQuery) -> Res<Html> {
+    let mut cards = app.calendar(&u, &Q::read(raw.as_deref().unwrap_or(""), &u).ask()).await?.cards;
+    app.shelve(&u, &mut cards, true).await?;
+    let mut once = BTreeSet::new();
+    cards.retain(|c| once.insert(c.title));
+    // The page was drawn as if nothing was there.
+    Ok(html! { @for c in &cards { @for s in c.servers.iter().filter(|s| s.there != Some(false)) { (on_card(&u, c.title, s, true)) } } })
+}
+
 // ---- Sending a whole month to Sonarr and friends ----
 
 /// What someone is watching that's on this page, and which of their servers could take it.
@@ -719,6 +734,7 @@ pub fn card(u: &User, c: &Card, acts: bool, to: &str) -> Html {
                         @if let Some(d) = s.next { span { "📡 Next: " b.good { (day::date(d)) } } }
                     }
                 }
+                @if acts && !c.servers.is_empty() { div.servers { @for s in &c.servers { (on_card(u, c.title, s, false)) } } }
                 @if !c.links.is_empty() {
                     div.links hx-boost="false" { @for l in &c.links { a href=(l.address) target="_blank" rel="noreferrer" { img src=(assets::url(if l.service == "tmdb" { "tmdb-name.svg" } else if l.service == "trakt" { "trakt-name.svg" } else { "simkl-name.webp" })) alt=(l.service) loading="lazy" height="13"; } } }
                 }

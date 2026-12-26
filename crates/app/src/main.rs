@@ -33,9 +33,11 @@ mod ranker;
 mod ratings;
 mod settings;
 mod shares;
+mod shelves;
 mod sources;
 mod storage;
 mod titles;
+mod version;
 mod watchlist;
 mod web;
 
@@ -96,6 +98,8 @@ pub struct App {
     guesses: SyncMutex<limits::Tries>,
     mailed: SyncMutex<limits::Tries>,
     usage: SyncMutex<HashMap<i64, (i64, u32)>>,
+    /// What people's Sonarr, Radarr and Seerr have.
+    shelves: shelves::Shelves,
     /// The networks offered in the calendar's filter, and when they were counted.
     networks: SyncMutex<(i64, Arc<Vec<String>>)>,
     /// Their logos, and when they were read.
@@ -240,6 +244,7 @@ async fn run() -> Result<(), String> {
         guessing: Default::default(),
         guesses: Default::default(),
         mailed: Default::default(),
+        shelves: Default::default(),
         usage: Default::default(),
         networks: Default::default(),
         logos: Default::default(),
