@@ -39,7 +39,7 @@ Everyone the provider lets in can use the app, so limit access there. If some ca
 
 In Authentik, the provider also needs the grant types *authorization code* and *refresh token*, and the `offline_access` scope.
 
-New people get their user name from `preferred_username`, changed a little when it's taken or has unusual characters in it, and are called what `name` says. If people sign up at the provider through Discord, it can also send `discord_username`, which administrators see on that person's page, and `picture`, an address at `cdn.discordapp.com` that is copied once as their first profile picture.
+New people get their user name from `preferred_username`, changed a little when it's taken or has unusual characters in it, and are called what `name` says. If people sign up at the provider through Discord, it can also send `discord_username`, which administrators see on that person's page, and `picture`, an address at `cdn.discordapp.com` that is copied once as their first profile picture. They can fetch it again from their account page.
 
 **Without one.** People sign in with passkeys, and administrators make links to invite others.
 

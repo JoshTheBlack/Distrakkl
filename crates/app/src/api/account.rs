@@ -34,6 +34,7 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(passkeys))
         .routes(routes!(remove_passkey, rename_passkey))
         .routes(routes!(picture_from))
+        .routes(routes!(picture_from_discord))
         .routes(routes!(set_email))
         .routes(routes!(send_letter))
         .routes(routes!(news))
@@ -262,6 +263,13 @@ async fn rename_passkey(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(i
 #[utoipa::path(post, path = "/api/v1/me/picture/{service}", tag = "Account", params(("service" = Service, Path)), responses((status = 204)))]
 async fn picture_from(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(s): Path<Service>) -> Done {
     app.picture_from(&u, s).await?;
+    DONE
+}
+
+/// Use the picture you had at Discord when you last signed in, if the sign-in provider named it.
+#[utoipa::path(post, path = "/api/v1/me/picture/discord", tag = "Account", responses((status = 204)))]
+async fn picture_from_discord(State(app): State<Arc<App>>, KeyUser(u): KeyUser) -> Done {
+    app.picture_from_discord(&u).await?;
     DONE
 }
 

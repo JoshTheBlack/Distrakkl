@@ -109,7 +109,7 @@ pub const TABLES: &[Table] = &[
     .unique(&["hash"])
     .index(&["person"]),
     // A person's own Trakt, Simkl, Sonarr and so on. `secret` is encrypted. For Discord there is only
-    // the name the sign-in provider passed on.
+    // the name and the address of the picture that the sign-in provider passed on.
     table(
         "link",
         "person, service",

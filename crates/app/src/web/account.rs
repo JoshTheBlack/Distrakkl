@@ -33,6 +33,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/account/keys", post(make_key))
         .route("/account/keys/remove", post(remove_key))
         .route("/account/picture/from", post(picture_from))
+        .route("/account/picture/discord", post(picture_from_discord))
         .route("/account/passkeys/rename", post(rename_passkey))
         .route("/account/passkeys/remove", post(remove_passkey))
         .route("/account/email", post(offer_email))
@@ -92,6 +93,7 @@ async fn show(State(app): State<Arc<App>>, u: User, Query(t): Query<Tab>) -> Res
     let keys = app.keys(&u).await?;
     let passkeys = if app.oidc().is_none() { app.passkeys(&u).await? } else { vec![] };
     let linked: Vec<_> = app.links(u.id).await?.into_iter().filter(|l| l.linked && l.service != Service::Tmdb).collect();
+    let at_discord = app.discord_picture_of(&u).await?.is_some();
     let email = app.own_email(&u).await?;
     let page_there = if tab == "sign-in" { app.account_page(&u).await? } else { None };
     let body = html! {
@@ -224,6 +226,7 @@ async fn show(State(app): State<Arc<App>>, u: User, Query(t): Query<Tab>) -> Res
                 }
                 div.row {
                     @for l in &linked { (act(&u, "/account/picture/from", &[("service", l.service.name())], "small", &format!("Use my {} picture", l.service.label()))) }
+                    @if at_discord { (act(&u, "/account/picture/discord", &[], "small", "Use my Discord picture")) }
                     @if u.picture.is_some() { (act(&u, "/account/picture/remove", &[], "small", "Remove picture")) }
                 }
             }
@@ -323,6 +326,11 @@ async fn picture(State(app): State<Arc<App>>, u: User, headers: HeaderMap, form:
 
 async fn picture_from(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
     app.picture_from(&p.user, service(p.form.get("service"))?).await?;
+    Ok(p.done())
+}
+
+async fn picture_from_discord(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
+    app.picture_from_discord(&p.user).await?;
     Ok(p.done())
 }
 

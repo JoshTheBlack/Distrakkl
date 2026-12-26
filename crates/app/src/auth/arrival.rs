@@ -1,7 +1,9 @@
-//! What a new person starts with: a user name nobody else has, and a picture if the provider names one.
+//! What a new person starts with: a user name nobody else has, and a picture if the provider names
+//! one. Also what is kept of their Discord account.
 
 use crate::{
     App,
+    auth::User,
     error::{Fail, Res},
     net, pictures,
 };
@@ -53,7 +55,7 @@ pub(super) fn discord_picture(address: &str) -> Option<Url> {
 }
 
 impl App {
-    /// Gives a new person the picture their claims name. Signing in goes on whatever comes of it.
+    /// Gives someone without a picture the one their claims name. Signing in goes on whatever comes of it.
     pub(super) async fn welcome_picture(self: &Arc<Self>, person: i64, url: Url) {
         let app = self.clone();
         let work = tokio::spawn(async move {
@@ -64,11 +66,22 @@ impl App {
         let _ = tokio::time::timeout(PATIENCE, work).await;
     }
 
-    async fn fetch_picture(&self, person: i64, url: Url) -> Res<()> {
-        let failed = |e: String| Fail::new(502, "A new person's picture couldn't be fetched.").detail(e);
+    async fn get_from_discord(&self, url: Url) -> Res<Vec<u8>> {
+        // Discord takes a picture away once its owner has another, and only signing in tells the new address.
+        let failed = |e: String| {
+            Fail::new(424, "Discord doesn't have that picture any more, or isn't answering. Sign out, sign in with Discord, and try again.")
+                .detail(e)
+        };
         let r = self.net.trusted().get(url).send().await.and_then(|r| r.error_for_status());
         let r = r.map_err(|e| failed(e.without_url().to_string()))?;
-        let name = self.store_picture(net::read(r, pictures::MOST).await.map_err(failed)?).await?;
+        net::read(r, pictures::MOST).await.map_err(failed)
+    }
+
+    async fn fetch_picture(&self, person: i64, url: Url) -> Res<()> {
+        if self.db.count("SELECT COUNT(*) FROM person WHERE id = ? AND picture IS NULL", &vals![person]).await? == 0 {
+            return Ok(());
+        }
+        let name = self.store_picture(self.get_from_discord(url).await?).await?;
         // They may have chosen one themselves meanwhile, and that one stays.
         let sql = "UPDATE person SET picture = ? WHERE id = ? AND picture IS NULL";
         if self.db.run(Stmt::new(sql, vals![&name, person])).await? == 0 {
@@ -77,11 +90,25 @@ impl App {
         Ok(())
     }
 
-    /// Keeps someone's name at Discord as the provider gives it, for administrators to see. It is
-    /// never used to tell who somebody is.
-    pub(super) fn discord_name(&self, person: i64, name: Option<&str>) -> Vec<Stmt> {
+    /// The address of someone's picture at Discord, as it was when they last signed in.
+    pub async fn discord_picture_of(&self, u: &User) -> Res<Option<String>> {
+        let sql = "SELECT remote FROM link WHERE person = ? AND service = 'discord'";
+        Ok(self.db.row(sql, &vals![u.id]).await?.map(|r| r.text(0).to_string()).filter(|a| discord_picture(a).is_some()))
+    }
+
+    /// Takes over someone's picture from Discord, in place of the one they have.
+    pub async fn picture_from_discord(&self, u: &User) -> Res<()> {
+        let url = self.discord_picture_of(u).await?.as_deref().and_then(discord_picture);
+        let url =
+            url.ok_or_else(|| Fail::bad("The sign-in provider didn't name a Discord picture of yours. You can upload one instead."))?;
+        self.set_picture(u, self.get_from_discord(url).await?).await
+    }
+
+    /// Keeps someone's name at Discord as the provider gives it, for administrators to see, and
+    /// where their picture is. Neither is ever used to tell who somebody is.
+    pub(super) fn keep_discord(&self, person: i64, name: Option<&str>, picture: Option<&str>) -> Vec<Stmt> {
         let columns = ["person", "service", "remote", "name", "secret", "expires", "progress", "synced", "lists"];
-        let row = name.map(|n| vals![person, "discord", "", n, "", 0, "{}", 0, 0].to_vec());
+        let row = name.map(|n| vals![person, "discord", picture.unwrap_or_default(), n, "", 0, "{}", 0, 0].to_vec());
         self.db.upserts("link", &columns[..2], &columns, row.into_iter().collect())
     }
 }

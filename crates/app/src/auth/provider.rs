@@ -388,7 +388,9 @@ impl App {
             }
         };
         self.record(&who.name, if person.is_some() { "Linked their account to the sign-in provider" } else { "Joined" }).await;
-        if let (None, Some(url)) = (person, who.picture.as_deref().and_then(discord_picture)) {
+        // An account from before the move only gets one from somebody who came by way of Discord.
+        let wanted = person.is_none() || who.discord.is_some();
+        if let Some(url) = who.picture.as_deref().and_then(discord_picture).filter(|_| wanted) {
             self.welcome_picture(id, url).await;
         }
         let session = self.start_session(id, &who.sid, &who.tokens).await?;
@@ -420,7 +422,7 @@ impl App {
         ));
         // Many providers never say an address was checked, and this only shortens a list.
         steps.extend(who.said.as_deref().map(crate::invite::arrived));
-        steps.extend(self.discord_name(id, who.discord.as_deref()));
+        steps.extend(self.keep_discord(id, who.discord.as_deref(), who.picture.as_deref()));
         Ok((id, steps))
     }
 
@@ -560,7 +562,7 @@ pub async fn callback(State(app): State<Arc<App>>, Query(q): Query<Callback>, he
         said: email.clone(),
         email: email.filter(|_| verified),
         discord: claims["discord_username"].as_str().map(|d| tidy(d, 100)).filter(|d| !d.is_empty()),
-        picture: claims["picture"].as_str().filter(|p| p.len() < 500 && discord_picture(p).is_some()).map(String::from),
+        picture: claims["picture"].as_str().filter(|p| p.len() <= 191 && discord_picture(p).is_some()).map(String::from),
         admin: App::admin_by_group(&o, &claims).unwrap_or(false),
         sid,
         tokens: Tokens { access: reply.access_token, refresh: reply.refresh_token, id: id_token },
@@ -586,7 +588,7 @@ pub async fn callback(State(app): State<Arc<App>>, Query(q): Query<Callback>, he
             changes.push(Stmt::new("UPDATE person SET admin = ? WHERE id = ?", vals![admin, r.int(0)]));
         }
         // Their name and picture here stay as they are, whatever they're called there by now.
-        changes.extend(app.discord_name(r.int(0), who.discord.as_deref()));
+        changes.extend(app.keep_discord(r.int(0), who.discord.as_deref(), who.picture.as_deref()));
         app.db.batch(&changes).await?;
         let session = app.start_session(r.int(0), &who.sid, &who.tokens).await?;
         app.record(r.text(2), "Signed in").await;

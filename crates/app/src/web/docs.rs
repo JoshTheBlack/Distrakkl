@@ -169,6 +169,7 @@ mod tests {
         ("/account/passkeys/remove", &["delete /passkeys/{id}"]),
         ("/account/passkeys/rename", &["patch /passkeys/{id}"]),
         ("/account/picture/from", &["post /me/picture/{service}"]),
+        ("/account/picture/discord", &["post /me/picture/discord"]),
         ("/account/email", &["put /me/email"]),
         ("/account/letters", &["patch /me/settings", "post /me/emails/{kind}"]),
         ("/account/sessions/end", &["delete /sessions"]),
