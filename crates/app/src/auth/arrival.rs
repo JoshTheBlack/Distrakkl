@@ -96,12 +96,21 @@ impl App {
         Ok(self.db.row(sql, &vals![u.id]).await?.map(|r| r.text(0).to_string()).filter(|a| discord_picture(a).is_some()))
     }
 
-    /// Takes over someone's picture from Discord, in place of the one they have.
-    pub async fn picture_from_discord(&self, u: &User) -> Res<()> {
+    async fn picture_at_discord(&self, u: &User) -> Res<Vec<u8>> {
         let url = self.discord_picture_of(u).await?.as_deref().and_then(discord_picture);
         let url =
             url.ok_or_else(|| Fail::bad("The sign-in provider didn't name a Discord picture of yours. You can upload one instead."))?;
-        self.set_picture(u, self.get_from_discord(url).await?).await
+        self.get_from_discord(url).await
+    }
+
+    /// What `picture_from_discord` would take over, to look at first.
+    pub async fn preview_from_discord(&self, u: &User) -> Res<Vec<u8>> {
+        self.draw_picture(self.picture_at_discord(u).await?).await
+    }
+
+    /// Takes over someone's picture from Discord, in place of the one they have.
+    pub async fn picture_from_discord(&self, u: &User) -> Res<()> {
+        self.set_picture(u, self.picture_at_discord(u).await?).await
     }
 
     /// Keeps someone's name at Discord as the provider gives it, for administrators to see, and

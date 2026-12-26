@@ -630,12 +630,17 @@ impl App {
 
     // ---- Pictures ----
 
-    /// Draws a picture again at the right size and keeps it. Returns its name.
-    pub async fn store_picture(&self, body: Vec<u8>) -> Res<String> {
+    /// Draws a picture again at the right size, as WebP.
+    pub async fn draw_picture(&self, body: Vec<u8>) -> Res<Vec<u8>> {
         let _turn = self.drawing.lock().await;
-        let small = tokio::task::spawn_blocking(move || crate::pictures::avatar(&body))
+        tokio::task::spawn_blocking(move || crate::pictures::avatar(&body))
             .await
-            .map_err(|e| Fail::new(500, "The picture couldn't be read.").detail(e))??;
+            .map_err(|e| Fail::new(500, "The picture couldn't be read.").detail(e))?
+    }
+
+    /// Draws a picture again and keeps it. Returns its name.
+    pub async fn store_picture(&self, body: Vec<u8>) -> Res<String> {
+        let small = self.draw_picture(body).await?;
         // A new name each time, so that browsers can keep each picture for good.
         let name = format!("{}.webp", token()[..24].replace(['-', '_'], "x"));
         self.files.put(&name, small).await?;

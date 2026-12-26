@@ -16,7 +16,8 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, State},
-    http::HeaderMap,
+    http::{HeaderMap, header},
+    response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
@@ -33,8 +34,8 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(remove_key))
         .routes(routes!(passkeys))
         .routes(routes!(remove_passkey, rename_passkey))
-        .routes(routes!(picture_from))
-        .routes(routes!(picture_from_discord))
+        .routes(routes!(picture_from, preview_from))
+        .routes(routes!(picture_from_discord, preview_from_discord))
         .routes(routes!(set_email))
         .routes(routes!(send_letter))
         .routes(routes!(news))
@@ -264,6 +265,18 @@ async fn rename_passkey(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(i
 async fn picture_from(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(s): Path<Service>) -> Done {
     app.picture_from(&u, s).await?;
     DONE
+}
+
+/// The picture you have at a linked service, before you use it.
+#[utoipa::path(get, path = "/api/v1/me/picture/{service}", tag = "Account", params(("service" = Service, Path)), responses((status = 200, body = Vec<u8>, content_type = "image/webp")))]
+async fn preview_from(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(s): Path<Service>) -> Result<Response, ApiFail> {
+    Ok(([(header::CONTENT_TYPE, "image/webp")], app.preview_from(&u, s).await?).into_response())
+}
+
+/// The picture you had at Discord when you last signed in, before you use it.
+#[utoipa::path(get, path = "/api/v1/me/picture/discord", tag = "Account", responses((status = 200, body = Vec<u8>, content_type = "image/webp")))]
+async fn preview_from_discord(State(app): State<Arc<App>>, KeyUser(u): KeyUser) -> Result<Response, ApiFail> {
+    Ok(([(header::CONTENT_TYPE, "image/webp")], app.preview_from_discord(&u).await?).into_response())
 }
 
 /// Use the picture you had at Discord when you last signed in, if the sign-in provider named it.

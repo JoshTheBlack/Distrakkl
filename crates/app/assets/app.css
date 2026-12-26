@@ -45,6 +45,7 @@ td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .unread::after { content: ""; position: absolute; top: 0; right: 0; width: 9px; height: 9px; border-radius: 50%; background: var(--gold); }
 .news ul { padding-left: 1.2em; list-style: disc; }
 .avatar { width: 30px; height: 30px; border-radius: 50%; object-fit: cover; background: var(--raised); display: grid; place-items: center; color: var(--gold); font-weight: 700; }
+.faces .avatar { width: 64px; height: 64px; font-size: 1.6rem; }
 main { padding: 20px 3vw 60px; max-width: 1700px; margin: auto; }
 main.narrow { max-width: 760px; } main.mid { max-width: 1080px; }
 .banner { background: #5a1420; padding: 6px 3vw; font-size: .88rem; display: flex; gap: 12px; align-items: center; }

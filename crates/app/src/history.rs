@@ -134,13 +134,8 @@ impl App {
         let _turn = turn.lock().await;
         let started = now();
         let mut read = self.read_service(person, service).await;
-        if read.as_ref().is_err_and(|f| f.status == 424) {
-            // Services end a login before its time now and then, such as when another app renewed
-            // it. Renewing says for certain whether it still counts.
-            let sql = "UPDATE link SET expires = 0 WHERE person = ? AND service = ? AND secret <> '' AND expires > 0";
-            if self.db.run(Stmt::new(sql, vals![person, service.name()])).await.is_ok_and(|n| n > 0) {
-                read = self.read_service(person, service).await;
-            }
+        if read.as_ref().is_err_and(|f| f.status == 424) && self.doubt_login(person, service).await {
+            read = self.read_service(person, service).await;
         }
         let seconds = now() - started;
         let said = match read {

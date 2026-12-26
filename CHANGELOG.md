@@ -7,7 +7,7 @@ Distrakkl has been rewritten from the ground up. Your shows, history, rankings, 
 ### Signing in
 - **No more passwords.** You sign in with a passkey, or through your own sign-in provider if your administrator has set one up. An old password works once, to set up the new way. Administrators can switch to a provider and back under Admin, Signing in. If a device can't make a passkey, a one-time link can sign you in without one. An administrator can also connect someone's account at the provider by hand. Your account page links to your own page at the provider, where you look after your passkeys.
 - **Invitations** are made from inside the app, which lists who hasn't joined yet, sends an invitation again or cancels it.
-- **Signing up through Discord,** if your sign-in provider offers it. You start with your nickname and picture from there, and can change both, or fetch your current Discord picture later from your account page. The sign-in page can say who may sign up and who needs an invitation.
+- **Signing up through Discord,** if your sign-in provider offers it. You start with your nickname and picture from there, and can change both, or fetch your current Discord picture later from your account page, which shows the pictures you have at Discord, Trakt and Simkl. The sign-in page can say who may sign up and who needs an invitation.
 
 ### Calendar
 - **Filter by anything:** genre, language, country, network, age rating, status, kind of show, rating, keyword and service. The filters open beside the calendar, which changes as you press + or −, and say how many titles each choice hides. Every press is kept, and Undo takes it back.

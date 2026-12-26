@@ -10,7 +10,7 @@ use crate::{
     error::{Fail, Res},
     letters::Letter,
     libraries::{AVAILABLE, Kind, Server},
-    links::Service,
+    links::{Link, Service},
 };
 use axum::{
     Router,
@@ -19,6 +19,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use distrakkl_rules::{day, text::number};
 use maud::{Html, html};
 use serde::Deserialize;
@@ -33,6 +34,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/account/keys", post(make_key))
         .route("/account/keys/remove", post(remove_key))
         .route("/account/picture/from", post(picture_from))
+        .route("/account/picture/at/{place}", get(preview))
         .route("/account/picture/discord", post(picture_from_discord))
         .route("/account/passkeys/rename", post(rename_passkey))
         .route("/account/passkeys/remove", post(remove_passkey))
@@ -221,19 +223,66 @@ async fn show(State(app): State<Arc<App>>, u: User, Query(t): Query<Tab>) -> Res
                 form.stack method="post" action="/account/picture" enctype="multipart/form-data" {
                     (csrf(&u))
                     label { "Picture" input type="file" name="picture" accept="image/png,image/jpeg,image/webp" required; }
-                    div.row { (shell::avatar(u.picture.as_deref(), &u.name)) button { "Upload" } }
+                    div.row.faces { (shell::avatar(u.picture.as_deref(), &u.name)) button { "Upload" } }
                     p.faint { "Also shown on ranking pictures you export." }
                 }
-                div.row {
-                    @for l in &linked { (act(&u, "/account/picture/from", &[("service", l.service.name())], "small", &format!("Use my {} picture", l.service.label()))) }
-                    @if at_discord { (act(&u, "/account/picture/discord", &[], "small", "Use my Discord picture")) }
-                    @if u.picture.is_some() { (act(&u, "/account/picture/remove", &[], "small", "Remove picture")) }
+                @if u.picture.is_some() { (act(&u, "/account/picture/remove", &[], "small", "Remove picture")) }
+                // Asking the services takes a moment, so each picture arrives after the page.
+                @for l in &linked {
+                    @if l.broken { (link_again(l)) }
+                    @else { div hx-get={ "/account/picture/at/" (l.service.name()) } hx-trigger="load" hx-swap="outerHTML" { (use_picture(&u, Some(l.service), None)) } }
                 }
+                @if at_discord { div hx-get="/account/picture/at/discord" hx-trigger="load" hx-swap="outerHTML" { (use_picture(&u, None, None)) } }
             }
             }
         }
     };
     Ok(page(&app, &u, "Your account", At::Account, "narrow stack", body))
+}
+
+/// A picture somewhere else, once it is here, and the button that takes it over. No service means Discord.
+fn use_picture(u: &User, from: Option<Service>, picture: Option<&[u8]>) -> Html {
+    let label = from.map_or("Discord", Service::label);
+    html! {
+        div.row.faces {
+            @match picture {
+                Some(p) => img.avatar src={ "data:image/webp;base64," (STANDARD.encode(p)) } alt={ "Your picture at " (label) };,
+                None => span.avatar aria-hidden="true" {},
+            }
+            @let text = format!("Use my {label} picture");
+            @match from {
+                Some(s) => (act(u, "/account/picture/from", &[("service", s.name())], "small", &text)),
+                None => (act(u, "/account/picture/discord", &[], "small", &text)),
+            }
+        }
+    }
+}
+
+/// Says that a link has no login that works, with the way to repair it.
+fn link_again(l: &Link) -> Html {
+    let lists = if l.watchlist { "&lists=yes" } else { "" };
+    html! {
+        p.bad { (l.service.label()) " no longer accepts this login. Link it again to carry on." }
+        p { a.btn.main href={ "/account/links/start?service=" (l.service.name()) (lists) } { "Link " (l.service.label()) " again" } }
+    }
+}
+
+/// Someone's picture at a service, or else why it isn't there to use.
+async fn preview(State(app): State<Arc<App>>, u: User, Path(place): Path<String>) -> Res<Html> {
+    let from = if place == "discord" { None } else { Some(service(&place)?) };
+    let got = match from {
+        Some(s) => app.preview_from(&u, s).await,
+        None => app.preview_from_discord(&u).await,
+    };
+    let f = match got {
+        Ok(p) => return Ok(use_picture(&u, from, Some(&p))),
+        Err(f) => f,
+    };
+    f.log();
+    // Asking may be what showed that the login has ended.
+    let links = app.links(u.id).await?;
+    let broken = links.iter().find(|l| Some(l.service) == from && l.linked && l.broken);
+    Ok(broken.map_or_else(|| html! { p.faint { (f.message) } }, link_again))
 }
 
 /// Which page led to one that several do, so that it can lead back there.
@@ -445,7 +494,7 @@ async fn links(State(app): State<Arc<App>>, u: User, Query(f): Query<From>) -> R
                         @else { "Your history is read when you open Distrakt." }
                     }
                     @if let Some(says) = &l.reading { p role="status" { @if l.busy { span.spin aria-hidden="true" {} " " (says) "…" } @else { (says) } } }
-                    @if l.broken { p.bad { (l.service.label()) " no longer accepts this login. Link it again to carry on." } a.btn.main href={ "/account/links/start?service=" (l.service.name()) (if l.watchlist { "&lists=yes" } else { "" }) } { "Link again" } }
+                    @if l.broken { (link_again(l)) }
                     @if l.watchlist {
                         p {
                             "What you mark as watching is added to your " (l.service.label()) " watchlist, usually within five minutes."

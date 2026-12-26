@@ -77,7 +77,7 @@ pub struct Link {
     pub linked: bool,
     /// The account's name there.
     pub name: String,
-    /// The service refused the login, so the account has to be linked again.
+    /// There is no login that works any more, so the account has to be linked again.
     pub broken: bool,
     /// When your history was last read, or 0 if it hasn't been yet.
     pub read: i64,
@@ -162,7 +162,7 @@ impl App {
                     offered: self.offers(service),
                     linked: r.is_some(),
                     name: r.map_or(String::new(), |r| r.text(1).into()),
-                    broken: r.is_some_and(|r| r.text(2).is_empty()),
+                    broken: r.is_some_and(|r| self.vault.open(&purpose(person, service), r.text(2)).is_none()),
                     read: r.map_or(0, |r| r.int(3)),
                     plays: counts.iter().find(|c| c.text(0) == service.name()).map_or(0, |c| c.int(1)),
                     watchlist: r.is_some_and(|r| r.flag(4)),
@@ -311,21 +311,43 @@ impl App {
         Ok((id, name))
     }
 
-    /// Takes over someone's picture from a service they've linked.
-    pub async fn picture_from(&self, u: &User, service: Service) -> Res<()> {
+    /// Someone's picture at a service they've linked, as it is there now.
+    async fn picture_at(&self, u: &User, service: Service) -> Res<Vec<u8>> {
         if self.cfg.rehearsal {
             return Err(Fail::bad("Linked accounts aren't used on a rehearsal copy."));
         }
         if service == Service::Tmdb {
             return Err(Fail::bad("TMDB doesn't share pictures."));
         }
-        let v = self.about_account(service, &self.login_for(u.id, service).await?).await?;
+        let mut v = self.about_account(service, &self.login_for(u.id, service).await?).await;
+        if v.as_ref().is_err_and(|f| f.status == 424) && self.doubt_login(u.id, service).await {
+            v = self.about_account(service, &self.login_for(u.id, service).await?).await;
+        }
+        let v = v?;
         let at = if service == Service::Trakt { &v["user"]["images"]["avatar"]["full"] } else { &v["user"]["avatar"] };
         let none = || Fail::bad(format!("{} has no picture of yours that can be used here. You can upload one instead.", service.label()));
         let url = own_picture(service, &s(at)).ok_or_else(none)?;
-        let r = self.net.trusted().get(url).send().await.map_err(|e| none().detail(e.without_url()))?;
-        let body = net::read(r, pictures::MOST).await.map_err(|e| none().detail(e))?;
-        self.set_picture(u, body).await
+        let r = self.net.trusted().get(url).send().await.and_then(|r| r.error_for_status());
+        let r = r.map_err(|e| none().detail(e.without_url()))?;
+        net::read(r, pictures::MOST).await.map_err(|e| none().detail(e))
+    }
+
+    /// What `picture_from` would take over, to look at first.
+    pub async fn preview_from(&self, u: &User, service: Service) -> Res<Vec<u8>> {
+        self.draw_picture(self.picture_at(u, service).await?).await
+    }
+
+    /// Takes over someone's picture from a service they've linked.
+    pub async fn picture_from(&self, u: &User, service: Service) -> Res<()> {
+        self.set_picture(u, self.picture_at(u, service).await?).await
+    }
+
+    /// Has a login renewed at its next use, after the service refused it. Services end one before
+    /// its time now and then, such as when another app renewed it, and renewing says for certain
+    /// whether it still counts. False if that was done already.
+    pub async fn doubt_login(&self, person: i64, service: Service) -> bool {
+        let sql = "UPDATE link SET expires = 0 WHERE person = ? AND service = ? AND secret <> '' AND expires > 0";
+        self.db.run(Stmt::new(sql, vals![person, service.name()])).await.is_ok_and(|n| n > 0)
     }
 
     /// A login that works right now, renewed first if it is about to end.
@@ -337,7 +359,10 @@ impl App {
         let r = self.db.row(sql, &vals![person, service.name()]).await?.ok_or_else(|| Fail::bad("That account isn't linked."))?;
         let old = r.text(0);
         let t: Option<Tokens> = self.vault.open(&purpose(person, service), old).and_then(|t| serde_json::from_str(&t).ok());
-        let Some(t) = t else { return Err(Fail::new(424, format!("Link your {} account again.", service.label()))) };
+        let Some(t) = t else {
+            let why = format!("{} no longer accepts this login. Link it again under Your account, Connections.", service.label());
+            return Err(Fail::new(424, why));
+        };
         if r.int(1) > now() + 300 {
             return Ok(t.access);
         }
