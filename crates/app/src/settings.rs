@@ -106,6 +106,13 @@ pub const SETTINGS: &[Setting] = &[
         "People's own page at the provider",
         "Where they look after their passkeys and name, linked from their account page. With Authentik set up under Invitations, leave it empty to use the page there.",
     ),
+    s(
+        "signin",
+        "sign_in_note",
+        Kind::Text,
+        "Words on the sign-in page",
+        "Tells visitors who can get in and how, such as: Members of our club can sign up themselves. Everyone else needs an invitation.",
+    ),
     s("invites", "invite_provider", Kind::Text, "Provider", "Those that can make invitations for an app."),
     s("invites", "invite_url", Kind::Address, "Its address", "The one people open, such as https://login.example.com."),
     s(
@@ -350,11 +357,17 @@ impl App {
     pub fn is_fixed(&self, s: &Setting) -> bool {
         match s.page {
             _ if s.name == "account_url" => self.cfg.account_url.is_some(),
+            _ if s.name == "sign_in_note" => self.cfg.sign_in_note.is_some(),
             "signin" => self.cfg.oidc.is_some(),
             "invites" => self.cfg.invites.is_some(),
             "email" => self.cfg.mail.is_some(),
             _ => false,
         }
+    }
+
+    /// What the sign-in page says about who can get in.
+    pub fn sign_in_note(&self) -> Option<String> {
+        self.cfg.sign_in_note.clone().or_else(|| self.setting("sign_in_note"))
     }
 
     /// What a setting is in effect.
@@ -365,6 +378,7 @@ impl App {
         let (o, i, m) = (self.cfg.oidc.as_ref(), self.cfg.invites.as_ref(), self.cfg.mail.as_ref());
         match s.name {
             "account_url" => self.cfg.account_url.clone(),
+            "sign_in_note" => self.cfg.sign_in_note.clone(),
             "oidc_issuer" => o.map(|o| o.issuer.clone()),
             "oidc_client_id" => o.map(|o| o.client_id.clone()),
             "oidc_client_secret" => o.and_then(|o| o.client_secret.clone()),

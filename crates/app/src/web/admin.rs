@@ -220,6 +220,7 @@ async fn person(State(app): State<Arc<App>>, Admin(u): Admin, Path(id): Path<i64
         div.cols {
             section.panel.stack {
                 h2 { "About them" }
+                p { "User name " b { (p.handle) } @if let Some(d) = &p.discord { ", at Discord " b { (d) } } }
                 p.dim { "Joined " (when(&u, p.joined)) ". Last here " (ago(p.last_seen)) "." }
                 form.stack method="post" action=(to) {
                     (csrf(&u))

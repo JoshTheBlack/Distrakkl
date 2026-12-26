@@ -5,6 +5,7 @@
 //! passkeys kept by this app. The two never work side by side: otherwise someone removed at the
 //! provider could come back in with an old passkey.
 
+mod arrival;
 mod doors;
 mod provider;
 mod requests;
@@ -342,9 +343,7 @@ impl App {
         let id = ids::next();
         let name = people::tidy(name, 100);
         let name = if name.is_empty() { "New person".into() } else { name };
-        let base: String = if handle.trim().is_empty() { &name } else { handle }.trim().to_lowercase().chars().take(80).collect();
-        let taken = self.db.count("SELECT COUNT(*) FROM person WHERE handle = ?", &vals![&base]).await? > 0;
-        let handle = if taken { format!("{base}-{}", id % 100_000) } else { base };
+        let handle = arrival::free_handle(&self.db, arrival::handle_from(handle, &name), id).await?;
         let usual = self.setting("zone");
         let zone = if jiff::tz::TimeZone::get(zone).is_ok() { zone } else { usual.as_deref().unwrap_or("UTC") };
         let prefs = serde_json::to_string(&Prefs::fresh()).unwrap_or_default();

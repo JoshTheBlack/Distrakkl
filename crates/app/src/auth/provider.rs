@@ -1,8 +1,8 @@
 //! Signing in with an OpenID Connect provider, and hearing from it whether someone is still welcome.
 
 use super::{
-    Cookie, KEY_ENDED_LIMIT, KEY_OWNER_LIMIT, Next, Posted, Ticket, User, cookie, login_failed, requests::Fields, requests::from_here,
-    safe_next,
+    Cookie, KEY_ENDED_LIMIT, KEY_OWNER_LIMIT, Next, Posted, Ticket, User, arrival::discord_picture, cookie, login_failed, requests::Fields,
+    requests::from_here, safe_next,
 };
 use crate::{
     App,
@@ -10,6 +10,7 @@ use crate::{
     crypto::{self, hash, same, token},
     error::{Fail, Res},
     ids::now,
+    people::tidy,
     web::shell,
 };
 use axum::{
@@ -81,6 +82,12 @@ pub(super) struct Newcomer {
     /// The address as the provider passed it on, which is no proof of anything.
     #[serde(default)]
     said: Option<String>,
+    /// Their name at Discord, if they came by way of that.
+    #[serde(default)]
+    discord: Option<String>,
+    /// The address of a picture to start with.
+    #[serde(default)]
+    picture: Option<String>,
     admin: bool,
     sid: String,
     tokens: Tokens,
@@ -369,7 +376,27 @@ impl App {
     }
 
     /// Ties a provider's account to a person here, making the person if there isn't one yet.
-    pub(super) async fn settle(&self, who: Newcomer, person: Option<i64>, admin: bool, ticket: Option<&str>) -> Res<Response> {
+    pub(super) async fn settle(self: &Arc<Self>, who: Newcomer, person: Option<i64>, admin: bool, ticket: Option<&str>) -> Res<Response> {
+        let mut tries = 0;
+        let id = loop {
+            let (id, steps) = self.settling(&who, person, admin, ticket).await?;
+            match self.db.batch(&steps).await {
+                Ok(_) => break id,
+                // Someone else may have taken the same user name a moment ago. Nothing was written, so it can be done over.
+                Err(_) if person.is_none() && tries < 2 => tries += 1,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        self.record(&who.name, if person.is_some() { "Linked their account to the sign-in provider" } else { "Joined" }).await;
+        if let (None, Some(url)) = (person, who.picture.as_deref().and_then(discord_picture)) {
+            self.welcome_picture(id, url).await;
+        }
+        let session = self.start_session(id, &who.sid, &who.tokens).await?;
+        go(&who.next, [session, self.set_cookie(self.login_cookie(), "", 0)])
+    }
+
+    /// The number of the person an account is tied to, and the statements that do it.
+    async fn settling(&self, who: &Newcomer, person: Option<i64>, admin: bool, ticket: Option<&str>) -> Res<(i64, Vec<Stmt>)> {
         let mut steps: Vec<Stmt> = ticket.map(Self::use_ticket).into_iter().collect();
         let id = match person {
             Some(id) => {
@@ -393,10 +420,8 @@ impl App {
         ));
         // Many providers never say an address was checked, and this only shortens a list.
         steps.extend(who.said.as_deref().map(crate::invite::arrived));
-        self.db.batch(&steps).await?;
-        self.record(&who.name, if person.is_some() { "Linked their account to the sign-in provider" } else { "Joined" }).await;
-        let session = self.start_session(id, &who.sid, &who.tokens).await?;
-        go(&who.next, [session, self.set_cookie(self.login_cookie(), "", 0)])
+        steps.extend(self.discord_name(id, who.discord.as_deref()));
+        Ok((id, steps))
     }
 
     pub(super) async fn newcomer(&self, headers: &HeaderMap) -> Res<(String, Newcomer)> {
@@ -534,6 +559,8 @@ pub async fn callback(State(app): State<Arc<App>>, Query(q): Query<Callback>, he
         handle,
         said: email.clone(),
         email: email.filter(|_| verified),
+        discord: claims["discord_username"].as_str().map(|d| tidy(d, 100)).filter(|d| !d.is_empty()),
+        picture: claims["picture"].as_str().filter(|p| p.len() < 500 && discord_picture(p).is_some()).map(String::from),
         admin: App::admin_by_group(&o, &claims).unwrap_or(false),
         sid,
         tokens: Tokens { access: reply.access_token, refresh: reply.refresh_token, id: id_token },
@@ -558,6 +585,8 @@ pub async fn callback(State(app): State<Arc<App>>, Query(q): Query<Callback>, he
         if let Some(admin) = App::admin_by_group(&o, &claims) {
             changes.push(Stmt::new("UPDATE person SET admin = ? WHERE id = ?", vals![admin, r.int(0)]));
         }
+        // Their name and picture here stay as they are, whatever they're called there by now.
+        changes.extend(app.discord_name(r.int(0), who.discord.as_deref()));
         app.db.batch(&changes).await?;
         let session = app.start_session(r.int(0), &who.sid, &who.tokens).await?;
         app.record(r.text(2), "Signed in").await;

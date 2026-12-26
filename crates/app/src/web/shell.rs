@@ -263,13 +263,14 @@ pub fn text(s: &str) -> Html {
     html! { (s) }
 }
 
-pub fn login(next: &str, provider: bool, old: bool) -> Html {
+pub fn login(next: &str, provider: bool, old: bool, note: Option<&str>) -> Html {
     outside(
         "Sign in",
         html! {
             h1 { "Sign in" }
             @if provider {
                 p { a.btn.main href={ "/auth/start?next=" (crate::auth::encode(next)) } { "Sign in" } }
+                @if let Some(n) = note { p { (n) } }
                 @if old { p.dim { "Had an account before the move to this version? Sign in here too: you'll be asked for your old name and password once, and then never again." } }
             } @else {
                 p { button.main data-passkey="get" data-next=(next) { "Sign in with a passkey" } }
@@ -285,6 +286,7 @@ pub fn login(next: &str, provider: bool, old: bool) -> Html {
                         }
                     }
                 }
+                @if let Some(n) = note { p { (n) } }
                 p.faint { "New here, or lost your passkey? Ask an administrator for a one-time link." }
             }
         },

@@ -35,9 +35,11 @@ There are no passwords.
 | Back-channel logout address | `https://<your address>/auth/backchannel-logout` |
 | Scopes | `openid`, `profile`, `email`, `groups`, `offline_access` |
 
-Everyone the provider lets in can use the app, so limit access there. Members of the administrators' group are administrators. The app checks with the provider every five minutes, so losing the group or the account takes effect within that time.
+Everyone the provider lets in can use the app, so limit access there. If some can sign up there themselves and others need an invitation, say so under **Words on the sign-in page**. Members of the administrators' group are administrators. The app checks with the provider every five minutes, so losing the group or the account takes effect within that time.
 
 In Authentik, the provider also needs the grant types *authorization code* and *refresh token*, and the `offline_access` scope.
+
+New people get their user name from `preferred_username`, changed a little when it's taken or has unusual characters in it, and are called what `name` says. If people sign up at the provider through Discord, it can also send `discord_username`, which administrators see on that person's page, and `picture`, an address at `cdn.discordapp.com` that is copied once as their first profile picture.
 
 **Without one.** People sign in with passkeys, and administrators make links to invite others.
 

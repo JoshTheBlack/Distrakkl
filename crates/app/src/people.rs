@@ -141,7 +141,7 @@ pub fn read_filter(f: &BTreeMap<String, String>) -> Filter {
 pub struct Person {
     pub id: i64,
     pub name: String,
-    /// The user name they had before the move.
+    /// Their user name: the one from before the move, or made from what the sign-in provider calls them.
     pub handle: String,
     pub email: Option<String>,
     pub admin: bool,
@@ -154,6 +154,8 @@ pub struct Person {
     /// Whether they have any way to sign in at all.
     pub can_sign_in: bool,
     pub picture: Option<String>,
+    /// Their name at Discord, if the sign-in provider passes it on.
+    pub discord: Option<String>,
 }
 
 /// An account at the sign-in provider that belongs to someone here.
@@ -169,7 +171,8 @@ pub struct Identity {
 }
 
 const LIST: &str = "SELECT p.id, p.name, p.handle, p.email, p.admin, p.disabled, p.created, p.seen, p.old_password,
-    (SELECT COUNT(*) FROM identity i WHERE i.person = p.id), (SELECT COUNT(*) FROM passkey k WHERE k.person = p.id), p.picture FROM person p";
+    (SELECT COUNT(*) FROM identity i WHERE i.person = p.id), (SELECT COUNT(*) FROM passkey k WHERE k.person = p.id), p.picture,
+    (SELECT l.name FROM link l WHERE l.person = p.id AND l.service = 'discord') FROM person p";
 
 #[derive(Serialize, ToSchema)]
 pub struct Key {
@@ -272,6 +275,7 @@ impl App {
                 // An old way in only counts in the kind of installation it belongs to.
                 can_sign_in: r.opt_text(8).is_some() || r.int(if self.oidc().is_some() { 9 } else { 10 }) > 0,
                 picture: r.opt_text(11).map(String::from),
+                discord: r.opt_text(12).map(String::from),
             })
             .collect();
         all.sort_by_cached_key(|p| text::sort_key(&p.name));
@@ -626,7 +630,8 @@ impl App {
 
     // ---- Pictures ----
 
-    pub async fn set_picture(&self, u: &User, body: Vec<u8>) -> Res<()> {
+    /// Draws a picture again at the right size and keeps it. Returns its name.
+    pub async fn store_picture(&self, body: Vec<u8>) -> Res<String> {
         let _turn = self.drawing.lock().await;
         let small = tokio::task::spawn_blocking(move || crate::pictures::avatar(&body))
             .await
@@ -634,6 +639,11 @@ impl App {
         // A new name each time, so that browsers can keep each picture for good.
         let name = format!("{}.webp", token()[..24].replace(['-', '_'], "x"));
         self.files.put(&name, small).await?;
+        Ok(name)
+    }
+
+    pub async fn set_picture(&self, u: &User, body: Vec<u8>) -> Res<()> {
+        let name = self.store_picture(body).await?;
         self.db.run(Stmt::new("UPDATE person SET picture = ? WHERE id = ?", vals![&name, u.id])).await?;
         if let Some(old) = &u.picture {
             let _ = self.files.delete(old).await;
