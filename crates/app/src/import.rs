@@ -742,7 +742,8 @@ fn tracker(c: &Connection, b: &mut Batch, report: &mut Report, names: &Names) ->
         Ok(())
     })?;
     let mut lost = 0;
-    let mut seen = HashSet::new();
+    // Seasons that are followed, or were finished or given up.
+    let mut settled = HashSet::new();
     each(c, "SELECT * FROM distrakt_user_seasons", |r| {
         let Some(t) = names.matched(&s(r, "media"), &s(r, "match_source"), &s(r, "match_id")) else {
             lost += 1;
@@ -750,7 +751,7 @@ fn tracker(c: &Connection, b: &mut Batch, report: &mut Report, names: &Names) ->
         };
         let season = n(r, "season").unwrap_or(1);
         // Specials have no end, so they could never be finished.
-        if season > 0 && seen.insert((n(r, "user_id"), t, season)) {
+        if season > 0 && settled.insert((n(r, "user_id"), t, season)) {
             b.add("tracked", vals![n(r, "user_id"), t, season, n(r, "created_at").unwrap_or(0), "watching"]);
         }
         Ok(())
@@ -761,6 +762,7 @@ fn tracker(c: &Connection, b: &mut Batch, report: &mut Report, names: &Names) ->
         Ok(())
     })?;
     let mut seen = HashSet::new();
+    let mut coming = vec![];
     each(c, "SELECT * FROM distrakt_month_records", |r| {
         let (Some(t), Some(month)) =
             (names.matched(&s(r, "media"), &s(r, "match_source"), &s(r, "match_id")), day::parse_month(&s(r, "month")))
@@ -782,10 +784,23 @@ fn tracker(c: &Connection, b: &mut Batch, report: &mut Report, names: &Names) ->
             // which would otherwise be taken for the final count.
             let counted = !["new", "returning"].contains(&kind) || closed.contains(&(person, s(r, "month"))) && n(r, "total") > Some(0);
             let (watched, total) = if counted { (n(r, "watched"), n(r, "total")) } else { (None, None) };
-            b.add("month_line", vals![person, month, t, season, kind, watched, total, note, n(r, "created_at").unwrap_or(0)]);
+            let created = n(r, "created_at").unwrap_or(0);
+            if !["new", "returning"].contains(&kind) {
+                settled.insert((person, t, season));
+            } else if !closed.contains(&(person, s(r, "month"))) {
+                coming.push((person, t, season, created));
+            }
+            b.add("month_line", vals![person, month, t, season, kind, watched, total, note, created]);
         }
         Ok(())
     })?;
+    // The old version followed a premiere only once it had aired. Here everything among the
+    // premieres of a month that isn't over is followed.
+    for (person, t, season, created) in coming {
+        if season > 0 && settled.insert((person, t, season)) {
+            b.add("tracked", vals![person, t, season, created, "watching"]);
+        }
+    }
     if lost > 0 {
         report.left.push(format!("{lost} tracker entries for titles that could not be identified."));
     }

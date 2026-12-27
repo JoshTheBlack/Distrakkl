@@ -804,8 +804,11 @@ impl App {
             let sql = "DELETE FROM month_line WHERE person = ? AND month = ? AND title = ? AND season = ? AND kind = ?";
             Stmt::new(sql, vals![u.id, month, title, season, kind]).expect(1)
         };
-        // A finished season would otherwise come straight back as a question.
-        let quiet = (kind == Part::Completed.name()).then(|| self.track(u.id, title, season, "dismissed", now()));
+        // What was seen of it would otherwise come straight back as a question.
+        let quiet = [Part::Completed, Part::Abandoned]
+            .iter()
+            .any(|p| p.name() == kind)
+            .then(|| self.track(u.id, title, season, "dismissed", now()));
         self.db.batch(&[step].into_iter().chain(quiet).collect::<Vec<_>>()).await?;
         Ok(())
     }
