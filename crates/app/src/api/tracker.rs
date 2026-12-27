@@ -57,7 +57,7 @@ struct Length {
 #[utoipa::path(get, path = "/api/v1/months/{month}/posts", tag = "Distrakt", params(("month" = String, Path), Length), responses((status = 200, body = Vec<Written>)))]
 async fn posts(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(m): Path<String>, Asked(l): Asked<Length>) -> Answer<Vec<Written>> {
     let month = app.month(&u, month_of(&m)?).await?;
-    let link = app.post_link(&u).await?;
+    let link = app.post_link(&u, month.number).await?;
     let layout = u.prefs.layout.clone().unwrap_or_default();
     Ok(Json(app.posts(&u, &month, &layout, l.nitro.unwrap_or(u.prefs.nitro), link.as_deref())?))
 }

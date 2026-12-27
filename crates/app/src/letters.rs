@@ -273,13 +273,13 @@ impl App {
         self.read_history_soon(u).await?;
         let this = day::month_of(u.today());
         let layout = u.prefs.layout.clone().unwrap_or_default();
-        let link = self.post_link(u).await?;
         let mut parts = vec![];
         for m in [this, this - 1] {
             let month = self.month(u, m).await?;
             if month.groups.iter().all(|g| g.lines.is_empty()) {
                 continue;
             }
+            let link = self.post_link(u, m).await?;
             for p in self.posts(u, &month, &layout, u.prefs.nitro, link.as_deref())? {
                 parts.push(Part::Heading(format!("{}: {}", month.name, p.name)));
                 parts.extend(p.messages.into_iter().map(Part::Copy));

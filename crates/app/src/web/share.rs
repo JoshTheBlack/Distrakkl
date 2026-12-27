@@ -13,7 +13,7 @@ use crate::{
     calendar::{Kind, Mark},
     drawing::Preview,
     error::{Fail, Res},
-    shares::{MOST, Page, Shared, Visit},
+    shares::{MOST, Page, Shared, Visit, in_month},
 };
 use axum::{
     Router,
@@ -61,8 +61,9 @@ fn form(u: &User, to: &str, fields: &[(&str, &str)], auto: bool, next: bool, bod
     }
 }
 
-/// The choices about a shared page, for a new one or one there is.
-fn fields(p: &Page, u: &User) -> Html {
+/// The choices about a shared page, for a new one or one there is. `month` is the one to start from
+/// when choosing a certain month.
+fn fields(p: &Page, u: &User, month: i64) -> Html {
     let fixed = day::parse_month(&p.opens);
     html! {
         label { "What it shows" select id="share-kind" name="kind" { @for (k, slug, label) in Kind::EVERY { option value=(slug) selected[k == p.kind] { (if k == Kind::Watching { "Everything" } else { label }) } } } }
@@ -72,7 +73,7 @@ fn fields(p: &Page, u: &User) -> Html {
             option value="next" selected[p.opens == "next"] { "Next month" }
             option value="month" selected[fixed.is_some()] { "A certain month" }
         } }
-        label.which { "Which month" input id="share-month" type="month" name="month" value=(day::month_name(fixed.unwrap_or_else(|| day::month_of(u.today())))); }
+        label.which { "Which month" input id="share-month" type="month" name="month" value=(day::month_name(fixed.unwrap_or(month))); }
         label { "Time zone" input id="share-zone" name="zone" list="zones" value=(p.zone) placeholder=(u.zone_name); }
         (shell::check("seen", "yes", p.seen, shell::text("Show visitors which ones I've seen")))
     }
@@ -107,7 +108,7 @@ pub async fn panel(app: &App, u: &User, q: &Q, sheet: Sheet) -> Res<Html> {
             let body = html! {
                 p.dim { "The page shows what you marked as watching to anyone who has its address. They don't need an account, and can't change anything." }
                 (form(u, "/shares", &[], false, true, html! {
-                    (fields(&start, u))
+                    (fields(&start, u, q.month()))
                     label { "Ending of the address, if you want one that's easy to remember" (ending()) }
                     p { button.main { "Make the page" } }
                 }))
@@ -122,7 +123,7 @@ pub async fn panel(app: &App, u: &User, q: &Q, sheet: Sheet) -> Res<Html> {
             };
             ("Other calendar apps".into(), body)
         }
-        Sheet::One(id, month) => one(app, u, &to, id, month).await?,
+        Sheet::One(id, month) => one(app, u, &to, id, month.unwrap_or(q.month())).await?,
     };
     Ok(html! {
         header {
@@ -165,8 +166,8 @@ async fn all(app: &App, u: &User, to: &impl Fn(Sheet) -> String) -> Res<Html> {
 }
 
 /// One shared page: its address, its picture, and everything that can be changed about it.
-async fn one(app: &App, u: &User, to: &impl Fn(Sheet) -> String, id: i64, month: Option<i64>) -> Res<(String, Html)> {
-    let c = app.could_feature(u, id, month).await?;
+async fn one(app: &App, u: &User, to: &impl Fn(Sheet) -> String, id: i64, month: i64) -> Res<(String, Html)> {
+    let c = app.could_feature(u, id, Some(month)).await?;
     let (s, name) = (&c.share, id.to_string());
     // Drawn from what is stored, exactly as a visitor's would be.
     let path = s.address.strip_prefix(&app.cfg.link("/")).unwrap_or_default();
@@ -185,14 +186,16 @@ async fn one(app: &App, u: &User, to: &impl Fn(Sheet) -> String, id: i64, month:
             (form(u, "/shares/do", &[("do", "post"), ("id", if s.in_posts { "0" } else { &name })], false, false, html! {
                 button.toggle role="switch" aria-checked=(if s.in_posts { "true" } else { "false" }) { span.grow { "Put its address under my Distrakt posts" } i {} }
             }))
+            p.faint { "The posts of each month link to that month." }
         }
         section.stack {
             h3 { "The page" }
-            (form(u, "/shares/do", &[("do", "change"), ("id", &name)], true, false, html! { (fields(&s.page, u)) button.noscript { "Save" } }))
+            (form(u, "/shares/do", &[("do", "change"), ("id", &name)], true, false, html! { (fields(&s.page, u, c.month)) button.noscript { "Save" } }))
         }
         section.stack {
             div.row { h3.grow { "Preview picture" } (at(-1, "Previous month", "left")) b { (day::month_label(c.month)) } (at(1, "Next month", "right")) }
-            p.dim { "Discord and other sites show this when you post the address." }
+            p.dim { "Discord and other sites show this when you post the link to this month." }
+            p { button.small type="button" data-copy=(app.cfg.link(&in_month(path, c.month))) { "Copy the link to " (day::month_label(c.month)) } }
             img.preview-card src={ "/" (card_address(path, &Of::default(), c.month, &p)) } width="1200" height="630" alt=(format!("{}, {}", day::month_label(c.month), p.count()));
             @if c.titles.is_empty() { p.dim { "Nothing this month." } }
             @else {

@@ -517,7 +517,7 @@ async fn posts(State(app): State<Arc<App>>, u: User, Query(w): Query<Which>) -> 
         _ => u.prefs.nitro,
     };
     let m = app.month(&u, w.number(&u)).await?;
-    let link = app.post_link(&u).await?;
+    let link = app.post_link(&u, m.number).await?;
     let all = app.posts(&u, &m, &u.prefs.layout.clone().unwrap_or_default(), nitro, link.as_deref())?;
     let body = html! {
         (tabs(&m, "posts"))
@@ -652,7 +652,7 @@ async fn preview(State(app): State<Arc<App>>, p: Posted) -> Res<Html> {
         Err(f) => return Ok(html! { p.bad { (f.message) } }),
     };
     let m = app.month(&p.user, day::month_of(p.user.today())).await?;
-    let link = app.post_link(&p.user).await?;
+    let link = app.post_link(&p.user, m.number).await?;
     Ok(messages(&app.posts(&p.user, &m, &l, p.user.prefs.nitro, link.as_deref())?, p.user.prefs.nitro))
 }
 

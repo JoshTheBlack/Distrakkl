@@ -192,7 +192,8 @@ impl Q {
             Side::Share(Sheet::Feed) => drop(q.append_pair("share", "feed")),
             Side::Share(Sheet::One(id, month)) => {
                 q.append_pair("share", &id.to_string());
-                if let Some(m) = month {
+                // A picture of another month stays only while the calendar stays where it is.
+                if let Some(m) = month.filter(|_| day::month_of(on) == self.month()) {
                     q.append_pair("picture", &day::month_name(m));
                 }
             }
@@ -228,7 +229,7 @@ impl Q {
         self.kind == Kind::Movies
     }
 
-    fn month(&self) -> i64 {
+    pub fn month(&self) -> i64 {
         day::month_of(self.on)
     }
 }

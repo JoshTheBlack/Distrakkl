@@ -20,6 +20,7 @@ Distrakkl has been rewritten from the ground up. Your shows, history, rankings, 
 
 ### Distrakt
 - **Write posts your way.** Choose what goes in each post and how a line looks, and share that layout with others.
+- **Posts link to their own month** on your shared page, even when you send them early.
 - **Long posts are split** to fit Discord's limit.
 - **See where services disagree.** A dot on each show says whether Trakt or Simkl knows it and has the same count.
 - **Your watchlist** at Trakt, Simkl or TMDB can follow what you mark as watching.

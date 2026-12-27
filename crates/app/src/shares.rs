@@ -162,6 +162,11 @@ fn new_path(ending: &str) -> Res<String> {
     }
 }
 
+/// The address of one month of a shared page.
+pub fn in_month(path: &str, month: i64) -> String {
+    format!("/{path}?month={}", day::month_name(month))
+}
+
 /// Remembers an address that is given up. One that can't be guessed can't be guessed again either.
 fn retire(path: &str, owner: i64) -> Vec<Stmt> {
     if path.starts_with("s/") {
@@ -289,13 +294,14 @@ impl App {
         self.save_prefs(u, &prefs).await
     }
 
-    /// The address under someone's posts, as long as the page still exists.
-    pub async fn post_link(&self, u: &User) -> Res<Option<String>> {
+    /// The address under someone's posts for a month, as long as the page still exists. It names the
+    /// month, so posts sent early or read much later still lead to what they are about.
+    pub async fn post_link(&self, u: &User, month: i64) -> Res<Option<String>> {
         if u.prefs.link.is_empty() {
             return Ok(None);
         }
         let there = self.db.count("SELECT COUNT(*) FROM share WHERE path = ? AND person = ?", &vals![&u.prefs.link, u.id]).await?;
-        Ok((there > 0).then(|| self.cfg.link(&format!("/{}", u.prefs.link))))
+        Ok((there > 0).then(|| self.cfg.link(&in_month(&u.prefs.link, month))))
     }
 
     /// What is behind a shared address. Every way this can fail looks the same from outside.
@@ -389,6 +395,11 @@ mod tests {
         assert!(!Page::read("kind=all").seen, "what someone watched stays private unless they say so");
         assert!(Page { opens: "soon".into(), ..p.clone() }.check().is_err());
         assert!(Page { zone: "Mars/Base".into(), ..p }.check().is_err());
+    }
+
+    #[test]
+    fn a_link_to_a_month_names_it() {
+        assert_eq!(in_month("c/films", day::parse_month("2027-01").unwrap()), "/c/films?month=2027-01");
     }
 
     #[test]
