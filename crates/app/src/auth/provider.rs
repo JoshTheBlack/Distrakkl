@@ -31,6 +31,12 @@ const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 
 const LOGIN_LIFE: i64 = 10 * 60;
 
+/// How long the browser remembers one that took too long, to start it again as it was.
+const LOGIN_KEPT: i64 = 24 * 60 * 60;
+
+/// Marks a sign-in that was started again by itself, which is done only once.
+const AGAIN: &str = "again.";
+
 /// Says that the provider entered in the app is in use.
 pub const PROVIDER_ON: &str = "oidc_on";
 
@@ -440,7 +446,7 @@ impl App {
 
 pub async fn start(State(app): State<Arc<App>>, Query(q): Query<Next>) -> Res<Response> {
     let o = app.must_oidc()?;
-    let (cookie, url) = to_provider(&app, &o, q, None).await?;
+    let (cookie, url) = to_provider(&app, &o, q, None, "").await?;
     Ok(([cookie], Redirect::to(url.as_str())).into_response())
 }
 
@@ -449,7 +455,7 @@ pub async fn sign_up(State(app): State<Arc<App>>, Query(q): Query<Next>) -> Res<
     let o = app.must_oidc()?;
     let page = app.sign_up_url().ok_or_else(|| Fail::missing("sign-up page"))?;
     let page = url::Url::parse(&page).map_err(provider_down)?;
-    let (cookie, url) = to_provider(&app, &o, q, None).await?;
+    let (cookie, url) = to_provider(&app, &o, q, None, "").await?;
     Ok(([cookie], Redirect::to(by_way_of(page, &url).as_str())).into_response())
 }
 
@@ -473,15 +479,15 @@ pub async fn try_provider(State(app): State<Arc<App>>, p: Posted) -> Res<Respons
         return Err(Fail::bad("The issuer has to start with https://."));
     }
     let next = Next { next: "/admin/settings/signin".into(), ticket: String::new() };
-    let (cookie, url) = to_provider(&app, &o, next, Some(p.user.id)).await?;
+    let (cookie, url) = to_provider(&app, &o, next, Some(p.user.id), "").await?;
     Ok(([cookie], Redirect::to(url.as_str())).into_response())
 }
 
 /// Starts a sign-in: what to keep in the browser meanwhile, and the address to go to.
-async fn to_provider(app: &App, o: &Oidc, q: Next, trial: Option<i64>) -> Res<(Cookie, url::Url)> {
+async fn to_provider(app: &App, o: &Oidc, q: Next, trial: Option<i64>, mark: &str) -> Res<(Cookie, url::Url)> {
     let p = app.provider(o).await?;
     let login = PendingLogin {
-        state: token(),
+        state: format!("{mark}{}", token()),
         nonce: token(),
         verifier: token(),
         next: safe_next(&q.next).into(),
@@ -510,7 +516,7 @@ async fn to_provider(app: &App, o: &Oidc, q: Next, trial: Option<i64>) -> Res<(C
     ]);
     // Kept in a sealed cookie, so abandoned sign-ins leave nothing behind on the server.
     let sealed = app.vault.seal("login", &serde_json::to_string(&login).unwrap_or_default());
-    Ok((app.set_cookie(app.login_cookie(), &sealed, LOGIN_LIFE), url))
+    Ok((app.set_cookie(app.login_cookie(), &sealed, LOGIN_KEPT), url))
 }
 
 #[derive(Deserialize)]
@@ -528,15 +534,26 @@ pub(super) fn go(next: &str, cookies: impl IntoIterator<Item = Cookie>) -> Res<R
     Ok(r)
 }
 
-pub async fn callback(State(app): State<Arc<App>>, Query(q): Query<Callback>, headers: HeaderMap) -> Res<Response> {
-    let login: PendingLogin = cookie(&headers, app.login_cookie())
-        .and_then(|c| app.vault.open("login", &c))
-        .and_then(|c| serde_json::from_str(&c).ok())
-        .filter(|l: &PendingLogin| l.expires > now())
-        .ok_or_else(|| login_failed("no sign-in in progress"))?;
-    if !same(&login.state, q.state.as_deref().unwrap_or_default()) {
-        return Err(login_failed("state does not match"));
+/// Signs someone in afresh who comes back with nothing that fits, such as after a long time at the
+/// provider or with a second tab open. What they came back with is never used.
+async fn start_again(app: &App, before: Option<PendingLogin>, state: &str) -> Res<Response> {
+    // Without cookies it would never fit, and a trial is for the administrator to repeat.
+    if state.starts_with(AGAIN) || before.as_ref().is_some_and(|l| l.trial.is_some()) {
+        return Err(login_failed("no sign-in in progress that this belongs to"));
     }
+    let q = before.map_or_else(|| Next { next: String::new(), ticket: String::new() }, |l| Next { next: l.next, ticket: l.ticket });
+    let (cookie, url) = to_provider(app, &*app.must_oidc()?, q, None, AGAIN).await?;
+    Ok(([cookie], Redirect::to(url.as_str())).into_response())
+}
+
+pub async fn callback(State(app): State<Arc<App>>, Query(q): Query<Callback>, headers: HeaderMap) -> Res<Response> {
+    let state = q.state.as_deref().unwrap_or_default();
+    let kept: Option<PendingLogin> =
+        cookie(&headers, app.login_cookie()).and_then(|c| app.vault.open("login", &c)).and_then(|c| serde_json::from_str(&c).ok());
+    let login = match kept {
+        Some(l) if l.expires > now() && same(&l.state, state) => l,
+        other => return start_again(&app, other, state).await,
+    };
     if q.error.as_deref() == Some("access_denied") {
         return Err(Fail::new(
             403,
