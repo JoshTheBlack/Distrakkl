@@ -47,6 +47,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/welcome", get(auth::welcome).post(auth::welcome_done))
         .route("/join/{ticket}", get(auth::join).post(auth::join_once))
         .route("/auth/start", get(auth::start))
+        .route("/auth/sign-up", get(auth::sign_up))
         .route("/auth/callback", get(auth::callback))
         .route("/auth/old", post(auth::old_login))
         .route("/auth/backchannel-logout", post(auth::backchannel_logout))

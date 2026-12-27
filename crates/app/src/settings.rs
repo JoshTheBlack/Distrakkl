@@ -108,10 +108,10 @@ pub const SETTINGS: &[Setting] = &[
     ),
     s(
         "signin",
-        "sign_in_note",
-        Kind::Text,
-        "Words on the sign-in page",
-        "Tells visitors who can get in and how, such as: Members of our club can sign up themselves. Everyone else needs an invitation.",
+        "sign_up_url",
+        Kind::Address,
+        "Sign-up page at the provider",
+        "Puts a Sign up button beside Sign in. With Authentik it's the address of a flow, such as https://login.example.com/if/flow/sign-up/. Who may sign up is decided there. Leave it empty if people only come by invitation.",
     ),
     s("invites", "invite_provider", Kind::Text, "Provider", "Those that can make invitations for an app."),
     s("invites", "invite_url", Kind::Address, "Its address", "The one people open, such as https://login.example.com."),
@@ -318,7 +318,7 @@ fn check(s: &Setting, value: &str) -> Res<String> {
         }
         "zone" if jiff::tz::TimeZone::get(v).is_err() => return no("that isn't a time zone the app knows, such as Europe/London."),
         "tmdb_language" if !(v.len() <= 10 && v.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')) => return no("write it as en-US."),
-        "account_url" => return crate::config::page(v).map_or_else(|| no(&format!("enter {}.", crate::config::PAGE)), Ok),
+        "account_url" | "sign_up_url" => return crate::config::page(v).map_or_else(|| no(&format!("enter {}.", crate::config::PAGE)), Ok),
         _ => {}
     }
     match s.kind {
@@ -357,7 +357,7 @@ impl App {
     pub fn is_fixed(&self, s: &Setting) -> bool {
         match s.page {
             _ if s.name == "account_url" => self.cfg.account_url.is_some(),
-            _ if s.name == "sign_in_note" => self.cfg.sign_in_note.is_some(),
+            _ if s.name == "sign_up_url" => self.cfg.sign_up_url.is_some(),
             "signin" => self.cfg.oidc.is_some(),
             "invites" => self.cfg.invites.is_some(),
             "email" => self.cfg.mail.is_some(),
@@ -365,9 +365,9 @@ impl App {
         }
     }
 
-    /// What the sign-in page says about who can get in.
-    pub fn sign_in_note(&self) -> Option<String> {
-        self.cfg.sign_in_note.clone().or_else(|| self.setting("sign_in_note"))
+    /// Where people sign up at the sign-in provider themselves, if they can.
+    pub fn sign_up_url(&self) -> Option<String> {
+        self.cfg.sign_up_url.clone().or_else(|| self.setting("sign_up_url"))
     }
 
     /// What a setting is in effect.
@@ -378,7 +378,7 @@ impl App {
         let (o, i, m) = (self.cfg.oidc.as_ref(), self.cfg.invites.as_ref(), self.cfg.mail.as_ref());
         match s.name {
             "account_url" => self.cfg.account_url.clone(),
-            "sign_in_note" => self.cfg.sign_in_note.clone(),
+            "sign_up_url" => self.cfg.sign_up_url.clone(),
             "oidc_issuer" => o.map(|o| o.issuer.clone()),
             "oidc_client_id" => o.map(|o| o.client_id.clone()),
             "oidc_client_secret" => o.and_then(|o| o.client_secret.clone()),

@@ -35,7 +35,7 @@ There are no passwords.
 | Back-channel logout address | `https://<your address>/auth/backchannel-logout` |
 | Scopes | `openid`, `profile`, `email`, `groups`, `offline_access` |
 
-Everyone the provider lets in can use the app, so limit access there. If some can sign up there themselves and others need an invitation, say so under **Words on the sign-in page**. Members of the administrators' group are administrators. The app checks with the provider every five minutes, so losing the group or the account takes effect within that time.
+Everyone the provider lets in can use the app, so limit access there. If people can sign up there themselves, enter that page as **Sign-up page at the provider** and the sign-in page gets a **Sign up** button. The provider decides who may, and tells those who may not. Members of the administrators' group are administrators. The app checks with the provider every five minutes, so losing the group or the account takes effect within that time.
 
 In Authentik, the provider also needs the grant types *authorization code* and *refresh token*, and the `offline_access` scope.
 

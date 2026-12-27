@@ -440,7 +440,25 @@ impl App {
 
 pub async fn start(State(app): State<Arc<App>>, Query(q): Query<Next>) -> Res<Response> {
     let o = app.must_oidc()?;
-    go_to_provider(&app, &o, q, None).await
+    let (cookie, url) = to_provider(&app, &o, q, None).await?;
+    Ok(([cookie], Redirect::to(url.as_str())).into_response())
+}
+
+/// To the provider's page for new people, from where they carry on to an ordinary sign-in.
+pub async fn sign_up(State(app): State<Arc<App>>, Query(q): Query<Next>) -> Res<Response> {
+    let o = app.must_oidc()?;
+    let page = app.sign_up_url().ok_or_else(|| Fail::missing("sign-up page"))?;
+    let page = url::Url::parse(&page).map_err(provider_down)?;
+    let (cookie, url) = to_provider(&app, &o, q, None).await?;
+    Ok(([cookie], Redirect::to(by_way_of(page, &url).as_str())).into_response())
+}
+
+/// A sign-up page that is told which sign-in to go on to. Authentik wants to know both that
+/// request, as if it had come in on this page, and where to go when it's done.
+fn by_way_of(mut page: url::Url, sign_in: &url::Url) -> url::Url {
+    let next = if page.origin() == sign_in.origin() { &sign_in[url::Position::BeforePath..] } else { sign_in.as_str() };
+    page.query_pairs_mut().extend_pairs(sign_in.query_pairs()).append_pair("next", next);
+    page
 }
 
 /// An administrator signs in with a provider that isn't in use yet. When that works it is from then on.
@@ -455,10 +473,12 @@ pub async fn try_provider(State(app): State<Arc<App>>, p: Posted) -> Res<Respons
         return Err(Fail::bad("The issuer has to start with https://."));
     }
     let next = Next { next: "/admin/settings/signin".into(), ticket: String::new() };
-    go_to_provider(&app, &o, next, Some(p.user.id)).await
+    let (cookie, url) = to_provider(&app, &o, next, Some(p.user.id)).await?;
+    Ok(([cookie], Redirect::to(url.as_str())).into_response())
 }
 
-pub(super) async fn go_to_provider(app: &App, o: &Oidc, q: Next, trial: Option<i64>) -> Res<Response> {
+/// Starts a sign-in: what to keep in the browser meanwhile, and the address to go to.
+async fn to_provider(app: &App, o: &Oidc, q: Next, trial: Option<i64>) -> Res<(Cookie, url::Url)> {
     let p = app.provider(o).await?;
     let login = PendingLogin {
         state: token(),
@@ -490,7 +510,7 @@ pub(super) async fn go_to_provider(app: &App, o: &Oidc, q: Next, trial: Option<i
     ]);
     // Kept in a sealed cookie, so abandoned sign-ins leave nothing behind on the server.
     let sealed = app.vault.seal("login", &serde_json::to_string(&login).unwrap_or_default());
-    Ok(([app.set_cookie(app.login_cookie(), &sealed, LOGIN_LIFE)], Redirect::to(url.as_str())).into_response())
+    Ok((app.set_cookie(app.login_cookie(), &sealed, LOGIN_LIFE), url))
 }
 
 #[derive(Deserialize)]
@@ -516,6 +536,12 @@ pub async fn callback(State(app): State<Arc<App>>, Query(q): Query<Callback>, he
         .ok_or_else(|| login_failed("no sign-in in progress"))?;
     if !same(&login.state, q.state.as_deref().unwrap_or_default()) {
         return Err(login_failed("state does not match"));
+    }
+    if q.error.as_deref() == Some("access_denied") {
+        return Err(Fail::new(
+            403,
+            "Your sign-in provider didn't let you in. If you don't have an account yet, you may need an invitation.",
+        ));
     }
     if let Some(e) = q.error {
         return Err(login_failed(format!("provider answered {e:?}")));
@@ -673,5 +699,23 @@ pub async fn backchannel_logout(State(app): State<Arc<App>>, Form(f): Form<Logou
             e.log();
             (StatusCode::BAD_REQUEST, Bytes::from_static(b"{\"error\":\"invalid_request\"}")).into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signing_up_leads_on_to_the_same_sign_in() {
+        let sign_in = url::Url::parse("https://login.test/o/authorize/?client_id=a&scope=openid+email&state=s").unwrap();
+        let to = |page: &str| by_way_of(url::Url::parse(page).unwrap(), &sign_in).to_string();
+        assert_eq!(
+            to("https://login.test/if/flow/join/"),
+            "https://login.test/if/flow/join/?client_id=a&scope=openid+email&state=s&next=%2Fo%2Fauthorize%2F%3Fclient_id%3Da%26scope%3Dopenid%2Bemail%26state%3Ds"
+        );
+        // Elsewhere, only the full address leads back.
+        assert!(to("https://club.test/join?x=1").starts_with("https://club.test/join?x=1&client_id=a&"));
+        assert!(to("https://club.test/join").contains("&next=https%3A%2F%2Flogin.test%2Fo%2Fauthorize%2F%3F"));
     }
 }

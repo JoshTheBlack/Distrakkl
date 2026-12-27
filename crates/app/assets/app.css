@@ -48,6 +48,10 @@ td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .faces .avatar { width: 64px; height: 64px; font-size: 1.6rem; }
 main { padding: 20px 3vw 60px; max-width: 1700px; margin: auto; }
 main.narrow { max-width: 760px; } main.mid { max-width: 1080px; }
+/* Pages for whoever isn't signed in: in the middle of the screen. */
+main.outside { padding: 24px 16px; max-width: 480px; min-height: 100vh; min-height: 100dvh; align-content: center; gap: 28px; } main.outside > .brand { justify-self: center; } main.outside > .brand img { height: auto; width: min(320px, 72vw); }
+main.outside > .panel { padding: 28px; } main.outside h1 { text-align: center; }
+.doors { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: var(--gap); } .doors .btn { justify-content: center; text-align: center; padding: 13px 18px; font-size: 1.05rem; }
 .banner { background: #5a1420; padding: 6px 3vw; font-size: .88rem; display: flex; gap: 12px; align-items: center; }
 #notices { position: fixed; left: 16px; bottom: 16px; z-index: 60; display: grid; gap: 8px; max-width: min(420px, 90vw); }
 .notice { background: var(--raised); border: 1px solid var(--line); border-left: 3px solid var(--green); border-radius: var(--r); padding: 10px 14px; color: var(--text); box-shadow: 0 6px 24px rgb(0 0 0 / .5); }

@@ -24,8 +24,8 @@ pub struct Config {
     pub mail: Option<mail::Settings>,
     /// Where people look after their account at the sign-in provider.
     pub account_url: Option<String>,
-    /// What the sign-in page says about who can get in.
-    pub sign_in_note: Option<String>,
+    /// Where people sign up at the sign-in provider themselves.
+    pub sign_up_url: Option<String>,
     /// Where uploaded files go. Without it they go in the data folder.
     pub s3: Option<S3>,
     /// This is a copy for trying things out: nothing leaves it, and administrators may look at the
@@ -135,7 +135,7 @@ impl Config {
             invites: invites(https)?,
             mail: mail()?,
             account_url: var("ACCOUNT_URL")?.map(|v| page(&v).ok_or(format!("ACCOUNT_URL must be {PAGE}"))).transpose()?,
-            sign_in_note: var("SIGN_IN_NOTE")?,
+            sign_up_url: var("SIGN_UP_URL")?.map(|v| page(&v).ok_or(format!("SIGN_UP_URL must be {PAGE}"))).transpose()?,
             rehearsal: var("REHEARSAL")?.as_deref() == Some("true"),
             old_keys: old,
             past_keys,

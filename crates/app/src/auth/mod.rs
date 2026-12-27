@@ -11,7 +11,7 @@ mod provider;
 mod requests;
 
 pub use doors::{join, join_once, login_page, logout, old_login, passkey_add, passkey_login, passkey_options};
-pub use provider::{PROVIDER_ON, Provider, backchannel_logout, callback, start, try_provider, welcome, welcome_done};
+pub use provider::{PROVIDER_ON, Provider, backchannel_logout, callback, sign_up, start, try_provider, welcome, welcome_done};
 pub use requests::{Admin, Fields, KeyAdmin, KeyUser, Posted, encode, safe_next, upload};
 
 use crate::{

@@ -174,7 +174,7 @@ pub fn outside(title: &str, body: Html) -> Html {
     document(
         title,
         "",
-        html! { main.narrow.stack { a.brand href="/" { img src=(assets::url("wordmark.svg")) alt="Distrakkl" height="34"; } div.panel.stack { (body) } } div id="notices" role="status" {} },
+        html! { main.outside.stack { a.brand href="/" { img src=(assets::url("wordmark.svg")) alt="Distrakkl"; } div.panel.stack { (body) } } div id="notices" role="status" {} },
     )
 }
 
@@ -263,16 +263,19 @@ pub fn text(s: &str) -> Html {
     html! { (s) }
 }
 
-pub fn login(next: &str, provider: bool, old: bool, note: Option<&str>) -> Html {
+pub fn login(next: &str, provider: bool, old: bool, sign_up: bool) -> Html {
     outside(
         "Sign in",
         html! {
-            h1 { "Sign in" }
             @if provider {
-                p { a.btn.main href={ "/auth/start?next=" (crate::auth::encode(next)) } { "Sign in" } }
-                @if let Some(n) = note { p { (n) } }
-                @if old { p.dim { "Had an account before the move to this version? Sign in here too: you'll be asked for your old name and password once, and then never again." } }
+                @let next = crate::auth::encode(next);
+                h1 { "Welcome" }
+                div.doors {
+                    a.btn.main href={ "/auth/start?next=" (next) } { "Sign in" }
+                    @if sign_up { a.btn href={ "/auth/sign-up?next=" (next) } { "Sign up" } }
+                }
             } @else {
+                h1 { "Sign in" }
                 p { button.main data-passkey="get" data-next=(next) { "Sign in with a passkey" } }
                 p.dim { "A passkey is your fingerprint, face or device PIN. There is no password to remember." }
                 @if old {
@@ -286,7 +289,6 @@ pub fn login(next: &str, provider: bool, old: bool, note: Option<&str>) -> Html 
                         }
                     }
                 }
-                @if let Some(n) = note { p { (n) } }
                 p.faint { "New here, or lost your passkey? Ask an administrator for a one-time link." }
             }
         },

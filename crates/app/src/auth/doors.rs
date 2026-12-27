@@ -69,7 +69,7 @@ pub async fn login_page(State(app): State<Arc<App>>, Query(q): Query<Next>, head
         return Ok(Redirect::to(next).into_response());
     }
     let old = app.old_passwords().await? > 0;
-    Ok(shell::login(next, app.oidc().is_some(), old, app.sign_in_note().as_deref()).into_response())
+    Ok(shell::login(next, app.oidc().is_some(), old, app.sign_up_url().is_some()).into_response())
 }
 
 /// Without a provider, the old password is swapped for a one-time link that adds a passkey.
