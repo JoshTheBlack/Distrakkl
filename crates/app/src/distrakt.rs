@@ -712,6 +712,7 @@ impl App {
             ],
         };
         self.db.batch(&steps).await?;
+        self.dealt_with(u.id, title).await?;
         if on && !before.contains(&which) {
             self.tell(u.id, Event::Watching, title, which).await;
         } else if !on && !before.is_empty() {

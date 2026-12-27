@@ -10,8 +10,9 @@ use crate::{
     error::Res,
     ids::now,
 };
+use distrakkl_rules::day;
 use distrakkl_store::{Stmt, vals};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A title and a season, which is 0 for a film.
 pub type Entry = (i64, i64);
@@ -103,6 +104,39 @@ impl App {
             }
         }
         self.db.batch(&steps).await?;
+        Ok(())
+    }
+
+    /// Someone marked a title, or took its mark away. Either way they have dealt with it, so it is
+    /// news on none of its months any more, whatever happens to the mark later.
+    pub async fn dealt_with(&self, person: i64, title: i64) -> Res<()> {
+        let sql = "SELECT DISTINCT season, day FROM airing WHERE title = ? UNION SELECT 0, day FROM movie_release WHERE title = ?";
+        let mut on: BTreeMap<i64, BTreeSet<Entry>> = BTreeMap::new();
+        for r in self.db.rows(sql, &vals![title, title]).await? {
+            // A moment near midnight can be on another day where they are, and so in another month.
+            for near in [r.int(1) - 1, r.int(1) + 1] {
+                on.entry(day::month_of(near)).or_default().insert((title, r.int(0)));
+            }
+        }
+        // Again when another mark was written down at the same moment.
+        for _ in 0..5 {
+            let mut again = false;
+            // Webhooks keep theirs in month 0, and tell of a title whether it is marked or not.
+            for mut r in self.db.rows("SELECT kind, month, titles FROM known WHERE person = ? AND month > 0", &vals![person]).await? {
+                let (kind, month, before) = (r.take(0), r.int(1), r.take(2));
+                let Some(new) = on.get(&month) else { continue };
+                let mut all = read(&before);
+                all.extend(new);
+                let after = write(&all);
+                if after != before {
+                    let sql = "UPDATE known SET titles = ? WHERE person = ? AND kind = ? AND month = ? AND titles = ?";
+                    again |= self.db.run(Stmt::new(sql, vals![after, person, kind, month, before])).await? == 0;
+                }
+            }
+            if !again {
+                break;
+            }
+        }
         Ok(())
     }
 }

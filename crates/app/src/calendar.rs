@@ -655,6 +655,7 @@ impl App {
             Stmt::new("DELETE FROM hidden WHERE person = ? AND title = ?", vals![u.id, title])
         };
         self.db.run(s).await?;
+        self.dealt_with(u.id, title).await?;
         match (was, on) {
             (false, true) => self.tell(u.id, Event::Hidden, title, 0).await,
             (true, false) => drop(self.untell(u.id, Event::Hidden, title).await?),
