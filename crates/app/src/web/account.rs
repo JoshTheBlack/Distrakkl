@@ -1,6 +1,7 @@
 //! Your own account: name, picture, ways to sign in, and keys.
 
 use super::{
+    hooks,
     servers::own_pick,
     shell::{self, At, act, ask, csrf, page},
 };
@@ -98,6 +99,7 @@ async fn show(State(app): State<Arc<App>>, u: User, Query(t): Query<Tab>) -> Res
     let at_discord = app.discord_picture_of(&u).await?.is_some();
     let email = app.own_email(&u).await?;
     let page_there = if tab == "sign-in" { app.account_page(&u).await? } else { None };
+    let webhooks = if tab == "connections" { app.hooks(&u).await? } else { vec![] };
     let body = html! {
         nav.tabs aria-label="Your account" { @for (name, label) in TABS { a href={ "/account?tab=" (name) } aria-current=[(name == tab).then_some("page")] { (label) } } }
         @match tab {
@@ -198,6 +200,7 @@ async fn show(State(app): State<Arc<App>>, u: User, Query(t): Query<Tab>) -> Res
                     p { button { "Make a key" } }
                 }
             }
+            (hooks::list(&u, &webhooks))
             }
             "data" => {
             section.panel.stack {

@@ -11,6 +11,7 @@ use crate::{
     calendar::as_date,
     error::{Fail, Res},
     history::NO_DATE_BEFORE,
+    hooks::Event,
     ids::now,
     images::Logo,
     links::Service,
@@ -370,9 +371,10 @@ impl App {
     }
 
     /// Runs steps that move something, and doesn't mind if another tab moved it first.
-    async fn unless_done(&self, steps: &[Stmt]) -> Res<()> {
+    async fn unless_done(&self, steps: &[Stmt]) -> Res<bool> {
         match self.db.batch(steps).await {
-            Ok(_) | Err(Error::Conflict) => Ok(()),
+            Ok(_) => Ok(true),
+            Err(Error::Conflict) => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
@@ -440,8 +442,13 @@ impl App {
             }
         }
         // Films stop being something to watch once they have been.
-        let sql = "DELETE FROM to_watch WHERE person = ? AND EXISTS (SELECT 1 FROM play p WHERE p.person = to_watch.person AND p.title = to_watch.title AND p.at >= to_watch.added)";
-        self.db.run(Stmt::new(sql, vals![u.id])).await?;
+        let sql = "SELECT w.title FROM to_watch w WHERE w.person = ? AND EXISTS (SELECT 1 FROM play p WHERE p.person = w.person AND p.title = w.title AND p.at >= w.added)";
+        for r in self.db.rows(sql, &vals![u.id]).await? {
+            let done = Stmt::new("DELETE FROM to_watch WHERE person = ? AND title = ?", vals![u.id, r.int(0)]);
+            if self.unless_done(&[done.expect(1)]).await? {
+                self.tell(u.id, Event::Finished, r.int(0), 0).await;
+            }
+        }
         Ok(open)
     }
 
@@ -458,7 +465,11 @@ impl App {
             "DELETE FROM tracked WHERE person = ? AND title = ? AND season = ? AND state <> 'dismissed'",
             vals![u.id, l.title, l.season],
         );
-        self.unless_done(&[gone.expect(1), self.line(u.id, month, (l.title, l.season), "completed", Some((l.watched, l.total)), "")]).await
+        let line = self.line(u.id, month, (l.title, l.season), "completed", Some((l.watched, l.total)), "");
+        if self.unless_done(&[gone.expect(1), line]).await? && month == day::month_of(u.today()) {
+            self.tell(u.id, Event::Finished, l.title, l.season).await;
+        }
+        Ok(())
     }
 
     /// Gives premieres of months that are over the counts they ended with.
@@ -670,6 +681,10 @@ impl App {
             self.freshen(title).await;
         }
         let this = day::month_of(u.today());
+        let sql = "SELECT season FROM tracked WHERE person = ? AND title = ? AND state <> 'dismissed' UNION SELECT 0 FROM to_watch WHERE person = ? AND title = ?";
+        let before: Vec<i64> = self.db.rows(sql, &vals![u.id, title, u.id, title]).await?.iter().map(|r| r.int(0)).collect();
+        // Which season to tell others of.
+        let mut which = before.iter().copied().max().unwrap_or(0);
         let steps = match (on, movie) {
             (true, true) => {
                 let sql = self.db.dialect().upsert("to_watch", &["person", "title"], &["person", "title", "added"], 1);
@@ -680,9 +695,8 @@ impl App {
                     Some(s) => s,
                     None => self.season_now(u.id, title, u.today()).await?,
                 };
-                let sql = "SELECT COUNT(*) FROM tracked WHERE person = ? AND title = ? AND season = ? AND state <> 'dismissed'";
-                let there = self.db.count(sql, &vals![u.id, title, season]).await? > 0;
-                if there {
+                which = season;
+                if before.contains(&season) {
                     vec![unhide(u.id, title)]
                 } else {
                     vec![self.track(u.id, title, season, "watching", now()), unhide(u.id, title)]
@@ -698,6 +712,11 @@ impl App {
             ],
         };
         self.db.batch(&steps).await?;
+        if on && !before.contains(&which) {
+            self.tell(u.id, Event::Watching, title, which).await;
+        } else if !on && !before.is_empty() {
+            self.tell(u.id, Event::Unwatched, title, which).await;
+        }
         Ok(())
     }
 

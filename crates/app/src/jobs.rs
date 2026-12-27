@@ -29,6 +29,8 @@ pub const JOBS: &[(&str, i64)] = &[
     ("Shows at linked services", 10 * 60),
     ("Emails people asked for", 15 * 60),
     ("Email", 60),
+    ("Webhooks", 60),
+    ("New titles for webhooks", 30 * 60),
     ("Watchlists", 5 * 60),
     ("Tidying up", 24 * HOUR),
 ];
@@ -43,8 +45,11 @@ fn today() -> i64 {
 impl App {
     /// Fetching can take minutes, and what people are waiting for shouldn't have to, so the two go on side by side.
     pub async fn run_jobs(self: Arc<Self>) {
-        let (mail, rest): (Vec<_>, Vec<_>) = JOBS.iter().partition(|j| ["Email", "Emails people asked for", "Watchlists"].contains(&j.0));
-        tokio::join!(self.clone().run_lane(mail), self.run_lane(rest));
+        let (mail, rest): (Vec<_>, Vec<&(&str, i64)>) =
+            JOBS.iter().partition(|j| ["Email", "Emails people asked for", "Watchlists"].contains(&j.0));
+        // Nobody knows how slow the addresses are that people enter for their webhooks.
+        let (hooks, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|j| j.0 == "Webhooks");
+        tokio::join!(self.clone().run_lane(mail), self.clone().run_lane(hooks), self.run_lane(rest));
     }
 
     async fn run_lane(self: Arc<Self>, jobs: Vec<&(&'static str, i64)>) {
@@ -116,6 +121,8 @@ impl App {
             "Shows at linked services" => self.find_listings().await,
             "Emails people asked for" => self.send_letters().await,
             "Email" => self.send_queued().await,
+            "Webhooks" => self.send_hooks().await,
+            "New titles for webhooks" => self.find_new_for_hooks().await,
             "Watchlists" => self.send_watchlists().await,
             _ => self.tidy().await,
         }
@@ -312,6 +319,9 @@ impl App {
             // Titles taken off a ranking can be put back for 30 days.
             Stmt::new("DELETE FROM board_item WHERE removed < ?", vals![now() - 30 * 86_400]),
             Stmt::new("DELETE FROM tier WHERE removed < ?", vals![now() - 30 * 86_400]),
+            Stmt::new("DELETE FROM hook_send WHERE at < ?", vals![now() - 7 * 86_400]),
+            // Nobody waits for what is new in a month that is long over.
+            Stmt::new("DELETE FROM known WHERE month > 0 AND month < ?", vals![day::month_of(today()) - 3]),
         ];
         let moved: i64 = self.note("moved").await?.and_then(|v| v.parse().ok()).unwrap_or(i64::MAX);
         self.remind_if_due(moved.saturating_add(PASSWORD_LIFE)).await?;

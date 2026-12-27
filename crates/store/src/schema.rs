@@ -136,6 +136,44 @@ pub const TABLES: &[Table] = &[
     .index(&["due"]),
     // The day the last of each kind of email someone asked for was due.
     table("letter", "person, kind", &[("person", Int), ("kind", Key), ("day", Int)]),
+    // Addresses that are told when something happens. The address is encrypted, because whoever has
+    // it can use it. `site` is the part of it that can be shown. `events` is written like genres, and
+    // `query` says which calendar's new titles to tell of. An empty `body` sends everything.
+    table(
+        "hook",
+        "id",
+        &[
+            ("id", Int),
+            ("person", Int),
+            ("name", Text),
+            ("secret", Text),
+            ("site", Text),
+            ("events", Text),
+            ("query", Text),
+            ("body", Text),
+            ("paused", Int),
+            ("sent", Int),
+            ("note", Text),
+            ("created", Int),
+        ],
+    )
+    .index(&["person"]),
+    table(
+        "hook_send",
+        "id",
+        &[
+            ("id", Int),
+            ("hook", Int),
+            ("person", Int),
+            ("event", Key),
+            ("title", Int),
+            ("season", Int),
+            ("at", Int),
+            ("due", Int),
+            ("tries", Int),
+        ],
+    )
+    .index(&["due", "hook"]),
     // --- titles: facts shared by everyone ---
     table(
         "title",
@@ -197,7 +235,7 @@ pub const TABLES: &[Table] = &[
             ("runtime", OptInt),
             ("rating", OptInt),
             ("source", Int),
-            // When a service last listed it. An episode that drops off a full listing is removed.
+            // When a service first listed it. An episode that drops off a full listing is removed.
             ("listed", Int),
         ],
     )
@@ -234,6 +272,10 @@ pub const TABLES: &[Table] = &[
         "person, kind, month, day",
         &[("person", Int), ("kind", Key), ("month", Int), ("day", Int), ("titles", Int), ("at", Int)],
     ),
+    // What was on a month of a calendar when its owner last said they had seen what's new there. For
+    // a webhook that tells of new titles, what it has told already; its month is 0. `titles` holds a
+    // title and season for each, as in "12-1 15-0".
+    table("known", "person, kind, month", &[("person", Int), ("kind", Key), ("month", Int), ("titles", Text), ("at", Int)]),
     // Not secret: its owner has to be able to see it again, and gives it to others. `options` is
     // written like the rest of an address.
     table("share", "id", &[("id", Int), ("path", Key), ("person", Int), ("options", Text), ("created", Int)])

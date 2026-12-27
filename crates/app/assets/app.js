@@ -47,15 +47,19 @@
   // Lists that scroll by themselves stay where they were when what they are in is swapped.
   let scrolled = [];
   document.addEventListener('htmx:beforeSwap', () => { scrolled = all('.pool, .keep').map(p => p.scrollTop); });
-  document.addEventListener('htmx:afterSwap', e => {
-    all('.pool, .keep').forEach((p, i) => { p.scrollTop = scrolled[i] ?? 0; });
-    // Something hidden leaves the calendar, and the last of a day takes the day along.
-    const card = e.detail.elt.closest?.('.hiding .card');
-    if (card && $('.h.on', card)) {
+  document.addEventListener('htmx:afterSwap', () => { all('.pool, .keep').forEach((p, i) => { p.scrollTop = scrolled[i] ?? 0; }); });
+  // Something hidden leaves the calendar, and the last of a day takes the day along.
+  document.addEventListener('gone', e => {
+    all(`.hiding .card:has([data-marks^="${e.detail.value}-"])`).forEach(card => {
       const day = card.closest('.day');
       card.remove();
       if (day && !$('.card', day)) day.remove();
-    }
+    });
+  });
+  // The card of a title in a list stands level with its line, as far as it fits on the screen.
+  document.addEventListener('pointerover', e => {
+    const line = e.target.closest('#news li'), card = line && $('.glance', line);
+    if (card && !line.contains(e.relatedTarget)) card.style.setProperty('top', `${Math.max($('.top').offsetHeight + 12, Math.min(line.getBoundingClientRect().top - 20, innerHeight - card.offsetHeight - 12))}px`);
   });
 
   // A calendar that is filtered from one of its cards stays at the day it was showing.

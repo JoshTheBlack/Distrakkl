@@ -1,11 +1,12 @@
 //! What someone can do with their own account.
 
-use super::{Answer, Body, DONE, Done};
+use super::{Answer, Body, DONE, Done, Made, Said};
 use crate::{
     App,
     auth::KeyUser,
     calendar::Kind as Calendar,
     error::{ApiFail, Fail},
+    hooks::{Hook, Wish},
     ids::now,
     letters::Letter,
     libraries::{Choices, Kind, Own, Server},
@@ -47,6 +48,9 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(servers))
         .routes(routes!(save_server, remove_server))
         .routes(routes!(choices))
+        .routes(routes!(webhooks, make_webhook))
+        .routes(routes!(change_webhook, remove_webhook))
+        .routes(routes!(test_webhook))
 }
 
 #[derive(Serialize, ToSchema)]
@@ -400,4 +404,36 @@ async fn choices(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(kind): P
 async fn remove_server(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(kind): Path<Kind>) -> Done {
     app.remove_server(&u, kind).await?;
     DONE
+}
+
+/// Your webhooks: the addresses that are told when something happens here.
+#[utoipa::path(get, path = "/api/v1/webhooks", tag = "Account", responses((status = 200, body = Vec<Hook>)))]
+async fn webhooks(State(app): State<Arc<App>>, KeyUser(u): KeyUser) -> Answer<Vec<Hook>> {
+    Ok(Json(app.hooks(&u).await?))
+}
+
+/// Make a webhook.
+#[utoipa::path(post, path = "/api/v1/webhooks", tag = "Account", request_body = Wish, responses((status = 200, body = Made)))]
+async fn make_webhook(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Body(w): Body<Wish>) -> Answer<Made> {
+    Ok(Json(Made { id: app.save_hook(&u, None, &w).await? }))
+}
+
+/// Change a webhook. What is waiting to be sent is forgotten.
+#[utoipa::path(put, path = "/api/v1/webhooks/{id}", tag = "Account", request_body = Wish, responses((status = 204)))]
+async fn change_webhook(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(id): Path<i64>, Body(w): Body<Wish>) -> Done {
+    app.save_hook(&u, Some(id), &w).await?;
+    DONE
+}
+
+/// Remove a webhook.
+#[utoipa::path(delete, path = "/api/v1/webhooks/{id}", tag = "Account", responses((status = 204)))]
+async fn remove_webhook(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(id): Path<i64>) -> Done {
+    app.remove_hook(&u, id).await?;
+    DONE
+}
+
+/// Send an example to a webhook now.
+#[utoipa::path(post, path = "/api/v1/webhooks/{id}/test", tag = "Account", responses((status = 200, body = Said)))]
+async fn test_webhook(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path(id): Path<i64>) -> Answer<Said> {
+    Ok(Json(Said { said: app.test_hook(&u, id).await? }))
 }

@@ -13,7 +13,7 @@ Distrakkl has been rewritten from the ground up. Your shows, history, rankings, 
 - **Filter by anything:** genre, language, country, network, age rating, status, kind of show, rating, keyword and service. The filters open beside the calendar, which changes as you press + or −, and say how many titles each choice hides. Every press is kept, and Undo takes it back.
 - **No more doubles.** When a show comes back as a new one, some services list its new season under the old show too. That second one is left out.
 - **Watching and Hide** on every title. Watching puts it on your Distrakt, and films on Intend to watch.
-- **See what changed** since you last looked, month by month.
+- **See what is new.** When titles have appeared on a month, a button at the edge of the screen lists them. Point at one for its card, press it for the details, and mark or hide it right there. The list stays until you press Got it.
 - **Share** beside the calendar: shared pages, their preview pictures and calendars for other apps, all in one panel that can be made wider.
 - **Send titles to Sonarr, Radarr or Seerr** from their cards, which say what each server has already.
 - **Subscribe** to any calendar from Google Calendar, Apple Calendar or Outlook.
@@ -33,6 +33,9 @@ Distrakkl has been rewritten from the ground up. Your shows, history, rankings, 
 - **Help me rank** finds a title's place with a few questions. On a phone you swipe, and the one that wins wears the crown.
 - **Rank one tier.** Drop a pile of titles in a tier, press Rank on it, and answer which is better until they're in order. Nothing leaves the tier, and you can stop and carry on later.
 - **Start from your ratings** at Trakt, Simkl or TMDB.
+
+### Webhooks
+- **Tell other apps** when you mark something as watching, stop, hide or finish it, or when something new appears on a calendar. Paste in the address the other app gives you, under Account, Connections. The usual message suits Discord and Slack, and you can write your own for anything else.
 
 ### Emails
 - **Ask for your week or your posts by email,** if your administrator has set up email.

@@ -212,6 +212,8 @@ mod tests {
         ("/admin/provider/try", &[]),
         ("/admin/provider/leave", &["delete /admin/provider"]),
         ("/calendar/filter", &["patch /me/settings", "post /me/filter/undo"]),
+        ("/calendar/new", &["delete /calendar/{kind}/{month}/new"]),
+        ("/account/webhooks/{id}", &["post /webhooks", "put /webhooks/{id}", "delete /webhooks/{id}", "post /webhooks/{id}/test"]),
         ("/calendar/look", &["patch /me/settings"]),
         ("/calendar/send", &["post /servers/{kind}/titles"]),
         ("/calendar/start", &["patch /me/settings"]),
@@ -298,6 +300,8 @@ mod tests {
             include_str!("ranker.rs"),
             include_str!("news.rs"),
             include_str!("servers.rs"),
+            include_str!("arrivals.rs"),
+            include_str!("hooks.rs"),
             include_str!("share.rs"),
             include_str!("title.rs"),
         ];

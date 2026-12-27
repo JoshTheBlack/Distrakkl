@@ -1,5 +1,6 @@
 mod admin;
 mod api;
+mod arrivals;
 mod auth;
 mod backup;
 mod calendar;
@@ -12,6 +13,7 @@ mod error;
 mod facts;
 mod feeds;
 mod history;
+mod hooks;
 mod ids;
 mod images;
 mod import;
@@ -98,6 +100,8 @@ pub struct App {
     guessing: Mutex<()>,
     guesses: SyncMutex<limits::Tries>,
     mailed: SyncMutex<limits::Tries>,
+    /// How often someone tried out a webhook.
+    tested: SyncMutex<limits::Tries>,
     usage: SyncMutex<HashMap<i64, (i64, u32)>>,
     /// What people's Sonarr, Radarr and Seerr have.
     shelves: shelves::Shelves,
@@ -247,6 +251,7 @@ async fn run() -> Result<(), String> {
         guessing: Default::default(),
         guesses: Default::default(),
         mailed: Default::default(),
+        tested: Default::default(),
         shelves: Default::default(),
         usage: Default::default(),
         networks: Default::default(),

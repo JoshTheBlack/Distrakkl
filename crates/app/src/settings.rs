@@ -436,6 +436,9 @@ impl App {
         for r in self.db.rows("SELECT hash, data FROM ticket WHERE kind = 'invite'", &[]).await? {
             renew("invite", r.text(1), "UPDATE ticket SET data = ? WHERE hash = ?", &vals![r.text(0)]);
         }
+        for r in self.db.rows("SELECT id, secret FROM hook", &[]).await? {
+            renew(&format!("hook/{}", r.int(0)), r.text(1), "UPDATE hook SET secret = ? WHERE id = ?", &vals![r.int(0)]);
+        }
         for r in self.db.rows("SELECT id, body FROM mail", &[]).await? {
             renew("mail", r.text(1), "UPDATE mail SET body = ? WHERE id = ?", &vals![r.int(0)]);
         }

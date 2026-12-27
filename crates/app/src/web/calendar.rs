@@ -4,6 +4,7 @@
 //! needed to change it.
 
 use super::{
+    arrivals,
     assets::{self, icon},
     filters::{self, stay},
     servers::on_card,
@@ -62,6 +63,7 @@ pub enum View {
 pub enum Side {
     Nothing,
     Filters,
+    New,
     Share(Sheet),
 }
 
@@ -134,6 +136,7 @@ impl Q {
             left_out: get("left_out").is_some(),
             side: match (get("filters"), get("share")) {
                 (Some(_), _) => Side::Filters,
+                _ if get("new").is_some() => Side::New,
                 (_, Some(s)) => Side::Share(Sheet::read(s, get("picture"))),
                 _ => Side::Nothing,
             },
@@ -152,7 +155,12 @@ impl Q {
         }
     }
 
-    fn ask(&self) -> Ask {
+    /// Whether it is a whole month of a calendar that can say what is new on it.
+    pub fn by_month(&self) -> bool {
+        self.view == View::Month && self.kind != Kind::All
+    }
+
+    pub fn ask(&self) -> Ask {
         let (from, to) = self.span();
         Ask { hidden: self.hidden, left_out: self.left_out, find: self.find, ..Ask::new(self.kind, from, to, self.filter.clone()) }
     }
@@ -187,6 +195,7 @@ impl Q {
         match self.side {
             Side::Nothing => {}
             Side::Filters => drop(q.append_pair("filters", "open")),
+            Side::New => drop(q.append_pair("new", "open")),
             Side::Share(Sheet::All) => drop(q.append_pair("share", "open")),
             Side::Share(Sheet::New) => drop(q.append_pair("share", "new")),
             Side::Share(Sheet::Feed) => drop(q.append_pair("share", "feed")),
@@ -246,9 +255,12 @@ async fn show(State(app): State<Arc<App>>, u: User, headers: HeaderMap, RawQuery
     {
         return Ok(shell::side(share::panel(&app, &u, &q, sheet).await?).into_response());
     }
-    let since = app.last_look(&u).await?;
     let written = app.written.load(Relaxed);
-    let mut found = app.calendar(&u, &Ask { since, ..q.ask() }).await?;
+    let mut found = if q.by_month() {
+        app.month_with_news(&u, q.month(), &q.ask()).await?
+    } else {
+        app.calendar(&u, &Ask { since: app.last_look(&u).await?, ..q.ask() }).await?
+    };
     let overview = overview_of(&q);
     if !overview {
         app.dress(&u, &mut found.cards).await?;
@@ -266,6 +278,8 @@ async fn show(State(app): State<Arc<App>>, u: User, headers: HeaderMap, RawQuery
     } else if q.side == Side::Filters {
         let all = app.calendar(&u, &Ask { hidden: true, left_out: true, ..q.ask() }).await?;
         filters::panel(&u, &q, &found, &all, &app.networks(u.today()).await?)
+    } else if q.side == Side::New {
+        arrivals::panel(&u, &q, &found)
     } else {
         html! {}
     };
@@ -281,7 +295,7 @@ async fn show(State(app): State<Arc<App>>, u: User, headers: HeaderMap, RawQuery
         },
     };
     let body = html! {
-        (edge(&u, &q))
+        (edge(&u, &q, &found))
         @if q.view != View::Week && !overview { (strip_of(&q, &found)) }
         // Asks now and then whether anything was added or moved since the page was made.
         div hx-get={ (q.at("changed")) "&was=" (found.version) "&written=" (written) } hx-trigger="every 60s" hx-swap="outerHTML" {}
@@ -439,8 +453,8 @@ fn looks(u: &User, q: &Q, views: &[crate::calendar::View]) -> Html {
     }
 }
 
-/// What the calendar leaves out, as two tabs at the edge of the screen.
-fn edge(u: &User, q: &Q) -> Html {
+/// Tabs at the edge of the screen: what is new, and what the calendar leaves out.
+fn edge(u: &User, q: &Q, found: &Found) -> Html {
     let filtered = !q.filter.is_empty();
     let class = match (filtered, u.prefs.paused && !q.own) {
         (_, true) => "tab paused",
@@ -451,7 +465,8 @@ fn edge(u: &User, q: &Q) -> Html {
     let hidden = Q { hidden: !q.hidden, filter: q.filter.clone(), ..*q }.here();
     let tab = |i: &str, words: &str| html! { (icon(i)) span.words { (words) } };
     html! {
-        nav.edge aria-label="What is left out" {
+        nav.edge aria-label="What is new and what is left out" {
+            (arrivals::tab(q, found, false))
             (stay(&panel, tab("filter", "Filters"), class))
             @if q.hidden { (stay(&hidden, tab("eye", "Showing Not Watching"), "tab")) }
             @else { (stay(&hidden, tab("hide", "Hiding Not Watching"), "tab on")) }
@@ -746,9 +761,16 @@ pub fn card(u: &User, c: &Card, acts: bool, to: &str) -> Html {
 
 /// Watching and Hide. Pressing the one that is on takes it back.
 pub fn buttons(u: &User, title: i64, season: i64, mark: Mark) -> Html {
+    buttons_on(u, title, season, mark, false)
+}
+
+/// With `everywhere` they take the place of all of the same title and season on a page.
+pub fn buttons_on(u: &User, title: i64, season: i64, mark: Mark, everywhere: bool) -> Html {
+    let on = format!("{title}-{season}");
+    let swap = everywhere.then(|| format!("outerHTML:[data-marks='{on}']"));
     let (w, h) = (mark == Mark::Watching, mark == Mark::Hidden);
     html! {
-        form.acts method="post" action="/mark" hx-post="/mark" hx-target="this" hx-swap="outerHTML" {
+        form.acts method="post" action="/mark" hx-post="/mark" hx-target="this" hx-swap="none" data-marks=(on) hx-swap-oob=[swap] {
             (csrf(u))
             input type="hidden" name="title" value=(title);
             input type="hidden" name="season" value=(season);
@@ -771,7 +793,12 @@ async fn mark(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
         return Ok(p.done());
     }
     let mark = app.mark_of(p.user.id, title).await?;
-    Ok(buttons(&p.user, title, season, mark).into_response())
+    let mut r = arrivals::after(&app, &p.user, &p.back, title, season, mark).await?.into_response();
+    if mark == Mark::Hidden {
+        // The page takes its cards away, unless it is one that shows what is hidden.
+        r.headers_mut().insert("hx-trigger-after-swap", format!("{{\"gone\":{title}}}").parse().expect("a number"));
+    }
+    Ok(r)
 }
 
 /// How much is on each day of a month, for the calendar with every episode.

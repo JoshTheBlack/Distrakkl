@@ -4,7 +4,7 @@ use super::{Address, Answer, Asked, Body, DONE, Done, Made, Said, day_of, month_
 use crate::{
     App,
     auth::KeyUser,
-    calendar::{Ask, Found, Kind, Mark, Tally, View, parse_query},
+    calendar::{Ask, Card, Found, Kind, Mark, Tally, View, parse_query},
     distrakt::{Details, Viewing, When},
     error::{ApiFail, Fail},
     feeds::Feed,
@@ -28,6 +28,7 @@ pub fn routes() -> OpenApiRouter<Arc<App>> {
         .routes(routes!(calendar))
         .routes(routes!(networks))
         .routes(routes!(counts))
+        .routes(routes!(news, seen_news))
         .routes(routes!(views, save_view))
         .routes(routes!(remove_view))
         .routes(routes!(feeds, make_feed))
@@ -133,6 +134,26 @@ async fn calendar(State(app): State<Arc<App>>, KeyUser(u): KeyUser, RawQuery(raw
 #[utoipa::path(get, path = "/api/v1/calendar/{kind}/{month}/counts", tag = "Calendar", params(("kind" = Kind, Path), ("month" = String, Path)), responses((status = 200, body = Vec<Tally>)))]
 async fn counts(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path((kind, month)): Path<(Kind, String)>) -> Answer<Vec<Tally>> {
     Ok(Json(app.tallies(&u, kind, month_of(&month)?).await?))
+}
+
+/// What is new on a month of a calendar since you last said that you've seen it, with your usual
+/// filter. The first time, it is what came after your last visit to that page.
+#[utoipa::path(get, path = "/api/v1/calendar/{kind}/{month}/new", tag = "Calendar", params(("kind" = Kind, Path), ("month" = String, Path)), responses((status = 200, body = Vec<Card>)))]
+async fn news(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path((kind, month)): Path<(Kind, String)>) -> Answer<Vec<Card>> {
+    let month = month_of(&month)?;
+    let (from, to) = Ask::month(month);
+    let ask = Ask::new(kind, from, to, u.prefs.usual(kind == Kind::Movies));
+    let mut cards = app.month_with_news(&u, month, &ask).await?.cards;
+    cards.retain(|c| c.new);
+    app.dress(&u, &mut cards).await?;
+    Ok(Json(cards))
+}
+
+/// Say that you've seen all that is new on a month, whatever your filter.
+#[utoipa::path(delete, path = "/api/v1/calendar/{kind}/{month}/new", tag = "Calendar", params(("kind" = Kind, Path), ("month" = String, Path)), responses((status = 204)))]
+async fn seen_news(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Path((kind, month)): Path<(Kind, String)>) -> Done {
+    app.seen_news(&u, kind, month_of(&month)?, None).await?;
+    DONE
 }
 
 /// The networks with the most on these weeks, for filtering by.

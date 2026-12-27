@@ -2,11 +2,13 @@
 
 pub mod account;
 pub mod admin;
+mod arrivals;
 pub mod assets;
 pub mod calendar;
 pub mod distrakt;
 mod docs;
 mod filters;
+mod hooks;
 pub mod news;
 pub mod ranker;
 mod servers;
@@ -36,11 +38,13 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(account::routes())
         .merge(admin::routes())
         .merge(calendar::routes())
+        .merge(arrivals::routes())
         .merge(title::routes())
         .merge(distrakt::routes())
         .merge(ranker::routes())
         .merge(share::routes())
         .merge(servers::routes())
+        .merge(hooks::routes())
         .merge(news::routes())
         .route("/login", get(auth::login_page))
         .route("/logout", post(auth::logout))

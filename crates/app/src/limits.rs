@@ -46,6 +46,12 @@ impl App {
         if taken { Ok(()) } else { Err(Fail::new(429, "That's a lot of emails in a short time. Wait 15 minutes and try again.")) }
     }
 
+    /// Counts a webhook someone tries out.
+    pub fn allow_test(&self, person: i64) -> Res<()> {
+        let taken = self.tested.lock().unwrap_or_else(|e| e.into_inner()).take(&person.to_string(), now());
+        if taken { Ok(()) } else { Err(Fail::new(429, "That's a lot of tests in a short time. Wait 15 minutes and try again.")) }
+    }
+
     /// Keeps a runaway script or a stolen session from slowing the app down for everyone.
     pub fn allow(&self, who: i64) -> Res<()> {
         let mut map = self.usage.lock().unwrap_or_else(|e| e.into_inner());

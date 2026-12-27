@@ -5,6 +5,7 @@ use crate::{
     auth::User,
     distrakt::maybe_date,
     error::{Fail, Res},
+    hooks::Event,
     ids::{self, now},
     images::{self, Logo},
     libraries::Standing,
@@ -92,6 +93,11 @@ pub struct Ask {
 impl Ask {
     pub fn new(kind: Kind, from: i64, to: i64, filter: Filter) -> Self {
         Self { kind, from, to, filter, hidden: false, left_out: false, mine: false, find: None, since: None }
+    }
+
+    /// The first and last day of a month.
+    pub fn month(month: i64) -> (i64, i64) {
+        (day::month_start(month), day::month_start(month + 1) - 1)
     }
 
     fn mine(&self) -> bool {
@@ -238,6 +244,10 @@ pub struct Found {
     pub left_out: BTreeMap<String, usize>,
     /// How many titles you hid yourself.
     pub hidden: usize,
+    /// Every title and season that is on, whatever anyone's filter makes of it, and whether it has
+    /// been described yet.
+    #[serde(skip)]
+    pub listed: Vec<((i64, i64), bool)>,
     /// Changes when what is listed does, but not with your marks.
     #[serde(skip)]
     pub version: u64,
@@ -362,7 +372,7 @@ impl App {
             out.extend(self.films(q, &mine, &about).await?);
         }
 
-        let mut found = Found::default();
+        let mut found = Found { listed: out.iter().map(|c| ((c.title, c.season), c.described)).collect(), ..Found::default() };
         let (mut hid, mut left): (HashSet<i64>, HashMap<i64, Why>) = Default::default();
         m.watched.extend(&m.watching);
         out.retain_mut(|c| {
@@ -637,6 +647,7 @@ impl App {
     /// Hides a title from the calendar, or stops hiding it. Changes nothing anywhere else.
     pub async fn hide(&self, u: &User, title: i64, on: bool) -> Res<()> {
         self.title_name(title).await?;
+        let was = self.db.count("SELECT COUNT(*) FROM hidden WHERE person = ? AND title = ?", &vals![u.id, title]).await? > 0;
         let s = if on {
             let sql = self.db.dialect().upsert("hidden", &["person", "title"], &["person", "title", "created"], 1);
             Stmt::new(sql, vals![u.id, title, ids::now()])
@@ -644,6 +655,11 @@ impl App {
             Stmt::new("DELETE FROM hidden WHERE person = ? AND title = ?", vals![u.id, title])
         };
         self.db.run(s).await?;
+        match (was, on) {
+            (false, true) => self.tell(u.id, Event::Hidden, title, 0).await,
+            (true, false) => drop(self.untell(u.id, Event::Hidden, title).await?),
+            _ => {}
+        }
         Ok(())
     }
 

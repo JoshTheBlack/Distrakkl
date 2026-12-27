@@ -26,7 +26,7 @@ In order of importance: security, speed, efficiency (image, memory, disk), clean
 - Text people read is plain and short. Comments say why, not what, and don't point to planning documents.
 - Files we didn't write are recorded with a checksum in `crates/app/assets/VENDORED.md`.
 
-There are no database migrations yet. Changing `schema.rs` means starting with a new database, until the first release. After that, raise `SCHEMA` in `main.rs` and add the step there.
+People keep their data in version 2, so a change to `schema.rs` has to work on the database they have. New tables make themselves when the app starts. For anything else, raise `SCHEMA` in `main.rs` and add the step there; an older version then refuses that database, so don't raise it for a new table.
 
 ## Commands
 
