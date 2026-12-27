@@ -6,6 +6,7 @@ mod calendar;
 mod config;
 mod crypto;
 mod distrakt;
+mod doubles;
 mod drawing;
 mod error;
 mod facts;
@@ -102,6 +103,8 @@ pub struct App {
     shelves: shelves::Shelves,
     /// The networks offered in the calendar's filter, and when they were counted.
     networks: SyncMutex<(i64, Arc<Vec<String>>)>,
+    /// Seasons that are listed under two shows, and when they were looked for.
+    doubles: SyncMutex<(i64, Arc<doubles::Seasons>)>,
     /// Their logos, and when they were read.
     logos: SyncMutex<(i64, Arc<HashMap<String, images::Mark>>)>,
     /// Goes up whenever facts about titles are written.
@@ -247,6 +250,7 @@ async fn run() -> Result<(), String> {
         shelves: Default::default(),
         usage: Default::default(),
         networks: Default::default(),
+        doubles: Default::default(),
         logos: Default::default(),
         written: AtomicI64::new(ids::now()),
     });

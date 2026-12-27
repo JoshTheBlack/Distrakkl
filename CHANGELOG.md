@@ -11,6 +11,7 @@ Distrakkl has been rewritten from the ground up. Your shows, history, rankings, 
 
 ### Calendar
 - **Filter by anything:** genre, language, country, network, age rating, status, kind of show, rating, keyword and service. The filters open beside the calendar, which changes as you press + or −, and say how many titles each choice hides. Every press is kept, and Undo takes it back.
+- **No more doubles.** When a show comes back as a new one, some services list its new season under the old show too. That second one is left out.
 - **Watching and Hide** on every title. Watching puts it on your Distrakt, and films on Intend to watch.
 - **See what changed** since you last looked, month by month.
 - **Share** beside the calendar: shared pages, their preview pictures and calendars for other apps, all in one panel that can be made wider.

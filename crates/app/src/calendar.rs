@@ -504,12 +504,13 @@ impl App {
         } else {
             self.db.rows(&sql, &span).await?
         };
+        let doubles = self.doubles_for(u.id).await?;
         let mut place: HashMap<(i64, i64, i64), usize> = HashMap::new();
         let mut out: Vec<Card> = vec![];
         for mut r in rows {
             let (title, season, number, at) = (r.int(0), r.int(1), r.int(2), r.opt_int(4));
             let on = at.map_or(r.int(3), |t| day::of_moment(t, &u.zone));
-            if on < q.from || on > q.to {
+            if on < q.from || on > q.to || (q.find != Some(title) && doubles.contains(&(title, season))) {
                 continue;
             }
             if let Some(&i) = place.get(&(on, title, season)) {
