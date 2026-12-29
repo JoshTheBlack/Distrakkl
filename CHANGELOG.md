@@ -38,6 +38,7 @@ Distrakkl has been rewritten from the ground up. Your shows, history, rankings, 
 - **Tell other apps** when you mark something as watching, stop, hide or finish it, or when something new appears on a calendar. Paste in the address the other app gives you, under Account, Connections.
 - **Discord and Slack get the whole card:** the poster, what it is about, when it is on, ratings, network, genres and links. For any other app you can write yourself what is sent.
 - **Take back a mistake.** What you mark waits 5 seconds before it is sent, or as long as you like.
+- **Turn a webhook off for a while** with its switch, without losing how it is set up.
 
 ### Emails
 - **Ask for your week or your posts by email,** if your administrator has set up email.

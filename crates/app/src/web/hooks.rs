@@ -38,18 +38,36 @@ pub fn list(u: &User, hooks: &[Hook]) -> Html {
                     @for h in hooks {
                         li {
                             span.grow {
-                                b { (h.name) } " " span.tag { @if h.app == Listener::Other { (h.site) } @else { (h.app.label()) } } @if h.paused { " " span.tag { "Paused" } }
+                                b { (h.name) } " " span.tag { @if h.app == Listener::Other { (h.site) } @else { (h.app.label()) } } @if h.paused { " " span.tag { "Off" } }
                                 br;
                                 span.faint { (h.events.iter().map(|e| e.label()).collect::<Vec<_>>().join(" · ")) }
                                 br;
                                 (state(u, h))
                             }
+                            (switch(u, h, true))
                             a.btn.small href={ "/account/webhooks/" (h.id) } { "Change" }
                         }
                     }
                 }
             }
             div.row { @for (_, name, label) in Listener::EVERY { a.btn href={ "/account/webhooks/new?for=" (name) } { "+ " (label) } } }
+        }
+    }
+}
+
+/// Turns a webhook on and off, on the list or on its own page.
+fn switch(u: &User, h: &Hook, listed: bool) -> Html {
+    let to = format!("/account/webhooks/{}", h.id);
+    let part = if listed { "#webhooks" } else { "#hook" };
+    html! {
+        form method="post" action=(to) hx-post=(to) hx-target=(part) hx-select=(part) hx-swap="outerHTML show:none" {
+            (csrf(u))
+            input type="hidden" name="do" value=(if h.paused { "resume" } else { "pause" });
+            @if listed { input type="hidden" name="listed" value="yes"; }
+            button.toggle id={ "on-" (h.id) } role="switch" aria-checked=(if h.paused { "false" } else { "true" }) title=(if h.paused { "Turn it on" } else { "Turn it off for now" }) {
+                span.grow.sr[listed] { @if listed { (h.name) } @else { "Send to " b { (h.site) } } }
+                i {}
+            }
         }
     }
 }
@@ -116,12 +134,12 @@ async fn show(State(app): State<Arc<App>>, u: User, Path(id): Path<String>, Quer
         p { a href=(LIST) { "← Your account" } }
         h1 { (title) }
         @if let Some(h) = &h {
-            section.panel.stack {
-                p { "Sends to " b { (h.site) } @if h.paused { ". It is paused, so nothing is sent." } @else { "." } }
+            section.panel.stack id="hook" {
+                (switch(&u, h, false))
+                @if h.paused { p.dim { "It is off. What happens in the meantime isn't sent later." } }
                 p { (state(&u, h)) }
                 div.row {
                     (act(&u, &to, &[("do", "test")], "small", "Send a test"))
-                    (act(&u, &to, &[("do", if h.paused { "resume" } else { "pause" })], "small", if h.paused { "Resume" } else { "Pause" }))
                     (ask(&u, &to, &[("do", "remove")], "Remove", "Nothing is sent there any more.", "Remove it"))
                 }
             }
@@ -185,7 +203,8 @@ async fn change(State(app): State<Arc<App>>, Path(id): Path<String>, p: Posted) 
                 app: None,
                 delay: None,
             };
-            Some(app.save_hook(u, Some(id), &w).await?)
+            app.save_hook(u, Some(id), &w).await?;
+            f.get("listed").is_empty().then_some(id)
         }
         _ => {
             let paused = match id {

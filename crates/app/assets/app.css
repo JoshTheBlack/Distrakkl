@@ -211,6 +211,7 @@ form:not(:has([value=month]:checked)) > .which { display: none; } .sheet .values
 
 /* --- tracker --- */
 .lines li { display: flex; gap: 10px; align-items: center; padding: 6px 4px; border-bottom: 1px solid var(--line); }
+.lines .toggle { width: auto; padding: 0; }
 .lines .poster { width: 34px; height: 51px; border-radius: 4px; flex: none; }
 .lines .poster.none { font-size: 0; }
 /* A long list is easier to take in side by side than as one column. */
