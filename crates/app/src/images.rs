@@ -122,7 +122,7 @@ impl App {
     }
 
     /// Drawings of the kind that scales are only kept in one size, and wsrv.nl makes dots of them.
-    fn logo_at(&self, path: &str, size: u32, form: &str) -> Option<String> {
+    pub fn logo_at(&self, path: &str, size: u32, form: &str) -> Option<String> {
         let clean = path.starts_with('/') && path.bytes().skip(1).all(|b| b.is_ascii_alphanumeric() || b == b'.');
         if !clean {
             return None;

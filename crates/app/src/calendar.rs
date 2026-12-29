@@ -17,7 +17,7 @@ use distrakkl_rules::{
     ics,
     text::sort_key,
 };
-use distrakkl_store::{Stmt, Val, vals};
+use distrakkl_store::{Row, Stmt, Val, vals};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -287,7 +287,7 @@ pub fn release_label(kind: i64) -> &'static str {
 const ABOUT: &str = "t.name, t.year, t.network, t.country, t.language, t.genres, t.poster, t.runtime, t.popularity, t.status, t.age, t.form, t.rating, t.imdb, t.services, t.described";
 
 /// A card with everything about the title filled in, from a row where `ABOUT` starts at `at`.
-fn card(r: &mut distrakkl_store::Row, at: usize) -> Card {
+fn card(r: &mut Row, at: usize) -> Card {
     Card {
         name: r.take(at),
         year: r.opt_int(at + 1),
@@ -428,6 +428,51 @@ impl App {
         }
         found.cards = out;
         Ok(found)
+    }
+
+    /// The card of one title, whatever is on a calendar: a season's first day, or for season 0 and
+    /// for a season that began before anyone wrote its days down, what is on next. With `finale` the
+    /// day the season ends. A title without any date gets day 0.
+    pub async fn card_of(&self, u: &User, title: i64, season: i64, finale: bool) -> Res<Card> {
+        let sql = format!(
+            "SELECT {ABOUT}, '', t.movie, (SELECT s.poster FROM season s WHERE s.title = t.id AND s.number = ?) FROM title t WHERE t.id = ?"
+        );
+        let mut r = self.db.row(&sql, &vals![season, title]).await?.ok_or_else(|| Fail::missing("title"))?;
+        let mut c = Card { title, season, movie: r.flag(17), ..card(&mut r, 0) };
+        if let Some(p) = r.opt_text(18).filter(|p| !p.is_empty()) {
+            c.poster = p.into();
+        }
+        let today = u.today();
+        if c.movie {
+            let sql = "SELECT kind, day, region FROM movie_release WHERE title = ? AND region IN (?, '') ORDER BY day, kind";
+            let rows = self.db.rows(sql, &vals![title, self.region()]).await?;
+            let home = rows.iter().any(|r| !r.text(2).is_empty());
+            let rows: Vec<_> = rows.iter().filter(|r| home != r.text(2).is_empty()).collect();
+            if let Some(r) = rows.iter().find(|r| r.int(1) >= today).or(rows.last()) {
+                (c.day, c.release) = (r.int(1), release_label(r.int(0)));
+            }
+        } else {
+            let sql =
+                "SELECT season, number, day, at, finale, name, runtime FROM airing WHERE title = ? AND season > 0 ORDER BY season, number";
+            let rows = self.db.rows(sql, &vals![title]).await?;
+            let on = |r: &Row| r.opt_int(3).map_or(r.int(2), |t| day::of_moment(t, &u.zone));
+            let rows: Vec<_> = rows.iter().filter(|r| season == 0 || r.int(0) == season).collect();
+            let first = rows.iter().find(|r| season > 0 && r.int(1) == 1);
+            let last = rows.iter().rfind(|r| finale && r.int(4) > 0);
+            let next = || rows.iter().filter(|r| on(r) >= today).min_by_key(|r| on(r)).or(rows.iter().max_by_key(|r| on(r)));
+            if let Some(r) = last.or(first).or_else(next) {
+                (c.season, c.day, c.at) = (r.int(0), on(r), r.opt_int(3));
+                let same: Vec<_> = rows.iter().filter(|x| x.int(0) == c.season && on(x) == c.day).collect();
+                c.first = same.iter().map(|r| r.int(1)).min().unwrap_or(0);
+                c.last = same.iter().map(|r| r.int(1)).max().unwrap_or(0);
+                c.episodes = same.len() as i64;
+                c.finale = same.iter().map(|r| r.int(4)).max().unwrap_or(0);
+                c.episode_name = r.text(5).into();
+                c.runtime = r.opt_int(6).or(c.runtime);
+            }
+        }
+        self.dress(u, std::slice::from_mut(&mut c)).await?;
+        Ok(c)
     }
 
     /// Adds what is only there to be read: descriptions, how far seasons have got, and links.

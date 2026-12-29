@@ -224,6 +224,7 @@ const THEIRS: &[&str] = &[
     "tally",
     "known",
     "hook",
+    "hook_way",
     "hook_send",
     "share",
     "featured",

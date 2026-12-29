@@ -158,6 +158,8 @@ pub const TABLES: &[Table] = &[
         ],
     )
     .index(&["person"]),
+    // Which app a webhook is for, and how many seconds a mark waits before it is told.
+    table("hook_way", "hook", &[("hook", Int), ("person", Int), ("app", Key), ("delay", Int)]).index(&["person"]),
     table(
         "hook_send",
         "id",

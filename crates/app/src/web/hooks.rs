@@ -9,15 +9,16 @@ use crate::{
     auth::{Posted, User},
     calendar::View,
     error::{Fail, Res},
-    hooks::{Event, Hook, USUAL, WORDS, Wish},
+    hooks::{Event, GRACE, Hook, LONGEST, Listener, USUAL, WORDS, Wish},
 };
 use axum::{
     Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
 use maud::{Html, html};
+use serde::Deserialize;
 use std::sync::Arc;
 
 const LIST: &str = "/account?tab=connections";
@@ -31,13 +32,13 @@ pub fn list(u: &User, hooks: &[Hook]) -> Html {
     html! {
         section.panel.stack id="webhooks" {
             h2 { "Webhooks" }
-            p.dim { "Tell another app when something happens here, such as when you mark a show as watching. The other app gives you an address to paste in." }
+            p.dim { "Tell another app when something happens here, such as when you mark a show as watching. Discord and Slack get a message with the poster and everything on the card." }
             @if !hooks.is_empty() {
                 ul.lines {
                     @for h in hooks {
                         li {
                             span.grow {
-                                b { (h.name) } " " span.tag { (h.site) } @if h.paused { " " span.tag { "Paused" } }
+                                b { (h.name) } " " span.tag { @if h.app == Listener::Other { (h.site) } @else { (h.app.label()) } } @if h.paused { " " span.tag { "Paused" } }
                                 br;
                                 span.faint { (h.events.iter().map(|e| e.label()).collect::<Vec<_>>().join(" · ")) }
                                 br;
@@ -48,7 +49,7 @@ pub fn list(u: &User, hooks: &[Hook]) -> Html {
                     }
                 }
             }
-            p { a.btn href="/account/webhooks/new" { "+ New webhook" } }
+            div.row { @for (_, name, label) in Listener::EVERY { a.btn href={ "/account/webhooks/new?for=" (name) } { "+ " (label) } } }
         }
     }
 }
@@ -75,7 +76,27 @@ fn calendars(chosen: &str, views: &[View]) -> Html {
     }
 }
 
-async fn show(State(app): State<Arc<App>>, u: User, Path(id): Path<String>) -> Res<Html> {
+/// Which app a new webhook is for.
+#[derive(Deserialize)]
+struct New {
+    #[serde(default, rename = "for")]
+    app: String,
+}
+
+/// Where the other app hands out its address.
+fn steps(l: Listener) -> Html {
+    match l {
+        Listener::Discord => {
+            html! { "In Discord, open the channel's settings, then " b { "Integrations" } ", " b { "Webhooks" } ", " b { "New Webhook" } ". Press " b { "Copy Webhook URL" } " and paste it here." }
+        }
+        Listener::Slack => {
+            html! { "At " a href="https://api.slack.com/apps" target="_blank" rel="noreferrer" { "api.slack.com/apps" } ", make an app for your workspace and switch on " b { "Incoming Webhooks" } ". Press " b { "Add New Webhook" } ", choose the channel, and paste the address here." }
+        }
+        Listener::Other => html! { "Make the webhook in the other app and paste its address here." },
+    }
+}
+
+async fn show(State(app): State<Arc<App>>, u: User, Path(id): Path<String>, Query(new): Query<New>) -> Res<Html> {
     let h = match id.as_str() {
         "new" => None,
         id => Some(app.hook(&u, number(id)?).await?),
@@ -84,7 +105,13 @@ async fn show(State(app): State<Arc<App>>, u: User, Path(id): Path<String>) -> R
     let on = |e: Event| h.as_ref().map_or(e == Event::Watching, |h| h.events.contains(&e));
     let body = h.as_ref().map_or("", |h| h.body.as_str());
     let to = format!("/account/webhooks/{id}");
-    let title = if h.is_some() { "Webhook" } else { "New webhook" };
+    let whose = h.as_ref().map(|h| h.app).or(Listener::parse(&new.app)).unwrap_or(Listener::Other);
+    let title = match (&h, whose) {
+        (Some(_), Listener::Other) => "Webhook".to_string(),
+        (Some(_), l) => format!("{} webhook", l.label()),
+        (None, Listener::Other) => "New webhook".into(),
+        (None, l) => format!("New {} webhook", l.label()),
+    };
     let page_body = html! {
         p { a href=(LIST) { "← Your account" } }
         h1 { (title) }
@@ -101,27 +128,32 @@ async fn show(State(app): State<Arc<App>>, u: User, Path(id): Path<String>) -> R
         }
         form.panel.stack method="post" action=(to) {
             (csrf(&u))
-            label { "Name" input name="name" value=(h.as_ref().map_or("", |h| &h.name)) maxlength="60" placeholder="Where it goes, such as Discord" required; }
+            input type="hidden" name="app" value=(whose.name());
+            label { "Name" input name="name" value=(h.as_ref().map_or("", |h| &h.name)) maxlength="60" placeholder="Where it goes, such as the TV channel" required; }
             label { "Address"
                 input name="url" type="url" maxlength="2000" autocomplete="off" required[h.is_none()] placeholder=(if h.is_some() { "Leave empty to keep the one it has" } else { "https://" });
             }
-            p.faint { "Make the webhook in the other app and paste its address here. It is kept encrypted and not shown again, because whoever has it can use it." }
+            p.faint { (steps(whose)) " It is kept encrypted and not shown again, because whoever has it can use it." }
             fieldset.stack.tight { legend { "Send something when" } @for (e, name, label) in Event::EVERY { (shell::check("events", name, on(e), shell::text(label))) } }
             (calendars(h.as_ref().map_or("", |h| &h.query), &views))
-            details open[!body.is_empty()] {
+            label { "Seconds to wait before sending"
+                input name="delay" type="number" min="0" max=(LONGEST) step="1" required value=(h.as_ref().map_or(GRACE, |h| h.delay));
+            }
+            p.faint { "So that you can take back what you pressed by mistake. What you finish and what is new is sent at once." }
+            @if whose == Listener::Other { details open[!body.is_empty()] {
                 summary { "Write what it sends yourself" }
                 div.stack {
-                    p.dim { "Leave this empty unless the other app asks for something in particular. The usual message works for Discord and Slack as it is, and has everything below for apps that read it." }
+                    p.dim { "Leave this empty unless the other app asks for something in particular. The usual message has everything below." }
                     label { "JSON to send" textarea name="body" rows="8" maxlength="8000" spellcheck="false" placeholder="{\n  \"message\": \"{text}\",\n  \"id\": \"{tmdb_id}\"\n}" { "\n" (body) } }
                     p.dim { "These are filled in, wherever they are in a text:" }
                     dl.facts-list { @for (word, example) in WORDS { dt { code { "{" (word) "}" } } dd { (example) } } }
                 }
-            }
+            } }
             p { button.main { "Save" } }
         }
-        p.faint { "What you press can be taken back for a minute before it is sent. When the other app doesn't answer, it is tried again for about a day." }
+        p.faint { "When the other app doesn't answer, it is tried again for about a day." }
     };
-    Ok(page(&app, &u, title, At::Account, "narrow stack", page_body))
+    Ok(page(&app, &u, &title, At::Account, "narrow stack", page_body))
 }
 
 async fn change(State(app): State<Arc<App>>, Path(id): Path<String>, p: Posted) -> Res<Response> {
@@ -143,7 +175,16 @@ async fn change(State(app): State<Arc<App>>, Path(id): Path<String>, p: Posted) 
         }
         (d @ ("pause" | "resume"), Some(id)) => {
             let h = app.hook(u, id).await?;
-            let w = Wish { name: h.name, url: String::new(), events: h.events, query: h.query, body: h.body, paused: d == "pause" };
+            let w = Wish {
+                name: h.name,
+                url: String::new(),
+                events: h.events,
+                query: h.query,
+                body: h.body,
+                paused: d == "pause",
+                app: None,
+                delay: None,
+            };
             Some(app.save_hook(u, Some(id), &w).await?)
         }
         _ => {
@@ -159,6 +200,8 @@ async fn change(State(app): State<Arc<App>>, Path(id): Path<String>, p: Posted) 
                 query: text("query"),
                 body: text("body"),
                 paused,
+                app: Listener::parse(f.get("app")),
+                delay: Some(f.number("delay")?),
             };
             Some(app.save_hook(u, id, &w).await?)
         }

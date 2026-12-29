@@ -27,6 +27,7 @@ mod listing;
 mod lookup;
 mod mail;
 mod mail_page;
+mod messages;
 mod names;
 mod net;
 mod passkey;

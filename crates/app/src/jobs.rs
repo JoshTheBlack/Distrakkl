@@ -60,16 +60,21 @@ impl App {
             }
         }
         loop {
+            // Listening from here on, so that a call during the work isn't missed.
+            let woken = self.wake.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
             for (name, every) in &jobs {
                 let due = self.db.count("SELECT COUNT(*) FROM job WHERE name = ? AND due <= ?", &vals![*name, now()]).await;
                 if due.unwrap_or(0) == 0 {
                     continue;
                 }
                 let started = now();
-                // Anything that sets it back to 0 from here on is asking for another run after this
+                // Anything that makes it earlier from here on is asking for another run after this
                 // one. Should the app stop half-way, it is tried again within the hour.
+                let again = started + (*every).min(HOUR);
                 let sql = "UPDATE job SET due = ? WHERE name = ?";
-                if let Err(e) = self.db.run(Stmt::new(sql, vals![started + (*every).min(HOUR), *name])).await {
+                if let Err(e) = self.db.run(Stmt::new(sql, vals![again, *name])).await {
                     tracing::error!("a job couldn't be started: {e}");
                     continue;
                 }
@@ -89,17 +94,32 @@ impl App {
                 if note != "Nothing to do" {
                     tracing::info!(job = name, seconds = now() - started, "{note}");
                 }
-                let sql = "UPDATE job SET due = CASE WHEN due = 0 THEN 0 ELSE ? END, ran = ?, failed = CASE WHEN ? = 1 THEN failed + 1 ELSE 0 END, note = ? WHERE name = ?";
-                if let Err(e) = self.db.run(Stmt::new(sql, vals![now() + wait, now(), failed, note, *name])).await {
+                let sql = "UPDATE job SET due = CASE WHEN due < ? THEN due ELSE ? END, ran = ?, failed = CASE WHEN ? = 1 THEN failed + 1 ELSE 0 END, note = ? WHERE name = ?";
+                if let Err(e) = self.db.run(Stmt::new(sql, vals![again, now() + wait, now(), failed, note, *name])).await {
                     tracing::error!("a job's result couldn't be saved: {e}");
                     tokio::time::sleep(Duration::from_secs(30)).await;
                 }
             }
+            // Something can be wanted at a certain second. One that is late already gets its breath.
+            let mut next = 30;
+            for (name, _) in &jobs {
+                if let Ok(Some(r)) = self.db.row("SELECT due FROM job WHERE name = ?", &vals![*name]).await {
+                    next = next.min(r.int(0) - now());
+                }
+            }
             tokio::select! {
-                _ = self.wake.notified() => {}
-                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                _ = woken => {}
+                _ = tokio::time::sleep(Duration::from_secs(next.max(1) as u64)) => {}
             }
         }
+    }
+
+    /// Has a job run no later than this, and leaves it alone when it is due sooner.
+    pub async fn run_by(&self, name: &str, when: i64) -> Res<()> {
+        if self.db.run(Stmt::new("UPDATE job SET due = ? WHERE name = ? AND due > ?", vals![when, name, when])).await? > 0 {
+            self.wake.notify_waiters();
+        }
+        Ok(())
     }
 
     pub async fn run_soon(&self, name: &str) -> Res<()> {
