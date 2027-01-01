@@ -30,7 +30,7 @@ pub struct Upgrade {
 }
 
 /// What each table holds, in the words people know. The rest are details of these.
-const MOVED: [(&str, &str); 15] = [
+const MOVED: [(&str, &str); 16] = [
     ("person", "People"),
     ("passkey", "Passkeys"),
     ("identity", "Accounts at the sign-in provider"),
@@ -43,6 +43,7 @@ const MOVED: [(&str, &str); 15] = [
     ("play", "Episodes and films watched"),
     ("tracked", "Seasons on Distrakt"),
     ("to_watch", "Films to watch"),
+    ("backlog", "Titles in a Backlog"),
     ("month_line", "Lines of monthly posts"),
     ("board", "Ranking boards"),
     ("board_item", "Ranked titles"),

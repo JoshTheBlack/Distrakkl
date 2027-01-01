@@ -55,6 +55,9 @@ pub struct Tracked {
     /// When a film was put on the list to watch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to_watch: Option<i64>,
+    /// What of it was put off.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub backlog: Vec<PutOff>,
     /// When it was hidden from the calendar.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hidden: Option<i64>,
@@ -73,6 +76,16 @@ pub struct Season {
     /// watching, rewatch or dismissed.
     pub state: String,
     pub added: i64,
+}
+
+/// A season in the Backlog, or the film when `season` is 0.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct PutOff {
+    pub season: i64,
+    pub added: i64,
+    /// When it was started again, or 0.
+    #[serde(default)]
+    pub since: i64,
 }
 
 /// A line in a month's record.
@@ -137,6 +150,9 @@ impl App {
         for r in self.db.rows("SELECT title, added FROM to_watch WHERE person = ?", &vals![u.id]).await? {
             all.entry(r.int(0)).or_default().to_watch = Some(r.int(1));
         }
+        for r in self.db.rows("SELECT title, season, added, since FROM backlog WHERE person = ? ORDER BY season", &vals![u.id]).await? {
+            all.entry(r.int(0)).or_default().backlog.push(PutOff { season: r.int(1), added: r.int(2), since: r.int(3) });
+        }
         for r in self.db.rows("SELECT title, created FROM hidden WHERE person = ?", &vals![u.id]).await? {
             all.entry(r.int(0)).or_default().hidden = Some(r.int(1));
         }
@@ -198,6 +214,7 @@ impl App {
         // Keyed as the tables are: two entries of a file can turn out to be one title.
         let mut tracked: BTreeMap<(i64, i64), Vec<Val>> = BTreeMap::new();
         let mut to_watch: BTreeMap<i64, Vec<Val>> = BTreeMap::new();
+        let mut backlog: BTreeMap<(i64, i64), Vec<Val>> = BTreeMap::new();
         let mut hidden: BTreeMap<i64, Vec<Val>> = BTreeMap::new();
         let mut lines: BTreeMap<(i64, i64, i64, &str), Vec<Val>> = BTreeMap::new();
         let mut plays: BTreeMap<(i64, i64, i64, i64), &str> = BTreeMap::new();
@@ -217,6 +234,9 @@ impl App {
             if let Some(at) = t.to_watch {
                 to_watch.insert(id, vals![u.id, id, past(at)].to_vec());
             }
+            for s in t.backlog.iter().filter(|s| SEASONS.contains(&s.season) && t.movie == (s.season == 0)) {
+                backlog.insert((id, s.season), vals![u.id, id, s.season, past(s.added), past(s.since)].to_vec());
+            }
             if let Some(at) = t.hidden {
                 hidden.insert(id, vals![u.id, id, past(at)].to_vec());
             }
@@ -233,12 +253,14 @@ impl App {
                 }
             }
         }
+        // Something is either on the list or put off.
+        backlog.retain(|k, _| !tracked.contains_key(k) && !(k.1 == 0 && to_watch.contains_key(&k.0)));
         let play = ["person", "title", "season", "number", "at", "service", "ref"];
         let rows = |own: bool| {
             let some = plays.iter().filter(|p| (*p.1 == "here") == own);
             some.map(|(k, from)| vals![u.id, k.0, k.1, k.2, k.3, *from, ""].to_vec()).collect::<Vec<_>>()
         };
-        let mut steps: Vec<Stmt> = ["tracked", "to_watch", "hidden", "month_line"]
+        let mut steps: Vec<Stmt> = ["tracked", "to_watch", "backlog", "hidden", "month_line"]
             .map(|t| Stmt::new(format!("DELETE FROM {t} WHERE person = ?"), vals![u.id]))
             .into();
         steps.push(Stmt::new("DELETE FROM play WHERE person = ? AND service = 'here'", vals![u.id]));
@@ -250,6 +272,8 @@ impl App {
             tracked.into_values().collect(),
         ));
         steps.extend(self.db.upserts("to_watch", &["person", "title"], &["person", "title", "added"], to_watch.into_values().collect()));
+        let put_off = ["person", "title", "season", "added", "since"];
+        steps.extend(self.db.upserts("backlog", &put_off[..3], &put_off, backlog.into_values().collect()));
         steps.extend(self.db.upserts("hidden", &["person", "title"], &["person", "title", "created"], hidden.into_values().collect()));
         steps.extend(self.db.upserts("month_line", &["person", "month", "title", "season", "kind"], &line, lines.into_values().collect()));
         steps.extend(self.db.upserts("play", &play[..5], &play, rows(true)));

@@ -232,6 +232,7 @@ const THEIRS: &[&str] = &[
     "play",
     "tracked",
     "to_watch",
+    "backlog",
     "month_line",
     "board",
 ];

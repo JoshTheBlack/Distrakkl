@@ -191,6 +191,8 @@ pub struct Month {
     pub returning: Vec<Line>,
     /// On your list, and starting after this month or on a day nobody has said yet.
     pub later: Vec<Line>,
+    /// What you put off. It isn't in any post.
+    pub backlog: Vec<Line>,
     /// Your history is being read for the first time, so nothing is decided yet.
     pub reading: bool,
 }
@@ -388,6 +390,7 @@ impl App {
     /// Brings the record up to date with the calendar and the plays. Returns the list as it is
     /// after that.
     async fn bring_up_to_date(&self, u: &User) -> Res<Vec<Line>> {
+        self.taken_up(u.id).await?;
         let (list, this) = (self.tracked(u.id).await?, day::month_of(u.today()));
         self.reopen(u, this).await?;
         let wanted: Vec<_> = list
@@ -562,8 +565,12 @@ impl App {
                 (if matches!(g.part, Part::New | Part::Returning) { l.first } else { None }, sort_key(&l.name), l.season)
             });
         }
-        let mut later = vec![];
+        let (mut later, mut backlog) = (vec![], vec![]);
         if current {
+            let rows = self.db.rows("SELECT title, season, since FROM backlog WHERE person = ?", &vals![u.id]).await?;
+            let wanted: Vec<_> = rows.iter().map(|r| (r.int(0), r.int(1), r.int(2))).collect();
+            backlog = self.describe(u, &wanted).await?;
+            backlog.sort_by_cached_key(|l| (sort_key(&l.name), l.season));
             let ahead = |l: &Line| l.unfiled.is_none() && l.watched == 0 && l.first.is_none_or(|d| day::month_of(d) > this);
             later = open.into_iter().filter(|l| ahead(l)).collect();
             later.sort_by_cached_key(|l| (l.first.unwrap_or(i64::MAX), sort_key(&l.name)));
@@ -578,6 +585,7 @@ impl App {
             questions: if decide { self.questions(u).await? } else { vec![] },
             returning: if decide { self.returning(u).await? } else { vec![] },
             later,
+            backlog,
             reading,
         })
     }
@@ -598,6 +606,7 @@ impl App {
     async fn questions(&self, u: &User) -> Res<Vec<Question>> {
         let sql = "SELECT p.title, p.season, MAX(p.at), COUNT(DISTINCT p.number) FROM play p WHERE p.person = ? AND p.season > 0 AND p.number > 0 AND p.at > ?
             AND NOT EXISTS (SELECT 1 FROM tracked t WHERE t.person = p.person AND t.title = p.title AND t.season = p.season)
+            AND NOT EXISTS (SELECT 1 FROM backlog b WHERE b.person = p.person AND b.title = p.title AND b.season = p.season)
             AND NOT EXISTS (SELECT 1 FROM month_line m WHERE m.person = p.person AND m.title = p.title AND m.season = p.season AND m.kind = 'later' AND m.month = ?)
             GROUP BY p.title, p.season";
         let recent = self.db.rows(sql, &vals![u.id, now() - RECENT, day::month_of(u.today())]).await?;
@@ -637,9 +646,10 @@ impl App {
         let sql = "SELECT s.title, s.number FROM season s WHERE s.number > 1 AND s.first BETWEEN ? AND ?
             AND EXISTS (SELECT 1 FROM play p WHERE p.person = ? AND p.title = s.title AND p.season = s.number - 1)
             AND NOT EXISTS (SELECT 1 FROM tracked t WHERE t.person = ? AND t.title = s.title AND t.season = s.number)
+            AND NOT EXISTS (SELECT 1 FROM backlog b WHERE b.person = ? AND b.title = s.title AND b.season = s.number)
             AND NOT EXISTS (SELECT 1 FROM hidden h WHERE h.person = ? AND h.title = s.title)
             AND NOT EXISTS (SELECT 1 FROM month_line m WHERE m.person = ? AND m.title = s.title AND m.season = s.number AND (m.kind <> 'later' OR m.month = ?))";
-        let args = vals![day::month_start(this), day::month_start(this + 2) - 1, u.id, u.id, u.id, u.id, this];
+        let args = vals![day::month_start(this), day::month_start(this + 2) - 1, u.id, u.id, u.id, u.id, u.id, this];
         let new: Vec<(i64, i64)> = self.db.rows(sql, &args).await?.iter().map(|r| (r.int(0), r.int(1))).collect();
         let before: Vec<_> = new.iter().map(|n| (n.0, n.1 - 1, 0)).collect();
         let liked: HashSet<i64> = self.describe(u, &before).await?.iter().filter(|l| l.watched * 2 > l.total).map(|l| l.title).collect();
@@ -688,7 +698,7 @@ impl App {
         let steps = match (on, movie) {
             (true, true) => {
                 let sql = self.db.dialect().upsert("to_watch", &["person", "title"], &["person", "title", "added"], 1);
-                vec![Stmt::new(sql, vals![u.id, title, now()]), unhide(u.id, title)]
+                vec![Stmt::new(sql, vals![u.id, title, now()]), not_put_off(u.id, title, 0), unhide(u.id, title)]
             }
             (true, false) => {
                 let season = match season.filter(|s| *s > 0) {
@@ -698,6 +708,9 @@ impl App {
                 which = season;
                 if before.contains(&season) {
                     vec![unhide(u.id, title)]
+                } else if let Some((since, _)) = self.is_put_off(u.id, title, season).await? {
+                    let [gone, back] = self.back(u.id, title, season, since, now());
+                    vec![gone, back, unhide(u.id, title)]
                 } else {
                     vec![self.track(u.id, title, season, "watching", now()), unhide(u.id, title)]
                 }
@@ -729,11 +742,22 @@ impl App {
 
     /// Gives a season up, writing down how it stood.
     pub async fn abandon(&self, u: &User, title: i64, season: i64) -> Res<()> {
-        let l = self.on_list(u, title, season).await?;
+        if season == 0 {
+            return Err(Fail::bad("Only shows can be abandoned. Remove a film instead."));
+        }
+        let (l, gone) = match self.is_put_off(u.id, title, season).await? {
+            Some((since, _)) => {
+                let l = self.describe(u, &[(title, season, since)]).await?.pop().ok_or_else(|| Fail::missing("title"))?;
+                (l, not_put_off(u.id, title, season))
+            }
+            None => {
+                let sql = "DELETE FROM tracked WHERE person = ? AND title = ? AND season = ?";
+                (self.on_list(u, title, season).await?, Stmt::new(sql, vals![u.id, title, season]))
+            }
+        };
         let form = post::form(&l.item(), u.today());
-        let gone = Stmt::new("DELETE FROM tracked WHERE person = ? AND title = ? AND season = ?", vals![u.id, title, season]).expect(1);
         let line = self.line(u.id, day::month_of(u.today()), (title, season), "abandoned", Some((l.watched, l.total)), &form);
-        self.db.batch(&[gone, line]).await?;
+        self.db.batch(&[gone.expect(1), line]).await?;
         Ok(())
     }
 
@@ -746,12 +770,83 @@ impl App {
         Ok(())
     }
 
-    /// Takes a season off the list without a trace, and without asking about it again.
+    /// When something in someone's Backlog was started again, or 0, and when it was put there.
+    async fn is_put_off(&self, person: i64, title: i64, season: i64) -> Res<Option<(i64, i64)>> {
+        let sql = "SELECT since, added FROM backlog WHERE person = ? AND title = ? AND season = ?";
+        Ok(self.db.row(sql, &vals![person, title, season]).await?.map(|r| (r.int(0), r.int(1))))
+    }
+
+    /// The steps that take something out of the Backlog and put it on the list as of `added`.
+    fn back(&self, person: i64, title: i64, season: i64, since: i64, added: i64) -> [Stmt; 2] {
+        let back = match (season, since) {
+            (0, _) => {
+                let sql = self.db.dialect().upsert("to_watch", &["person", "title"], &["person", "title", "added"], 1);
+                Stmt::new(sql, vals![person, title, added])
+            }
+            (_, 0) => self.track(person, title, season, "watching", added),
+            _ => self.track(person, title, season, "rewatch", since),
+        };
+        [not_put_off(person, title, season).expect(1), back]
+    }
+
+    /// Puts a season or a film off: into the Backlog, and out of this month, those to come and
+    /// their posts. Nothing that was counted is lost.
+    pub async fn put_off(&self, u: &User, title: i64, season: i64) -> Res<()> {
+        let sql = "SELECT movie FROM title WHERE id = ?";
+        let movie = self.db.row(sql, &vals![title]).await?.ok_or_else(|| Fail::missing("title"))?.flag(0);
+        if movie != (season == 0) || !SEASONS.contains(&season) {
+            return Err(Fail::missing("season"));
+        }
+        if self.is_put_off(u.id, title, season).await?.is_some() {
+            return Ok(());
+        }
+        let sql = "SELECT added FROM tracked WHERE person = ? AND title = ? AND season = ? AND state = 'rewatch'";
+        let since = self.db.row(sql, &vals![u.id, title, season]).await?.map_or(0, |r| r.int(0));
+        let columns = ["person", "title", "season", "added", "since"];
+        let mut steps = vec![
+            Stmt::new(self.db.dialect().upsert("backlog", &columns[..3], &columns, 1), vals![u.id, title, season, now(), since]),
+            Stmt::new("DELETE FROM tracked WHERE person = ? AND title = ? AND season = ?", vals![u.id, title, season]),
+            Stmt::new(
+                "DELETE FROM month_line WHERE person = ? AND title = ? AND season = ? AND month >= ? AND kind IN ('new', 'returning', 'abandoned')",
+                vals![u.id, title, season, day::month_of(u.today())],
+            ),
+        ];
+        if movie {
+            steps.push(Stmt::new("DELETE FROM to_watch WHERE person = ? AND title = ?", vals![u.id, title]));
+        }
+        self.db.batch(&steps).await?;
+        self.dealt_with(u.id, title).await
+    }
+
+    /// Takes something out of the Backlog, back to where it would be on the list.
+    pub async fn bring_back(&self, u: &User, title: i64, season: i64) -> Res<()> {
+        let (since, _) = self.is_put_off(u.id, title, season).await?.ok_or_else(|| Fail::missing("title in your Backlog"))?;
+        self.db.batch(&self.back(u.id, title, season, since, now())).await?;
+        Ok(())
+    }
+
+    /// Who watches something they put off has taken it up again, so it goes back on the list.
+    async fn taken_up(&self, person: i64) -> Res<()> {
+        let sql = "SELECT b.title, b.season, b.since, b.added FROM backlog b WHERE b.person = ? AND EXISTS (SELECT 1 FROM play p WHERE p.person = b.person AND p.title = b.title AND p.season = b.season AND (p.number > 0 OR b.season = 0) AND p.at > b.added)";
+        for r in self.db.rows(sql, &vals![person]).await? {
+            // As of when it was put off, so that a film that was seen since counts as done.
+            self.unless_done(&self.back(person, r.int(0), r.int(1), r.int(2), r.int(3))).await?;
+        }
+        Ok(())
+    }
+
+    /// Takes a season off the list without a trace, and without asking about it again. A film
+    /// just leaves the list.
     pub async fn drop_season(&self, u: &User, title: i64, season: i64) -> Res<()> {
         self.title_name(title).await?;
+        if season == 0 {
+            let film = Stmt::new("DELETE FROM to_watch WHERE person = ? AND title = ?", vals![u.id, title]);
+            self.db.batch(&[film, not_put_off(u.id, title, 0)]).await?;
+            return Ok(());
+        }
         let sql = "DELETE FROM month_line WHERE person = ? AND title = ? AND season = ? AND month >= ? AND kind IN ('new', 'returning')";
         let lines = Stmt::new(sql, vals![u.id, title, season, day::month_of(u.today())]);
-        self.db.batch(&[self.track(u.id, title, season, "dismissed", now()), lines]).await?;
+        self.db.batch(&[self.track(u.id, title, season, "dismissed", now()), lines, not_put_off(u.id, title, season)]).await?;
         Ok(())
     }
 
@@ -774,7 +869,7 @@ impl App {
             vals![u.id, title, season],
         );
         let line = self.line(u.id, month, (title, season), "completed", Some((l.total, l.total)), "");
-        self.db.batch(&[gone, line]).await?;
+        self.db.batch(&[gone, line, not_put_off(u.id, title, season)]).await?;
         Ok(())
     }
 
@@ -853,7 +948,7 @@ impl App {
                 self.db.row(sql, &vals![u.id, title, season]).await?.and_then(|r| r.opt_int(0)).unwrap_or(now())
             }
         };
-        self.db.run(self.track(u.id, title, season, "rewatch", since.max(1))).await?;
+        self.db.batch(&[self.track(u.id, title, season, "rewatch", since.max(1)), not_put_off(u.id, title, season)]).await?;
         Ok(())
     }
 
@@ -998,6 +1093,13 @@ impl App {
             seen.entry((id, r.int(0))).or_default().entry(r.int(1)).and_modify(|t| *t = r.int(2).max(*t)).or_insert(r.int(2));
         }
         let list = self.db.rows("SELECT season, state FROM tracked WHERE person = ? AND title = ?", &vals![u.id, id]).await?;
+        let put_off: HashSet<i64> = self
+            .db
+            .rows("SELECT season FROM backlog WHERE person = ? AND title = ?", &vals![u.id, id])
+            .await?
+            .iter()
+            .map(|r| r.int(0))
+            .collect();
         let seasons = counts
             .into_iter()
             .map(|(number, total)| {
@@ -1044,6 +1146,7 @@ impl App {
                     total: total.max(episodes.iter().filter(|e| e.day.is_some()).count() as i64),
                     watched: episodes.iter().filter(|e| e.seen.is_some()).count() as i64,
                     tracked: list.iter().any(|r| r.int(0) == number && r.text(1) != "dismissed"),
+                    put_off: put_off.contains(&number),
                     episodes,
                 }
             })
@@ -1064,6 +1167,7 @@ impl App {
             mark: self.marks(u.id).await?.of(id),
             watching: list.iter().any(|r| r.text(1) != "dismissed")
                 || self.db.count("SELECT COUNT(*) FROM to_watch WHERE person = ? AND title = ?", &vals![u.id, id]).await? > 0,
+            put_off: t.movie && put_off.contains(&0),
             own_history: self.keeps_own_history(u.id).await?,
             last_seen: seen.get(&(id, 0)).and_then(|s| s.get(&0)).copied().filter(|_| t.movie),
             times: if t.movie { plays } else { 0 },
@@ -1073,6 +1177,10 @@ impl App {
             title: t,
         })
     }
+}
+
+fn not_put_off(person: i64, title: i64, season: i64) -> Stmt {
+    Stmt::new("DELETE FROM backlog WHERE person = ? AND title = ? AND season = ?", vals![person, title, season])
 }
 
 fn unhide(person: i64, title: i64) -> Stmt {
@@ -1107,6 +1215,8 @@ pub struct SeasonDetails {
     pub watched: i64,
     /// Whether it's on your list.
     pub tracked: bool,
+    /// Whether it's in your Backlog.
+    pub put_off: bool,
     pub episodes: Vec<Episode>,
 }
 
@@ -1138,6 +1248,8 @@ pub struct Details {
     pub picture: Option<String>,
     pub mark: crate::calendar::Mark,
     pub watching: bool,
+    /// Whether it's a film in your Backlog. Seasons of a show say so themselves.
+    pub put_off: bool,
     /// Whether no service is linked that says what you watch.
     pub own_history: bool,
     /// For a film: when you last saw it, and how many times.

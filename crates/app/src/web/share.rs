@@ -409,8 +409,8 @@ async fn visit_title(
     }
     let mut d = app.details(&s.owner, id).await?;
     // What the owner has seen and marked is theirs to tell.
-    (d.mark, d.watching, d.own_history) = (Mark::None, false, false);
-    d.seasons.iter_mut().for_each(|x| x.tracked = false);
+    (d.mark, d.watching, d.put_off, d.own_history) = (Mark::None, false, false, false);
+    d.seasons.iter_mut().for_each(|x| (x.tracked, x.put_off) = (false, false));
     if !s.page.seen {
         d.last_seen = None;
         d.seasons.iter_mut().for_each(|x| {

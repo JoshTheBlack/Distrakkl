@@ -148,7 +148,7 @@ impl App {
     }
 
     pub async fn links(&self, person: i64) -> Res<Vec<Link>> {
-        let sql = "SELECT l.service, l.name, l.secret, l.synced, l.lists, (SELECT COUNT(*) FROM (SELECT person, title FROM tracked WHERE state <> 'dismissed' UNION SELECT person, title FROM to_watch) w WHERE w.person = l.person AND NOT EXISTS (SELECT 1 FROM listed x WHERE x.person = l.person AND x.service = l.service AND x.title = w.title)) FROM link l WHERE l.person = ?";
+        let sql = "SELECT l.service, l.name, l.secret, l.synced, l.lists, (SELECT COUNT(*) FROM (SELECT person, title FROM tracked WHERE state <> 'dismissed' UNION SELECT person, title FROM to_watch UNION SELECT person, title FROM backlog) w WHERE w.person = l.person AND NOT EXISTS (SELECT 1 FROM listed x WHERE x.person = l.person AND x.service = l.service AND x.title = w.title)) FROM link l WHERE l.person = ?";
         let rows = self.db.rows(sql, &vals![person]).await?;
         let counts = self.db.rows("SELECT service, COUNT(*) FROM play WHERE person = ? GROUP BY service", &vals![person]).await?;
         let reading = self.reading.lock().unwrap_or_else(|e| e.into_inner());

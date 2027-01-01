@@ -73,6 +73,10 @@ enum What {
     WatchAgain,
     /// Give up on it.
     Abandon,
+    /// Put it off: into the Backlog, and out of your months and posts. A film has season 0.
+    Backlog,
+    /// Take it out of the Backlog, back to your list.
+    BringBack,
     /// Carry on with one you gave up on.
     Resume,
     /// File a finished season under the month it was finished in, although that has no record.
@@ -114,6 +118,8 @@ async fn change(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Body(c): Body<
             app.watch_again(&u, t, s, since).await?
         }
         What::Abandon => app.abandon(&u, t, s).await?,
+        What::Backlog => app.put_off(&u, t, s).await?,
+        What::BringBack => app.bring_back(&u, t, s).await?,
         What::Resume => app.resume(&u, c.month.as_deref().map_or(Ok(day::month_of(u.today())), month_of)?, t, s).await?,
         What::File => app.file(&u, t, s).await?,
         What::SawNext => app.saw_next(&u, t, s, Moment::When(c.when)).await?,

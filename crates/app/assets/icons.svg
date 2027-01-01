@@ -3,6 +3,8 @@
 <symbol id="hide" viewBox="0 0 24 24"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/><path d="M2 2l20 20"/></symbol>
 <symbol id="filter" viewBox="0 0 24 24"><path d="M3 4h18l-7 9v7l-4-2v-5z"/></symbol>
 <symbol id="sparkle" viewBox="0 0 24 24"><path d="M10 4c.8 4.6 2.4 6.2 7 7-4.6.8-6.2 2.4-7 7-.8-4.6-2.4-6.2-7-7 4.6-.8 6.2-2.4 7-7z"/><path d="M18.5 2v5M16 4.5h5M19 17v4M17 19h4"/></symbol>
+<symbol id="backlog" viewBox="0 0 24 24"><path d="M3 4h18v5H3zM5 9v11h14V9M10 13h4"/></symbol>
+<symbol id="upcoming" viewBox="0 0 24 24"><path d="M4 5h16v15H4zM4 10h16M8 2v5M16 2v5M12 13v3l2 1"/></symbol>
 <symbol id="left" viewBox="0 0 24 24"><path d="M11 3 3 12l8 9M12 12h9"/></symbol>
 <symbol id="right" viewBox="0 0 24 24"><path d="m13 3 8 9-8 9M12 12H3"/></symbol>
 </g></svg>

@@ -110,7 +110,7 @@ pub fn panel(u: &User, d: &Details, over: bool, member: bool, focus: Option<i64>
                     }
                     @if let Some((s, e)) = next { p { b { "Next: " } "S" (format!("{s:02}")) "E" (format!("{:02}", e.number)) @if !e.name.is_empty() { " · " (e.name) } " · " (date(e.day.unwrap_or(today))) } }
                     @if member { div.marks { (buttons(u, t.id, 0, on)) } }
-                    @if t.movie && member { (film_seen(u, d)) }
+                    @if t.movie && member { (film_seen(u, d)) (later(u, t.id, 0, d.put_off)) }
                     div.row {
                         @for (service, link) in &links { a.tag href=(link) rel="noreferrer" target="_blank" { (service) } }
                     }
@@ -168,6 +168,7 @@ fn season(u: &User, d: &Details, s: &SeasonDetails, open: bool, member: bool) ->
                 @if !s.name.is_empty() && s.name != usual { span { (s.name) " " } }
                 span.dim { @if s.watched > 0 { (s.watched) " of " } (s.total) " episodes" }
                 @if s.tracked { " " span.tag.gold { "on your list" } }
+                @if s.put_off { " " span.tag { "in your Backlog" } }
             }
             @if !s.overview.is_empty() { p.dim { (s.overview) } }
             @if member && s.number > 0 { (season_acts(u, d, s)) }
@@ -205,6 +206,18 @@ fn season(u: &User, d: &Details, s: &SeasonDetails, open: bool, member: bool) ->
     }
 }
 
+/// Puts a season or a film in the Backlog, or takes it out.
+fn later(u: &User, title: i64, season: i64, there: bool) -> Html {
+    let to = format!("/title/{title}/season/{season}");
+    html! {
+        form.row method="post" action=(to) hx-post=(to) hx-target="#panel" hx-swap="innerHTML" {
+            (csrf(u))
+            @if there { button.small name="do" value="bring-back" { "Bring it back from my Backlog" } }
+            @else { button.small name="do" value="backlog" { "Put it in my Backlog" } }
+        }
+    }
+}
+
 /// What can be done with a whole season.
 fn season_acts(u: &User, d: &Details, s: &SeasonDetails) -> Html {
     let to = format!("/title/{}/season/{}", d.title.id, s.number);
@@ -213,7 +226,8 @@ fn season_acts(u: &User, d: &Details, s: &SeasonDetails) -> Html {
     html! {
         div.row {
             @if s.tracked { (form(html! { button.small name="do" value="drop" { "Take it off my list" } })) }
-            @else { (form(html! { button.small name="do" value="track" { "Put this season on my list" } })) }
+            @else if !s.put_off { (form(html! { button.small name="do" value="track" { "Put this season on my list" } })) }
+            (later(u, d.title.id, s.number, s.put_off))
             details.menu {
                 summary.btn.small.plain { "More" }
                 div.stack {
@@ -231,6 +245,8 @@ async fn change_season(State(app): State<Arc<App>>, Path((id, number)): Path<(i6
     match f.get("do") {
         "track" => app.watch(u, id, Some(number), true).await?,
         "drop" => app.drop_season(u, id, number).await?,
+        "backlog" => app.put_off(u, id, number).await?,
+        "bring-back" => app.bring_back(u, id, number).await?,
         "again" => {
             let from = day::parse(f.get("from")).filter(|d| *d <= u.today()).ok_or_else(|| Fail::bad("Choose the day you started."))?;
             app.watch_again(u, id, number, Some(day::begins(from, &u.zone))).await?

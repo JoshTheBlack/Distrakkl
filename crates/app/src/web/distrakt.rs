@@ -1,6 +1,7 @@
 //! Distrakt: the monthly tracker and the posts made from it.
 
 use super::{
+    assets,
     calendar::poster,
     shell::{self, At, Bar, act, csrf, page, page_with},
 };
@@ -63,7 +64,14 @@ async fn show(State(app): State<Arc<App>>, u: User, Query(w): Query<Which>) -> R
     app.watch_proxy();
     app.read_history_soon(&u).await?;
     let m = app.month(&u, w.number(&u)).await?;
-    let body = html! { (tabs(&m, "list")) div id="month" { (month(&u, &m)) } };
+    let body = html! {
+        (tabs(&m, "list"))
+        // What is open beside the month. Outside of it, so that it stays open while the month is drawn again.
+        @for (id, label) in [("show-nothing", "Nothing open beside the month"), ("show-upcoming", "Upcoming"), ("show-backlog", "Backlog")] {
+            input.opens type="radio" name="beside" id=(id) aria-label=(label) checked[id == "show-nothing"];
+        }
+        div id="month" { (month(&u, &m)) }
+    };
     Ok(page_with(&app, &u, &format!("Distrakt, {}", m.name), At::Distrakt, "", bar(&u, &m, "/distrakt"), body).into_response())
 }
 
@@ -107,8 +115,9 @@ fn button(u: &User, m: &Month, l: &Line, what: &str, class: &str, label: &str) -
 }
 
 fn month(u: &User, m: &Month) -> Html {
-    let running = [Part::Cleanup, Part::Keepup];
+    let empty = m.groups.iter().all(|g| g.lines.is_empty()) && m.later.is_empty();
     html! {
+        @if !empty { (sections(m)) }
         @if m.reading {
             p.panel { "Your watch history is being read for the first time. That takes a minute or two for a long one. Reload the page to see how it's going; nothing is decided until it's done." }
         }
@@ -116,7 +125,7 @@ fn month(u: &User, m: &Month) -> Html {
         @if !m.questions.is_empty() {
             section.panel {
                 h2 { "You watched something that isn't on your list" }
-                ul.lines.keep {
+                ul.lines.keep id="in-questions" {
                     @for q in &m.questions {
                         li {
                             (poster(q.line.poster.as_deref(), &q.line.name))
@@ -132,7 +141,7 @@ fn month(u: &User, m: &Month) -> Html {
         @if !m.returning.is_empty() {
             section.panel {
                 div.row.between { h2 { "Back with a new season" } (act(u, "/distrakt/do", &[("do", "track-all"), ("month", &m.month)], "small", "Add all")) }
-                ul.lines.keep {
+                ul.lines.keep id="in-offers" {
                     @for l in &m.returning {
                         li {
                             (poster(l.poster.as_deref(), &l.name))
@@ -146,7 +155,7 @@ fn month(u: &User, m: &Month) -> Html {
             }
         }
         } }
-        @if m.groups.iter().all(|g| g.lines.is_empty()) && m.later.is_empty() && !m.reading {
+        @if empty && !m.reading {
             div.panel.empty {
                 h2 { "Nothing here yet" }
                 @if m.current { p { "Press Watching on a show in the calendar and it shows up here. " } a.btn.main href="/calendar?kind=premieres" { "Find a show" } }
@@ -157,38 +166,88 @@ fn month(u: &User, m: &Month) -> Html {
         @if !m.current && m.number < day::month_of(u.today()) && m.groups.iter().any(|g| !g.lines.is_empty()) {
             div.row { span.dim { "Missing something?" } (fill_form(u, m, "Add what my watch history has")) span.faint { "Or open a show, and write down the month you finished a season in." } }
         }
-        @if running.iter().any(|p| !m.lines(*p).is_empty()) {
-            div.pair {
-                @for p in running {
-                    @let lines = m.lines(p);
-                    section.panel {
-                        h2 { (p.label()) " " span.faint { (number(lines.len())) } }
-                        @if lines.is_empty() { p.dim { "Nothing here." } }
-                        // What is still airing goes by the day it airs on, as in the posts.
-                        @else if p == Part::Keepup {
-                            div.keep { @for d in 0..=7 {
-                                @let some: Vec<&Line> = lines.iter().filter(|l| l.shape.weekday.filter(|w| *w < 7).unwrap_or(7) == d).collect();
-                                @if !some.is_empty() { h3 { (day::WEEKDAYS.get(d).copied().unwrap_or("Any day")) } ul.lines { @for l in some { (line(u, m, p, l)) } } }
-                            } }
-                        }
-                        @else { ul.lines.keep { @for l in lines { (line(u, m, p, l)) } } }
-                    }
-                }
+        @if !empty {
+            div.pair.running { @for p in [Part::Cleanup, Part::Keepup] { @if m.current { (section(u, m, p)) } } }
+            div.cols.rest { (section(u, m, Part::New)) (section(u, m, Part::Returning)) }
+            div.rest.three { (section(u, m, Part::Completed)) (section(u, m, Part::Movies)) (section(u, m, Part::Abandoned)) }
+        }
+        @if m.current { (beside(u, m)) }
+    }
+}
+
+/// Links to every list, always in reach.
+fn sections(m: &Month) -> Html {
+    let parts = [Part::Cleanup, Part::Keepup, Part::New, Part::Returning, Part::Completed, Part::Movies, Part::Abandoned];
+    html! {
+        nav.sections aria-label="Lists" {
+            @for p in parts.into_iter().filter(|p| m.current || !matches!(p, Part::Cleanup | Part::Keepup)) {
+                a href={ "#" (p.name()) } { (if p == Part::New { "New" } else { p.label() }) " " span.faint { (number(m.lines(p).len())) } }
+            }
+            @if m.current {
+                label for="show-upcoming" { "Upcoming " span.faint { (number(m.later.len())) } }
+                label for="show-backlog" { "Backlog " span.faint { (number(m.backlog.len())) } }
             }
         }
-        div.cols.rest {
-            @for g in m.groups.iter().filter(|g| !g.lines.is_empty() && !running.contains(&g.part)) {
-                section.panel {
-                    h2 { (g.part.label()) " " span.faint { (number(g.lines.len())) } }
-                    ul.lines { @for l in &g.lines { (line(u, m, g.part, l)) } }
+    }
+}
+
+/// A list whose lines can be dragged to others, when it is this month's. `takes` names the lists it takes lines from.
+fn lines(u: &User, m: &Month, p: Option<Part>, name: &str, takes: &str, some: &[&Line]) -> Html {
+    html! {
+        ul.lines data-lane=[m.current.then_some(name)] data-takes=[m.current.then_some(takes)] { @for l in some { (line(u, m, p, l)) } }
+    }
+}
+
+/// What can be given up or put off. The app decides itself where on the list something belongs, so
+/// these take only what comes back to it.
+const BACK: &str = "backlog abandoned";
+
+fn section(u: &User, m: &Month, p: Part) -> Html {
+    let all: Vec<&Line> = m.lines(p).iter().collect();
+    let takes = match p {
+        Part::Abandoned => "cleanup keepup new returning upcoming backlog",
+        Part::Completed | Part::Movies => "",
+        _ => BACK,
+    };
+    let plan: Vec<&Line> = if p == Part::Movies { m.lines(Part::ToWatch).iter().collect() } else { vec![] };
+    html! {
+        section.panel id=(p.name()) {
+            h2 { (p.label()) " " span.faint { (number(all.len())) @if !plan.is_empty() { " seen, " (number(plan.len())) " to watch" } } }
+            div.keep id={ "in-" (p.name()) } {
+                // What is still airing goes by the day it airs on, as in the posts.
+                @if p == Part::Keepup && !all.is_empty() {
+                    @for d in 0..=7 {
+                        @let some: Vec<&Line> = all.iter().filter(|l| l.shape.weekday.filter(|w| *w < 7).unwrap_or(7) == d).copied().collect();
+                        @if !some.is_empty() { h3 { (day::WEEKDAYS.get(d).copied().unwrap_or("Any day")) } (lines(u, m, Some(p), p.name(), takes, &some)) }
+                    }
                 }
+                @else { (lines(u, m, Some(p), p.name(), takes, &all)) }
+                @if !plan.is_empty() { h3 { "Intend to watch" } (lines(u, m, Some(Part::ToWatch), Part::ToWatch.name(), "backlog", &plan)) }
             }
-            @if !m.later.is_empty() {
-                section.panel {
-                    h2 { "Upcoming " span.faint { (number(m.later.len())) } }
-                    ul.lines { @for l in &m.later { (line(u, m, if l.season == 1 { Part::New } else { Part::Returning }, l)) } }
-                }
+        }
+    }
+}
+
+/// The tabs at the edge of the screen, and the two lists they open there.
+fn beside(u: &User, m: &Month) -> Html {
+    let tabs = [("backlog", "Backlog", m.backlog.len()), ("upcoming", "Upcoming", m.later.len())];
+    let close = |what: &str| html! { label.btn.small.plain for="show-nothing" title={ "Close " (what) } { "✕" span.sr { "Close" } } };
+    html! {
+        nav.edge aria-label="Beside the month" {
+            @for (name, label, n) in tabs {
+                label.tab for={ "show-" (name) } data-opens { (assets::icon(name)) span.n { (number(n)) } span.words { (label) } }
             }
+        }
+        aside.drawer.keep id="upcoming" aria-label="Upcoming" {
+            header { h2 { "Upcoming " span.faint { (number(m.later.len())) } } span.grow {} (close("Upcoming")) }
+            p.faint { "On your list, and starting after this month or on a day nobody has said yet." }
+            // The first season is a new show, and any other one is returning.
+            ul.lines data-lane="upcoming" data-takes=(BACK) { @for l in &m.later { (line(u, m, Some(if l.season == 1 { Part::New } else { Part::Returning }), l)) } }
+        }
+        aside.drawer.keep id="backlog" aria-label="Backlog" {
+            header { h2 { "Backlog " span.faint { (number(m.backlog.len())) } } span.grow {} (close("Backlog")) }
+            p.faint { "For later. Nothing here is in your posts. Drag titles in and out, or use Manage. Watching an episode brings a show back by itself." }
+            (lines(u, m, None, "backlog", "cleanup keepup new returning upcoming towatch abandoned", &m.backlog.iter().collect::<Vec<_>>()))
         }
     }
 }
@@ -279,25 +338,42 @@ fn emoji(u: &User, network: &str, swap: bool) -> Html {
     }
 }
 
-fn line(u: &User, m: &Month, part: Part, l: &Line) -> Html {
+/// What can be done with a line besides the usual, behind one button.
+fn manage(u: &User, m: &Month, l: &Line, place: &str, can: &[(&str, &str)]) -> Html {
+    let id = format!("m-{place}-{}-{}", l.title, l.season);
+    html! {
+        button.small type="button" popovertarget=(id) { "Manage" }
+        form.pop.choices id=(id) popover="auto" method="post" action="/distrakt/do" hx-post="/distrakt/do" hx-target="#month" hx-swap="innerHTML" {
+            (csrf(u))
+            input type="hidden" name="month" value=(m.month);
+            input type="hidden" name="title" value=(l.title);
+            input type="hidden" name="season" value=(l.season);
+            @for (what, label) in can { button name="do" value=(what) { (label) } }
+        }
+    }
+}
+
+/// One line of a list, or of the Backlog when it is in no part of the month.
+fn line(u: &User, m: &Month, part: Option<Part>, l: &Line) -> Html {
     let film = l.season == 0;
-    let running = matches!(part, Part::Cleanup | Part::Keepup);
+    let running = matches!(part, Some(Part::Cleanup | Part::Keepup));
+    let premiere = matches!(part, Some(Part::New | Part::Returning));
     let short = |d: i64| day::date(d).strftime("%-d %b").to_string();
     let dates = match (part, l.first, l.last) {
-        (Part::New | Part::Returning, Some(a), Some(b)) if a != b => {
+        (Some(Part::New | Part::Returning), Some(a), Some(b)) if a != b => {
             Some((format!("{} – {}", short(a), short(b)), "Its first and last episode".to_string()))
         }
-        (Part::New | Part::Returning, Some(a), _) => Some((short(a), "Its first episode".into())),
-        (Part::Keepup, _, Some(b)) => Some((short(b), "Its last episode".into())),
+        (Some(Part::New | Part::Returning), Some(a), _) => Some((short(a), "Its first episode".into())),
+        (Some(Part::Keepup), _, Some(b)) => Some((short(b), "Its last episode".into())),
         _ => None,
     };
-    let trust = trust(u, l).filter(|_| running || matches!(part, Part::New | Part::Returning) && m.number >= day::month_of(u.today()));
+    let trust = trust(u, l).filter(|_| running || premiere && m.number >= day::month_of(u.today()));
     let split = split(l).filter(|_| trust.is_some());
     let next = l.next.filter(|n| running && n.day <= u.today());
     let past = !m.current && m.number < day::month_of(u.today());
     let off = |what: &str, question: &str| html! { div.x hx-confirm=(question) { (button(u, m, l, what, "small plain", "✕")) } };
     html! {
-        li {
+        li data-id=[m.current.then(|| format!("{}-{}", l.title, l.season))] {
             @if let Some((state, said)) = &trust { span class={ "dot " (state) } role="img" title=(said) aria-label=(said) {} }
             (poster(l.poster.as_deref(), &l.name))
             span.grow {
@@ -323,15 +399,19 @@ fn line(u: &User, m: &Month, part: Part, l: &Line) -> Html {
                     div.pop id={ "w" (l.title) "-" (l.season) } popover="auto" {}
                 }
                 @match part {
-                    Part::Completed => { (button(u, m, l, "again", "small", "Again")) (off("drop-completed", "Remove it from this month?")) }
-                    Part::Abandoned => { (button(u, m, l, "resume", "small", "Un-abandon")) (off("drop-abandoned", "Remove it from this month?")) }
-                    Part::Movies => (off("drop-movies", "Remove it from this month?")),
-                    Part::ToWatch => { (button(u, m, l, "saw", "small", "Seen")) (off("unwatch", "Take it off your list?")) }
-                    Part::New | Part::Returning if past => (off(if part == Part::New { "drop-new" } else { "drop-returning" }, "Remove it from this month?")),
-                    _ => {
+                    Some(Part::Completed) => (manage(u, m, l, "completed", &[("again", "Watch it again"), ("drop-completed", "Remove from this month")])),
+                    Some(Part::Abandoned) if m.current => (manage(u, m, l, "abandoned", &[("resume", "Un-abandon"), ("backlog", "Move to Backlog"), ("drop-abandoned", "Remove from this month")])),
+                    Some(Part::Abandoned) => (manage(u, m, l, "abandoned", &[("resume", "Un-abandon"), ("drop-abandoned", "Remove from this month")])),
+                    Some(Part::Movies) => (off("drop-movies", "Remove it from this month?")),
+                    Some(Part::ToWatch) => { (button(u, m, l, "saw", "small", "Seen")) (manage(u, m, l, "towatch", &[("backlog", "Move to Backlog"), ("unwatch", "Remove")])) }
+                    Some(Part::New | Part::Returning) if past => (off(if part == Some(Part::New) { "drop-new" } else { "drop-returning" }, "Remove it from this month?")),
+                    Some(p) => {
                         @if l.unfiled.is_some() { (button(u, m, l, "file", "small", "File it")) }
-                        (button(u, m, l, "abandon", "small", "Abandon"))
-                        (off("drop", "Take it off your list?"))
+                        (manage(u, m, l, p.name(), &[("backlog", "Move to Backlog"), ("abandon", "Abandon"), ("drop", "Remove")]))
+                    }
+                    None => {
+                        (button(u, m, l, "bring-back", "small", "Bring back"))
+                        (manage(u, m, l, "backlog", if film { &[("drop", "Remove")] } else { &[("abandon", "Abandon"), ("drop", "Remove")] }))
                     }
                 }
             }
@@ -411,6 +491,16 @@ async fn change(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
         "drop" => app.drop_season(u, title, season).await?,
         "later" => app.not_now(u, title, season).await?,
         "abandon" => app.abandon(u, title, season).await?,
+        "backlog" => app.put_off(u, title, season).await?,
+        "bring-back" => app.bring_back(u, title, season).await?,
+        // Dragged from one list to another.
+        "move" => match (f.get("from"), f.get("to")) {
+            (_, "backlog") => app.put_off(u, title, season).await?,
+            (_, "abandoned") => app.abandon(u, title, season).await?,
+            ("backlog", _) => app.bring_back(u, title, season).await?,
+            ("abandoned", _) => app.resume(u, shown, title, season).await?,
+            _ => return Err(Fail::bad("It can't go there.")),
+        },
         "resume" => app.resume(u, shown, title, season).await?,
         "file" => app.file(u, title, season).await?,
         "saw" => {
@@ -462,7 +552,8 @@ async fn start(State(app): State<Arc<App>>, u: User) -> Res<Html> {
                 li { b { "Keepup" } ": what is still airing, one episode at a time." }
                 li { b { "Cleanup" } ": what has aired in full, for you to finish." }
                 li { b { "Completed and Abandoned" } ": seasons go here as you finish them or give up." }
-                li { b { "Movies" } ": the films you saw. Films you mark Watching wait under Intend to watch." }
+                li { b { "Backlog" } ": what you put off for later. It stays out of your posts." }
+                li { b { "Movies" } ": the films you saw. Films you mark Watching wait below them, under Intend to watch." }
             }
             p.dim { "When a month ends its lists are kept as they were, and you can always look back." }
         }

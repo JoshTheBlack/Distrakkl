@@ -19,9 +19,9 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-/// Everything someone follows, films they intend to watch included.
-const WANTED: &str =
-    "SELECT title FROM tracked WHERE person = ? AND state <> 'dismissed' UNION SELECT title FROM to_watch WHERE person = ?";
+/// Everything someone follows, with the films they intend to watch and what they put off: a
+/// watchlist is for what someone means to see one day.
+const WANTED: &str = "SELECT title FROM tracked WHERE person = ? AND state <> 'dismissed' UNION SELECT title FROM to_watch WHERE person = ? UNION SELECT title FROM backlog WHERE person = ?";
 
 /// A title as services know it: by their own number, or by one they share.
 struct Known {
@@ -120,7 +120,7 @@ impl App {
     }
 
     async fn send_watchlist(&self, person: i64, service: Service) -> Res<(usize, usize)> {
-        let wanted: HashSet<i64> = self.db.rows(WANTED, &vals![person, person]).await?.iter().map(|r| r.int(0)).collect();
+        let wanted: HashSet<i64> = self.db.rows(WANTED, &vals![person, person, person]).await?.iter().map(|r| r.int(0)).collect();
         let sql = "SELECT title, ours FROM listed WHERE person = ? AND service = ?";
         let listed: HashMap<i64, bool> =
             self.db.rows(sql, &vals![person, service.name()]).await?.iter().map(|r| (r.int(0), r.flag(1))).collect();

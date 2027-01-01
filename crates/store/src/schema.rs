@@ -296,6 +296,8 @@ pub const TABLES: &[Table] = &[
     // The seasons someone is following.
     table("tracked", "person, title, season", &[("person", Int), ("title", Int), ("season", Int), ("added", Int), ("state", Key)]),
     table("to_watch", "person, title", &[("person", Int), ("title", Int), ("added", Int)]),
+    // What someone put off. `season` is 0 for a film, and `since` is when they began watching it again, or 0.
+    table("backlog", "person, title, season", &[("person", Int), ("title", Int), ("season", Int), ("added", Int), ("since", Int)]),
     // One line of one month's posts. Months are numbered year * 12 + month - 1.
     table(
         "month_line",

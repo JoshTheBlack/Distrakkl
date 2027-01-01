@@ -45,9 +45,10 @@
   });
   addEventListener('scroll', () => { const o = $('#offer'); if (o?.matches(':popover-open')) o.hidePopover(); }, { passive: true });
   // Lists that scroll by themselves stay where they were when what they are in is swapped.
-  let scrolled = [];
-  document.addEventListener('htmx:beforeSwap', () => { scrolled = all('.pool, .keep').map(p => p.scrollTop); });
-  document.addEventListener('htmx:afterSwap', () => { all('.pool, .keep').forEach((p, i) => { p.scrollTop = scrolled[i] ?? 0; }); });
+  let scrolled = new Map();
+  const lists = () => all('.pool, .keep').map((p, i) => [p.id || i, p]);
+  document.addEventListener('htmx:beforeSwap', () => { scrolled = new Map(lists().map(([k, p]) => [k, p.scrollTop])); });
+  document.addEventListener('htmx:afterSwap', () => lists().forEach(([k, p]) => { p.scrollTop = scrolled.get(k) ?? 0; }));
   // Something hidden leaves the calendar, and the last of a day takes the day along.
   document.addEventListener('gone', e => {
     all(`.hiding .card:has([data-marks^="${e.detail.value}-"])`).forEach(card => {
@@ -320,6 +321,7 @@
     tally();
     all('[data-zone]', root).forEach(i => { if (!i.value || i.value === 'UTC') i.value = Intl.DateTimeFormat().resolvedOptions().timeZone; });
     if (!window.Sortable) return;
+    all('[data-lane]', root).forEach(el => { if (!el.sortable) lane(el); });
     all('[data-sort]', root).concat(root.matches?.('[data-sort]') ? [root] : []).forEach(el => {
       if (el.sortable) return;
       el.sortable = Sortable.create(el, {
@@ -359,5 +361,33 @@
       });
     });
   };
+  // Between the lists of a month a line only changes lists. Where in it that is, the app decides,
+  // and draws the month again. The lists that take what is being dragged are outlined.
+  const lane = el => {
+    let were = [];
+    const mark = from => all('[data-lane]').forEach(l => l.classList.toggle('takes', l.dataset.takes.split(' ').includes(from)));
+    el.sortable = Sortable.create(el, {
+      group: { name: el.dataset.lane, put: el.dataset.takes.split(' ') },
+      sort: false,
+      draggable: '[data-id]',
+      filter: 'input, button, .pop',
+      preventOnFilter: false,
+      animation: 120,
+      delay: 150,
+      delayOnTouchOnly: true,
+      onStart: () => { were = [...el.children]; mark(el.dataset.lane); },
+      onEnd: async ({ item, to }) => {
+        mark('');
+        if (to === el) return;
+        const [title, season] = item.dataset.id.split('-');
+        undo = () => el.append(...were);
+        const values = { do: 'move', title, season, month: $('#month [name=month]').value, from: el.dataset.lane, to: to.dataset.lane };
+        await htmx.ajax('POST', '/distrakt/do', { values, target: '#month', swap: 'innerHTML' });
+        undo = null;
+      },
+    });
+  };
+  // A closed list beside the month opens when something is dragged onto its tab.
+  document.addEventListener('dragenter', e => { const tab = e.target.closest?.('[data-opens]'); if (tab) $(`#${tab.htmlFor}`).checked = true; });
   ready(document);
 })();
