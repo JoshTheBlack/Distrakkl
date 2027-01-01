@@ -37,6 +37,7 @@ Distrakkl has been rewritten from the ground up. Your shows, history, rankings, 
 - **Help me rank** finds a title's place with a few questions. On a phone you swipe, and the one that wins wears the crown.
 - **Rank one tier.** Drop a pile of titles in a tier, press Rank on it, and answer which is better until they're in order. Nothing leaves the tier, and you can stop and carry on later.
 - **Start from your ratings** at Trakt, Simkl or TMDB.
+- **Wider pictures of a ranking,** with up to 20 columns and a podium that grows from 3 to 5 or 10. The export page says how many columns make one the shape of a screen, which keeps a long ranking readable in Discord.
 
 ### Webhooks
 - **Tell other apps** when you mark something as watching, stop, hide or finish it, or when something new appears on a calendar. Paste in the address the other app gives you, under Account, Connections.

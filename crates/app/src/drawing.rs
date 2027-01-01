@@ -21,6 +21,7 @@ use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
+    ops::RangeInclusive,
     sync::{Arc, LazyLock, Mutex as SyncMutex},
     time::Duration,
 };
@@ -113,7 +114,7 @@ pub struct Look {
     pub face: String,
     /// How many, from the best: 25 when left out, and at most 100.
     pub top: Option<usize>,
-    /// Posters side by side, 3 to 6. 5 when left out.
+    /// Posters side by side, 3 to 20. 5 when left out.
     pub columns: Option<u32>,
     /// Only this tier.
     pub tier: Option<i64>,
@@ -123,7 +124,7 @@ pub struct Look {
     pub format: String,
     /// `yes` to write each name under its poster.
     pub names: String,
-    /// `yes` to show the best three larger.
+    /// `yes` to show the best larger: three, five from 8 columns and ten from 13.
     pub podium: String,
     /// `yes` for a small one, to see what it will look like.
     pub preview: String,
@@ -131,6 +132,8 @@ pub struct Look {
 
 impl Look {
     pub const MOST: usize = 100;
+    /// How many posters can go side by side.
+    pub const ACROSS: RangeInclusive<u32> = 3..=20;
     /// The longest heading, and the longest name.
     pub const WORDS: usize = 80;
 
@@ -147,9 +150,30 @@ impl Look {
         self.columns.unwrap_or(5)
     }
 
+    /// How many of the best are shown larger: more in a wide picture, where three would be huge.
+    pub fn best(&self) -> usize {
+        match self.across() {
+            0..=7 => 3,
+            8..=12 => 5,
+            _ => 10,
+        }
+    }
+
+    /// The columns that make the picture about the shape of a screen. Discord and others show all
+    /// of a picture at once, so a tall one ends up too small to read.
+    pub fn fitting(&self, b: &Board, list: i64, today: i64) -> Option<u32> {
+        let off = |across: u32| {
+            let (w, h) = Look { columns: Some(across), ..self.clone() }.plan(b, list, today).ok()?.size();
+            Some((f64::from(w) / f64::from(h) / 1.7).ln().abs())
+        };
+        let all = Self::ACROSS.filter_map(|n| Some((n, off(n)?)));
+        all.min_by(|a, b| a.1.total_cmp(&b.1)).map(|a| a.0)
+    }
+
     fn scale(&self) -> f64 {
         match (self.preview.as_str(), self.size.as_str()) {
-            ("yes", _) => 600.0 / f64::from(self.across() * TILE.0),
+            // Wide ones need more, or nobody could tell what is on the posters.
+            ("yes", _) => f64::from((self.across() * 100).max(600)) / f64::from(self.across() * TILE.0),
             (_, "half") => 0.5,
             _ => 1.0,
         }
@@ -177,8 +201,8 @@ impl Look {
 
     /// What will be drawn and where. Says so when that can't be done.
     pub fn plan(&self, b: &Board, list: i64, today: i64) -> Res<Plan> {
-        if !(3..=6).contains(&self.across()) {
-            return Err(Fail::bad("Choose 3 to 6 columns."));
+        if !Self::ACROSS.contains(&self.across()) {
+            return Err(Fail::bad(format!("Choose {} to {} columns.", Self::ACROSS.start(), Self::ACROSS.end())));
         }
         let top = self.top.unwrap_or(25);
         if !(1..=Self::MOST).contains(&top) {
@@ -201,7 +225,7 @@ impl Look {
             return Err(Fail::bad("Nothing is ranked here yet."));
         }
         let parts: Vec<bool> = items.iter().map(|i| i.0.season > 0).collect();
-        let grid = Grid::new(&parts, self.across(), self.scale(), self.names == "yes", self.podium == "yes");
+        let grid = Grid::new(&parts, self.across(), self.scale(), self.names == "yes", if self.podium == "yes" { self.best() } else { 0 });
         Ok(Plan { items, grid, heading: self.heading(b, l, today) })
     }
 }
@@ -228,16 +252,19 @@ const TILE: (u32, u32) = (500, 750);
 
 impl Grid {
     /// `parts` says of each title whether it is one season, which gets a line of its own.
-    fn new(parts: &[bool], across: u32, scale: f64, names: bool, podium: bool) -> Self {
+    fn new(parts: &[bool], across: u32, scale: f64, names: bool, podium: usize) -> Self {
         // To the even number from halfway, which is how version 1 of the app rounded.
         let round = |v: f64| (v.round_ties_even() as u32).max(1);
         let sized = |v: u32| round(f64::from(v) * scale);
-        let (w, h, head, rank) = (sized(TILE.0), sized(TILE.1), sized(140), sized(62));
-        let name = if names { sized(62) } else { 0 };
+        // A wide picture is shrunk more wherever it's shown, so its words have to start out larger.
+        let words = |v: u32| round(f64::from(v) * scale * (1.0 + f64::from(across.saturating_sub(6)) * 0.05).min(1.6));
+        let (w, h, rank) = (sized(TILE.0), sized(TILE.1), words(62));
+        let head = round(140.0 * scale * f64::from(across.max(8)) / 8.0);
+        let name = if names { words(62) } else { 0 };
         let wide = across * w;
         let (mut y, mut cells) = (head, vec![]);
         let mut row = |parts: &[bool], w: u32, h: u32| {
-            let season = if names && parts.contains(&true) { sized(46) } else { 0 };
+            let season = if names && parts.contains(&true) { words(46) } else { 0 };
             let left = (wide - parts.len() as u32 * w) / 2;
             for n in 0..parts.len() as u32 {
                 let x = left + n * w;
@@ -250,9 +277,10 @@ impl Grid {
             }
             y += h + rank + name + season;
         };
-        let (best, rest) = parts.split_at(if podium { parts.len().min(3) } else { 0 });
+        let (best, rest) = parts.split_at(parts.len().min(podium));
         if !best.is_empty() {
-            let large = wide / best.len() as u32;
+            // With only a few titles in many columns, a full row of them would be out of all proportion.
+            let large = (wide / best.len() as u32).min((w * 5 / 2).max(wide / 3));
             row(best, large, round(f64::from(large * h) / f64::from(w)));
         }
         rest.chunks(across as usize).for_each(|r| row(r, w, h));
@@ -659,6 +687,16 @@ mod tests {
         assert_eq!(size(Look { size: "half".into(), columns: Some(6), ..top(7) }, 30, false), (1_500, 70 + 2 * 406));
         assert_eq!(size(Look { preview: yes(), columns: Some(3), ..top(3) }, 30, false).0, 600);
         assert_eq!(size(Look { tier: Some(2), ..top(9) }, 30, false), (2_500, 952));
+        // The more columns, the more of the best are larger.
+        let podium = |columns, n| {
+            let look = Look { podium: yes(), columns: Some(columns), ..top(n) };
+            let cells = look.plan(&board(100, false), 1, 0).unwrap().grid.cells;
+            (cells.iter().filter(|c| c.tile.2 > 500).count(), cells[0].tile.2)
+        };
+        assert_eq!([podium(6, 100), podium(10, 100), podium(20, 100)], [(3, 1_000), (5, 1_000), (10, 1_000)]);
+        assert_eq!(podium(20, 1), (1, 3_333));
+        let (w, h) = size(Look { columns: top(100).fitting(&board(100, false), 1, 0), ..top(100) }, 100, false);
+        assert!(w > h && w < h * 2, "{w} by {h}");
         // A short last row is in the middle.
         assert_eq!(top(6).plan(&board(6, false), 1, 0).unwrap().grid.cells[5].tile, (1_000, 952, 500, 750));
     }
@@ -676,7 +714,11 @@ mod tests {
             assert_eq!(pictures::read(&encode(&on, format).unwrap()).unwrap().width(), 1_250);
         }
         assert_eq!(stand_in(250, 375).unwrap().dimensions(), (250, 375));
-        for bad in [Look { columns: Some(9), ..Look::default() }, Look { top: Some(0), ..Look::default() }] {
+        for bad in [
+            Look { columns: Some(21), ..Look::default() },
+            Look { columns: Some(2), ..Look::default() },
+            Look { top: Some(0), ..Look::default() },
+        ] {
             assert!(bad.plan(&board(3, false), 1, 0).is_err());
         }
     }

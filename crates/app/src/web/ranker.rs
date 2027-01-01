@@ -1276,6 +1276,12 @@ fn look(raw: &str) -> Res<Look> {
     Ok(look.0)
 }
 
+/// The same address with one field changed.
+fn with(raw: &str, name: &str, value: &str) -> String {
+    let rest = url::form_urlencoded::parse(raw.as_bytes()).filter(|p| p.0 != name);
+    url::form_urlencoded::Serializer::new(String::new()).extend_pairs(rest).append_pair(name, value).finish()
+}
+
 /// Making a picture or a text of a ranking.
 async fn share(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQuery(raw): RawQuery) -> Res<Html> {
     app.watch_proxy();
@@ -1285,27 +1291,31 @@ async fn share(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQue
     // The board's version is only there so that browsers don't show one from before a change.
     let to = format!("/ranker/{id}/picture?{raw}&v={}", b.version);
     let choice = |name: &str, label: &str, now: &str, all: &[(&str, &str)]| html! { label { (label) select name=(name) { @for (v, text) in all { option value=(v) selected[*v == now] { (text) } } } } };
-    let across = look.across().to_string();
     let plan = look.plan(&b, l.id, u.today()).map(|p| p.size());
     let most = look.kind().2;
+    // Offered where the picture is taller than it is wide.
+    let wider = match plan {
+        Ok((w, h)) if h > w => look.fitting(&b, l.id, u.today()).filter(|n| *n > look.across()),
+        _ => None,
+    };
     let body = html! {
         p { a href={ "/ranker/" (id) "?list=" (l.id) } { "‹ " (b.name) } }
         h1 { "Export a poster grid" }
         div.export {
-            form.panel.stack method="get" action={ "/ranker/" (id) "/share" } hx-get={ "/ranker/" (id) "/share" } hx-trigger="input delay:450ms, submit" hx-target="#export" hx-select="#export" hx-swap="outerHTML" hx-sync="this:queue last" {
+            form.panel.stack method="get" action={ "/ranker/" (id) "/share" } hx-get={ "/ranker/" (id) "/share" } hx-trigger="input delay:450ms, submit" hx-target="#export" hx-select="#export" hx-select-oob="#best" hx-swap="outerHTML" hx-sync="this:queue last" {
                 @if b.lists.len() > 1 { label { "List" select name="list" { @for x in &b.lists { option value=(x.id) selected[x.id == l.id] { (x.name) } } } } }
                 label { "Title" input name="title" value=(look.heading(&b, l, u.today())) maxlength=(Look::WORDS) autocomplete="off"; }
                 label { "Name" input name="name" value=(look.by(&u)) maxlength=(Look::WORDS) autocomplete="off"; }
                 div.halves {
                     label { "Top" input type="number" name="top" min="1" max=(Look::MOST) value=(look.top.unwrap_or(25)); }
-                    (choice("columns", "Columns", &across, &[("3", "3 columns"), ("4", "4 columns"), ("5", "5 columns"), ("6", "6 columns")]))
+                    label { "Columns" input type="number" name="columns" min=(Look::ACROSS.start()) max=(Look::ACROSS.end()) value=(look.across()); }
                     label { "Tiers" select name="tier" { option value="" { "All tiers" } @for t in &l.tiers { option value=(t.id) selected[look.tier == Some(t.id)] { "Only " (t.name) } } } }
                     (choice("size", "Size", &look.size, &[("", "Full"), ("half", "Half, for attachment limits")]))
                 }
                 (choice("format", "Format", &look.format, &[("", "WebP, the smallest"), ("jpeg", "JPEG, which opens anywhere"), ("png", "PNG, lossless and the largest")]))
                 div.halves {
                     (shell::check("names", "yes", look.names == "yes", shell::text("Show titles")))
-                    (shell::check("podium", "yes", look.podium == "yes", shell::text("Podium top 3")))
+                    (shell::check("podium", "yes", look.podium == "yes", html! { "Podium top " span id="best" { (look.best()) } }))
                     @if u.picture.is_some() { (shell::check("face", "yes", look.face == "yes", shell::text("My picture beside the title"))) }
                 }
                 noscript { button { "Show it" } }
@@ -1314,10 +1324,13 @@ async fn share(State(app): State<Arc<App>>, u: User, Path(id): Path<i64>, RawQue
                 @match &plan {
                     Ok((w, h)) if *w.max(h) <= most => {
                         div.row.between { span.dim { (number(*w as usize)) " × " (number(*h as usize)) " px" } a.btn.main href=(to) { "Download" } }
-                        a.grid href=(to) { img src={ (to) "&preview=yes" } width="600" height=(u64::from(*h) * 600 / u64::from(*w)) alt="The ranking as a picture"; }
+                        a.grid.wide[w > h] href=(to) { img src={ (to) "&preview=yes" } width="600" height=(u64::from(*h) * 600 / u64::from(*w)) alt="The ranking as a picture"; }
                     }
                     Ok((w, h)) => { p.bad { (number(*w as usize)) " × " (number(*h as usize)) " px is too tall for this kind of file, which ends at " (number(most as usize)) ". Try more columns, half the size, or PNG." } }
                     Err(e) => { p.dim { (e.message) } }
+                }
+                @if let Some(n) = wider {
+                    p.dim { "Discord shrinks a picture until all of it fits on the screen, so a tall one gets hard to read. " a href={ "/ranker/" (id) "/share?" (with(&raw, "columns", &n.to_string())) } { "Use " (n) " columns" } " for one shaped like a screen." }
                 }
             }
         }
