@@ -206,6 +206,7 @@ fn section(u: &User, m: &Month, p: Part) -> Html {
     let all: Vec<&Line> = m.lines(p).iter().collect();
     let takes = match p {
         Part::Abandoned => "cleanup keepup new returning upcoming backlog",
+        Part::Completed if m.current => "cleanup keepup new returning backlog",
         Part::Completed | Part::Movies => "",
         _ => BACK,
     };
@@ -399,6 +400,7 @@ fn line(u: &User, m: &Month, part: Option<Part>, l: &Line) -> Html {
                     div.pop id={ "w" (l.title) "-" (l.season) } popover="auto" {}
                 }
                 @match part {
+                    Some(Part::Completed) if m.current && l.by_hand => (manage(u, m, l, "completed", &[("not-finished", "Not finished after all"), ("again", "Watch it again"), ("drop-completed", "Remove from this month")])),
                     Some(Part::Completed) => (manage(u, m, l, "completed", &[("again", "Watch it again"), ("drop-completed", "Remove from this month")])),
                     Some(Part::Abandoned) if m.current => (manage(u, m, l, "abandoned", &[("resume", "Un-abandon"), ("backlog", "Move to Backlog"), ("drop-abandoned", "Remove from this month")])),
                     Some(Part::Abandoned) => (manage(u, m, l, "abandoned", &[("resume", "Un-abandon"), ("drop-abandoned", "Remove from this month")])),
@@ -407,11 +409,14 @@ fn line(u: &User, m: &Month, part: Option<Part>, l: &Line) -> Html {
                     Some(Part::New | Part::Returning) if past => (off(if part == Some(Part::New) { "drop-new" } else { "drop-returning" }, "Remove it from this month?")),
                     Some(p) => {
                         @if l.unfiled.is_some() { (button(u, m, l, "file", "small", "File it")) }
-                        (manage(u, m, l, p.name(), &[("backlog", "Move to Backlog"), ("abandon", "Abandon"), ("drop", "Remove")]))
+                        @let acts = [("finished", "Mark completed"), ("backlog", "Move to Backlog"), ("abandon", "Abandon"), ("drop", "Remove")];
+                        // What hasn't begun can't be finished, and what is finished needn't be marked.
+                        @let open = l.first.is_some_and(|d| d <= u.today()) && (l.total == 0 || l.watched < l.total);
+                        (manage(u, m, l, p.name(), if open { &acts } else { &acts[1..] }))
                     }
                     None => {
                         (button(u, m, l, "bring-back", "small", "Bring back"))
-                        (manage(u, m, l, "backlog", if film { &[("drop", "Remove")] } else { &[("abandon", "Abandon"), ("drop", "Remove")] }))
+                        (manage(u, m, l, "backlog", if film { &[("drop", "Remove")] } else { &[("finished", "Mark completed"), ("abandon", "Abandon"), ("drop", "Remove")] }))
                     }
                 }
             }
@@ -496,12 +501,15 @@ async fn change(State(app): State<Arc<App>>, p: Posted) -> Res<Response> {
         // Dragged from one list to another.
         "move" => match (f.get("from"), f.get("to")) {
             (_, "backlog") => app.put_off(u, title, season).await?,
+            (_, "completed") => app.file_in(u, title, season, day::month_of(u.today())).await?,
             (_, "abandoned") => app.abandon(u, title, season).await?,
             ("backlog", _) => app.bring_back(u, title, season).await?,
             ("abandoned", _) => app.resume(u, shown, title, season).await?,
             _ => return Err(Fail::bad("It can't go there.")),
         },
         "resume" => app.resume(u, shown, title, season).await?,
+        "finished" => app.file_in(u, title, season, day::month_of(u.today())).await?,
+        "not-finished" => app.not_finished(u, shown, title, season).await?,
         "file" => app.file(u, title, season).await?,
         "saw" => {
             app.saw(u, title, 0, 0, false, None).await?;

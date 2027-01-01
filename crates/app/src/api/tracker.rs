@@ -85,8 +85,10 @@ enum What {
     SawNext,
     /// Leave the question about it for next month.
     NotNow,
-    /// Write it down as finished in `month`, which has to be over.
+    /// Mark it as finished, whatever was counted: in `month`, or this month when left out.
     FinishedIn,
+    /// Take that back, and put it on your list again.
+    NotFinished,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -95,8 +97,8 @@ struct Change {
     what: What,
     title: i64,
     season: i64,
-    /// For resume, the month you gave up on it in: this month when left out. For finished-in, the
-    /// month to write it under.
+    /// For resume, the month you gave up on it in. For finished-in and not-finished, the month it
+    /// is written under. This month when left out.
     month: Option<String>,
     /// Only for watch-again: the day you started, such as 2026-12-01. When left out, what you saw
     /// since you finished it counts.
@@ -110,6 +112,7 @@ struct Change {
 #[utoipa::path(post, path = "/api/v1/tracker", tag = "Distrakt", request_body = Change, responses((status = 204)))]
 async fn change(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Body(c): Body<Change>) -> Done {
     let (t, s) = (c.title, c.season);
+    let month = || c.month.as_deref().map_or(Ok(day::month_of(u.today())), month_of);
     match c.what {
         What::Track => app.watch(&u, t, Some(s), true).await?,
         What::Drop => app.drop_season(&u, t, s).await?,
@@ -120,11 +123,12 @@ async fn change(State(app): State<Arc<App>>, KeyUser(u): KeyUser, Body(c): Body<
         What::Abandon => app.abandon(&u, t, s).await?,
         What::Backlog => app.put_off(&u, t, s).await?,
         What::BringBack => app.bring_back(&u, t, s).await?,
-        What::Resume => app.resume(&u, c.month.as_deref().map_or(Ok(day::month_of(u.today())), month_of)?, t, s).await?,
+        What::Resume => app.resume(&u, month()?, t, s).await?,
         What::File => app.file(&u, t, s).await?,
         What::SawNext => app.saw_next(&u, t, s, Moment::When(c.when)).await?,
         What::NotNow => app.not_now(&u, t, s).await?,
-        What::FinishedIn => app.file_in(&u, t, s, month_of(c.month.as_deref().unwrap_or(""))?).await?,
+        What::FinishedIn => app.file_in(&u, t, s, month()?).await?,
+        What::NotFinished => app.not_finished(&u, month()?, t, s).await?,
     }
     DONE
 }

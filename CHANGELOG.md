@@ -20,6 +20,8 @@ Distrakkl has been rewritten from the ground up. Your shows, history, rankings, 
 
 ### Distrakt
 - **A Backlog** for what you aren't ready to drop but won't get to soon. It opens beside the month, as does Upcoming, and stays out of your posts. Drag titles in and out, or use Manage on a title, which also has Abandon and Remove. Watching an episode brings a show back by itself.
+- **Mark completed** under Manage, or by dragging, for a season whose episodes don't add up. It can be taken back.
+- **Done is done.** When services number a season differently, one that has you down for every episode is enough.
 - **Every list in reach.** Links down the side go to each one. Lists beside each other are equally tall, and long ones scroll.
 - **Write posts your way.** Choose what goes in each post and how a line looks, and share that layout with others.
 - **Posts link to their own month** on your shared page, even when you send them early.

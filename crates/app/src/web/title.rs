@@ -232,7 +232,7 @@ fn season_acts(u: &User, d: &Details, s: &SeasonDetails) -> Html {
                 summary.btn.small.plain { "More" }
                 div.stack {
                     (form(html! { label { "I'm watching it again since" input type="date" name="from" value=(day::date(u.today())) max=(day::date(u.today())) required; } button.small name="do" value="again" { "Start again" } }))
-                    (form(html! { label { "I finished it in" input type="month" name="month" value=(day::month_name(this - 1)) max=(day::month_name(this - 1)) required; } button.small name="do" value="finished" { "Write it down" } }))
+                    (form(html! { label { "I finished it in" input type="month" name="month" value=(day::month_name(this)) max=(day::month_name(this)) required; } button.small name="do" value="finished" { "Write it down" } }))
                     @if s.own > 0 { (form(html! { button.small.risky name="do" value="unsee" { "Remove the " (s.own) " marks I made here" } })) }
                 }
             }

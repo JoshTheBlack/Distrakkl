@@ -71,6 +71,8 @@ pub struct Line {
     pub again: bool,
     /// Why a finished season is still on the list.
     pub unfiled: Option<String>,
+    /// Written down as finished by you, whatever was counted.
+    pub by_hand: bool,
     #[serde(skip)]
     pub shape: Shape,
     #[serde(skip)]
@@ -230,6 +232,9 @@ struct Record {
     created: i64,
 }
 
+/// What the note of a finished season says when its owner marked it as such.
+const BY_HAND: &str = "by hand";
+
 const LISTS: [Part; 6] = [Part::New, Part::Returning, Part::Cleanup, Part::Keepup, Part::Completed, Part::Abandoned];
 
 impl App {
@@ -316,11 +321,8 @@ impl App {
                     shape.first = on.get(&1).copied().or(shape.first);
                     shape.last = shape.last.map(|l| on.get(&shape.episodes).copied().unwrap_or(l));
                 }
-                let mut seen: BTreeMap<i64, i64> = BTreeMap::new();
                 let counted = || plays.get(&(title, season)).into_iter().flatten().filter(|p| p.1 >= since);
-                for &(number, at, _) in counted() {
-                    seen.entry(number).and_modify(|t| *t = at.min(*t)).or_insert(at);
-                }
+                let counts: Vec<(i64, i64, &str)> = counted().map(|p| (p.0, p.1, p.2.as_str())).collect();
                 let reads = linked.iter().filter(|_| season > 0).map(|&(service, broken, at)| {
                     let key = (title, service.name().to_string());
                     let standing = match () {
@@ -333,14 +335,13 @@ impl App {
                     Read { service, standing, watched: own.len() as i64, at }
                 });
                 let reads = reads.collect();
-                let watched = if season == 0 { seen.len() as i64 } else { seen.keys().filter(|n| **n > 0).count() as i64 };
-                // Someone may have seen more episodes than the service has listed so far.
-                if shape.episodes > 0 && season > 0 {
-                    shape.episodes = shape.episodes.max(seen.keys().last().copied().unwrap_or(0));
+                let mut so_far = season::progress(shape.episodes, &counts);
+                if season == 0 {
+                    so_far.watched = i64::from(!counts.is_empty());
                 }
-                let whole = shape.episodes > 0 && watched >= shape.episodes;
-                let next =
-                    on.into_iter().flatten().find(|d| *d.0 > 0 && !seen.contains_key(d.0)).map(|(n, d)| Next { number: *n, day: *d });
+                shape.episodes = so_far.total;
+                let seen: HashSet<i64> = counts.iter().map(|c| c.0).collect();
+                let next = on.into_iter().flatten().find(|d| *d.0 > 0 && !seen.contains(d.0)).map(|(n, d)| Next { number: *n, day: *d });
                 Some(Line {
                     title,
                     season,
@@ -349,17 +350,18 @@ impl App {
                     year,
                     network,
                     poster,
-                    watched,
+                    watched: so_far.watched,
                     total: shape.episodes,
                     first: shape.first,
                     last: shape.last,
-                    next: next.filter(|_| !whole),
+                    next: next.filter(|_| so_far.finished.is_none()),
                     reads,
                     again: since > 0,
                     unfiled: None,
+                    by_hand: false,
                     shape,
                     form: None,
-                    finished: if whole { seen.values().max().copied() } else { None },
+                    finished: so_far.finished,
                 })
             })
             .collect())
@@ -488,7 +490,7 @@ impl App {
             let total = self.describe(u, &[(title, season, 0)]).await?.first().map_or(0, |l| l.total);
             let sql =
                 "UPDATE month_line SET watched = ?, total = ? WHERE person = ? AND month = ? AND title = ? AND season = ? AND kind = ?";
-            steps.push(Stmt::new(sql, vals![seen, total, u.id, month, title, season, r.text(3)]));
+            steps.push(Stmt::new(sql, vals![if total > 0 { seen.min(total) } else { seen }, total, u.id, month, title, season, r.text(3)]));
         }
         for part in steps.chunks(200) {
             self.db.batch(part).await?;
@@ -497,12 +499,13 @@ impl App {
     }
 
     /// Puts finished seasons back on the list when they turn out not to be: this month's when an
-    /// episode was added or a play removed, and older ones when a later episode is watched.
+    /// episode was added or a play removed, and older ones when a later episode is watched. What was
+    /// marked as finished by hand stays so until a later episode is watched.
     async fn reopen(&self, u: &User, this: i64) -> Res<()> {
         let sql = "SELECT m.title, m.season, m.month, m.total, m.created FROM month_line m WHERE m.person = ? AND m.kind = 'completed'
             AND NOT EXISTS (SELECT 1 FROM tracked t WHERE t.person = m.person AND t.title = m.title AND t.season = m.season)
-            AND (m.month = ? OR EXISTS (SELECT 1 FROM play p WHERE p.person = m.person AND p.title = m.title AND p.season = m.season AND p.number > m.total AND p.at > m.created))";
-        let rows = self.db.rows(sql, &vals![u.id, this]).await?;
+            AND ((m.month = ? AND m.note <> ?) OR EXISTS (SELECT 1 FROM play p WHERE p.person = m.person AND p.title = m.title AND p.season = m.season AND p.number > m.total AND p.at > m.created))";
+        let rows = self.db.rows(sql, &vals![u.id, this, BY_HAND]).await?;
         let wanted: Vec<_> = rows.iter().map(|r| (r.int(0), r.int(1), 0)).collect();
         for (r, l) in rows.iter().zip(self.describe(u, &wanted).await?) {
             if l.finished.is_some() || l.total == 0 || (l.title, l.season) != (r.int(0), r.int(1)) {
@@ -543,7 +546,8 @@ impl App {
             if let (Some(w), Some(t)) = (r.watched, r.total) {
                 (l.watched, l.total, l.shape.episodes) = (w, t, t);
             }
-            l.form = Some(r.note.clone());
+            l.by_hand = r.kind == "completed" && r.note == BY_HAND;
+            l.form = (!l.by_hand).then(|| r.note.clone());
             g.lines.push(l);
         }
         for l in &open {
@@ -770,6 +774,14 @@ impl App {
         Ok(())
     }
 
+    /// Takes back that a season was marked as finished by hand, and puts it on the list again.
+    pub async fn not_finished(&self, u: &User, month: i64, title: i64, season: i64) -> Res<()> {
+        let sql = "DELETE FROM month_line WHERE person = ? AND month = ? AND title = ? AND season = ? AND kind = 'completed' AND note = ?";
+        let gone = Stmt::new(sql, vals![u.id, month, title, season, BY_HAND]).expect(1);
+        self.db.batch(&[gone, self.track(u.id, title, season, "watching", now())]).await?;
+        Ok(())
+    }
+
     /// When something in someone's Backlog was started again, or 0, and when it was put there.
     async fn is_put_off(&self, person: i64, title: i64, season: i64) -> Res<Option<(i64, i64)>> {
         let sql = "SELECT since, added FROM backlog WHERE person = ? AND title = ? AND season = ?";
@@ -857,19 +869,28 @@ impl App {
         Ok(())
     }
 
-    /// Writes a season down as finished in a month that is over, whatever is known of its viewing.
+    /// Writes a season down as finished in this month or one that is over, whatever is known of its
+    /// viewing.
     pub async fn file_in(&self, u: &User, title: i64, season: i64, month: i64) -> Res<()> {
         let this = day::month_of(u.today());
-        if !(this - LONG_AGO..this).contains(&month) {
-            return Err(Fail::bad("Choose a month that is over. For this month, mark its episodes as seen."));
+        if !(this - LONG_AGO..=this).contains(&month) {
+            return Err(Fail::bad("Choose this month or one that is over."));
         }
         let l = self.describe(u, &[(title, season, 0)]).await?.pop().filter(|_| season > 0).ok_or_else(|| Fail::missing("season"))?;
+        if l.first.is_some_and(|d| d > u.today()) {
+            return Err(Fail::bad("That season hasn't started yet."));
+        }
+        let sql = "SELECT COUNT(*) FROM month_line WHERE person = ? AND month = ? AND title = ? AND season = ? AND kind = 'completed'";
+        let known = self.db.count(sql, &vals![u.id, month, title, season]).await? > 0;
         let gone = Stmt::new(
             "DELETE FROM tracked WHERE person = ? AND title = ? AND season = ? AND state <> 'dismissed'",
             vals![u.id, title, season],
         );
-        let line = self.line(u.id, month, (title, season), "completed", Some((l.total, l.total)), "");
+        let line = self.line(u.id, month, (title, season), "completed", Some((l.total, l.total)), BY_HAND);
         self.db.batch(&[gone, line, not_put_off(u.id, title, season)]).await?;
+        if month == this && !known {
+            self.tell(u.id, Event::Finished, title, season).await;
+        }
         Ok(())
     }
 
@@ -977,7 +998,7 @@ impl App {
             vec![number]
         };
         let columns = ["person", "title", "season", "number", "at", "service", "ref"];
-        let rows: Vec<Vec<Val>> = numbers.iter().map(|n| vals![u.id, title, season, *n, at, "here", ""].to_vec()).collect();
+        let rows: Vec<Vec<Val>> = numbers.iter().map(|n| vals![u.id, title, season, *n, at, season::HERE, ""].to_vec()).collect();
         self.db.upsert_many("play", &columns[..5], &columns, rows).await?;
         Ok(at)
     }
@@ -1085,12 +1106,14 @@ impl App {
         let airings = self.db.rows(sql, &vals![id]).await?;
         airings.iter().for_each(|r| *counts.entry(r.int(0)).or_default() += 0);
         let mut seen: Seen = HashMap::new();
+        let mut by_service: HashMap<i64, Vec<(i64, i64, String)>> = HashMap::new();
         let mut plays = 0;
         let mut own: HashMap<i64, i64> = HashMap::new();
-        for r in self.db.rows("SELECT season, number, at, service FROM play WHERE person = ? AND title = ?", &vals![u.id, id]).await? {
+        for mut r in self.db.rows("SELECT season, number, at, service FROM play WHERE person = ? AND title = ?", &vals![u.id, id]).await? {
             plays += 1;
-            *own.entry(r.int(0)).or_default() += i64::from(r.text(3) == "here");
+            *own.entry(r.int(0)).or_default() += i64::from(r.text(3) == season::HERE);
             seen.entry((id, r.int(0))).or_default().entry(r.int(1)).and_modify(|t| *t = r.int(2).max(*t)).or_insert(r.int(2));
+            by_service.entry(r.int(0)).or_default().push((r.int(1), r.int(2), r.take(3)));
         }
         let list = self.db.rows("SELECT season, state FROM tracked WHERE person = ? AND title = ?", &vals![u.id, id]).await?;
         let put_off: HashSet<i64> = self
@@ -1137,14 +1160,17 @@ impl App {
                         .seen = Some(*at);
                 }
                 let episodes: Vec<Episode> = episodes.into_values().collect();
+                let listed = total.max(episodes.iter().filter(|e| e.day.is_some()).count() as i64);
+                let counts: Vec<_> = by_service.get(&number).into_iter().flatten().map(|p| (p.0, p.1, p.2.as_str())).collect();
+                let so_far = season::progress(listed, &counts);
                 let (name, overview) = about.get(&number).cloned().unwrap_or_default();
                 SeasonDetails {
                     number,
                     name,
                     overview,
                     own: own.get(&number).copied().unwrap_or(0),
-                    total: total.max(episodes.iter().filter(|e| e.day.is_some()).count() as i64),
-                    watched: episodes.iter().filter(|e| e.seen.is_some()).count() as i64,
+                    total: so_far.total,
+                    watched: so_far.watched,
                     tracked: list.iter().any(|r| r.int(0) == number && r.text(1) != "dismissed"),
                     put_off: put_off.contains(&number),
                     episodes,

@@ -1,6 +1,10 @@
 //! Where a season stands: how it is released, and which part of a month's posts it belongs to.
 
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// What a play made here has for a service.
+pub const HERE: &str = "here";
 
 /// The facts about a season that decide everything else.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -109,9 +113,76 @@ pub fn standing(season: i64, s: &Shape, watched: i64, today: i64) -> Part {
     }
 }
 
+/// How much of a season someone has seen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub watched: i64,
+    pub total: i64,
+    /// When the last episode of a season that is whole was first seen.
+    pub finished: Option<i64>,
+}
+
+/// Counts what was seen of a season of `listed` episodes, or 0 when nobody knows how many there
+/// are. Each play is the episode, when, and which service said so, or `HERE` for a mark of ours.
+///
+/// Services can number the same season differently, when one splits double episodes that another
+/// keeps whole. Someone who has seen every listed episode at one service is done, whatever numbers
+/// another has on top. Short of that, all services count together, and a number past the end means
+/// the list hasn't caught up yet.
+pub fn progress(listed: i64, plays: &[(i64, i64, &str)]) -> Progress {
+    let first = |of: Option<&str>| {
+        let mut seen: BTreeMap<i64, i64> = BTreeMap::new();
+        for &(number, at, service) in plays {
+            if number > 0 && of.is_none_or(|s| s == service || service == HERE) {
+                seen.entry(number).and_modify(|t| *t = at.min(*t)).or_insert(at);
+            }
+        }
+        seen
+    };
+    let count = |seen: BTreeMap<i64, i64>, total: i64| {
+        let watched = seen.len() as i64;
+        Progress { watched, total, finished: seen.into_values().max().filter(|_| total > 0 && watched >= total) }
+    };
+    let all = first(None);
+    let highest = all.keys().last().copied().unwrap_or(0);
+    if listed > 0 && highest > listed {
+        let services: BTreeSet<&str> = plays.iter().map(|p| p.2).collect();
+        let whole = |seen: &BTreeMap<i64, i64>| seen.len() as i64 == listed && seen.keys().last() == Some(&listed);
+        if let Some(seen) = services.into_iter().map(|s| first(Some(s))).find(whole) {
+            return count(seen, listed);
+        }
+    }
+    count(all, if listed > 0 { listed.max(highest) } else { 0 })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_season_is_done_when_one_service_has_all_of_it() {
+        // Ten double episodes at Trakt are twenty-one short ones at Simkl, some of them unseen.
+        let trakt: Vec<_> = (1..=10).map(|n| (n, 100 + n, "trakt")).collect();
+        let simkl: Vec<_> = [1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 18, 20].map(|n| (n, 200 + n, "simkl")).to_vec();
+        let both = [trakt.clone(), simkl.clone()].concat();
+        assert_eq!(progress(10, &both), Progress { watched: 10, total: 10, finished: Some(110) });
+        // Nine there and one marked here make ten as well.
+        let mixed = [&trakt[..9], &[(10, 300, HERE)], &simkl].concat();
+        assert_eq!(progress(10, &mixed), Progress { watched: 10, total: 10, finished: Some(300) });
+        let short = [&trakt[..9], &simkl[..]].concat();
+        assert_eq!(progress(10, &short).finished, None);
+    }
+
+    #[test]
+    fn services_count_together_and_lists_can_be_behind() {
+        let split = [(1, 5, "trakt"), (2, 9, "simkl"), (2, 7, "trakt"), (3, 8, "simkl"), (0, 99, "simkl")];
+        assert_eq!(progress(3, &split), Progress { watched: 3, total: 3, finished: Some(8) });
+        // Everyone is past the end of the list, so there are more episodes than it says.
+        let ahead = [(1, 1, "trakt"), (2, 2, "trakt"), (4, 4, "trakt"), (4, 4, "simkl")];
+        assert_eq!(progress(2, &ahead), Progress { watched: 3, total: 4, finished: None });
+        assert_eq!(progress(0, &ahead), Progress { watched: 3, total: 0, finished: None });
+        assert_eq!(progress(2, &[]), Progress { watched: 0, total: 2, finished: None });
+    }
 
     #[test]
     fn a_weekly_season_moves_through_its_life() {
